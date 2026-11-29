@@ -1,0 +1,3412 @@
+"""Unified Industrial TikTok v36.5.4 Android SDK.
+
+Combines:
+- Unidbg native emulation (libmetasec_ov.so /sign & /frame-sign + libEncryptor.so /ttencrypt)
+- Persistent SQLite Device Vault (DeviceStore)
+- Full 47-param & 13-header APK parity (bdinstall + SettingServiceImpl)
+- Generic `call()` dispatcher for calling any TikTok API + built-in typed endpoint helpers.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+import logging
+from pathlib import Path
+import secrets
+import time
+import urllib.parse
+from urllib.parse import urlencode
+import urllib.request
+import uuid
+from typing import Any
+
+from .api_catalog import (
+     CORE_CREATOR_ABILITIES,
+     VERIFIED_HIDDEN_CAMPAIGNS,
+    ApiEndpointSpec,
+    AppealReasonType,
+    AppLogPreconditionBuilder,
+    ChannelHealthReport,
+    ChannelStanding,
+    CreatorEarningsDashboard,
+    Endpoints,
+    EvidenceAttachment,
+    EvidenceType,
+    ExtendedPublishVideoSpec,
+    HiddenCampaignSpec,
+    ProgramEnrollmentStatus,
+    ReapplyDiagnosisResult,
+    ReapplyEligibilityStatus,
+    ReinstatementPledgeSpec,
+    TicketGuardCoordinator,
+    TikTokCreatorMonetizationSuite,
+    TikTokDiagnosticReport,
+    TikTokErrorTaxonomist,
+    TikTokPasswordEncryptor,
+    TikTokVideoUploadEngine,
+    UploadAuthKeyResponse,
+    VideoPrivacy,
+    VideoSliceChunk,
+    VideoViolationRecord,
+    ViolationDetailSpec,
+    ViolationType,
+    WafCircuitBreaker,
+    calculate_ttreq_token,
+    generate_tiktok_trace_id,
+    get_api_spec,
+    list_api_catalog,
+    resolve_regional_host,
+    serialize_canonical_headers,
+)
+from .client import TikTokClient
+from .cookie_bridge import (
+    ImportedBrowserProfileRecord,
+    MobileSessionElevationResult,
+    NormalizedSessionCookies,
+    TikTokBatchCookieProfileImporter,
+    TikTokBrowserToMobileSessionBridge,
+    TikTokCookieBridgeNormalizer,
+    TikTokRealDeviceCookieBridge,
+    TikTokTokenBeatManager,
+    TokenBeatResult,
+)
+from .device_register import (
+    DEFAULT_LOG_HOST,
+    DeviceProfile,
+    DeviceRegistrationResult,
+    TikTokDeviceRegistrar,
+    generate_realistic_device,
+)
+from .device_store import DEFAULT_DB_PATH, DeviceStore
+from .device_validator import CoherenceViolation, DeviceCoherenceValidator
+from .exceptions import RegistrationError, SignatureError
+from .feature_suites import (
+    ACTION_APPEAL,
+    ACTION_DEEP_LINK_BYPASS,
+    ACTION_DIRECT_ENROLL,
+    DEFAULT_CREATOR_DEEP_LINK,
+    DEFAULT_HOTMAIL_OTP_SDK_SRC,
+    EMAIL_SCENE_CODE_LOGIN,
+    EMAIL_SCENE_SIGNUP,
+    EMAIL_SCENE_VERIFY_RECOVER,
+    MOBILE_SCENE_LOGIN,
+    MOBILE_SCENE_REGISTER,
+    REASON_CATEGORY_FILTERED,
+    REASON_GRADIENT_PUNISHMENT,
+    REASON_NONE,
+    REASON_RESTRICTED_CLIENT_UI,
+    VIOLATION_APPEAL_URL,
+    AccountOnboardingSpec,
+    AccountPenaltyAuditReport,
+    AppealStatusInfo,
+    AuditedChannelHealthReport,
+    AudioCopyrightPrecheckReport,
+    AudioTrackSummary,
+    ChallengeInterceptReport,
+    CreatorAbilityStanding,
+    CreatorInboxThread,
+    DualCredentialMode,
+    DualFormatLoginResult,
+    EligibilityVerdict,
+    HotmailOtpAutoFetcher,
+    HotmailOtpFetchResult,
+    IMCloudTokenInfo,
+    LiveWebcastEvent,
+    LiveWebcastEventType,
+    OrganicFunnelExecutionReport,
+    OrganicFunnelSpec,
+    OrganicFunnelStepRecord,
+    ParsedLoginCredential,
+    PassportDiagnosticVerdict,
+    PassportOperationResult,
+    PenaltyVerdict,
+    PnsRiskTier,
+    PublishVideoSpec,
+    ReapplyExecutionResult,
+    ShopCheckoutOrderSpec,
+    ShopOrderSkuItem,
+    SoundCopyrightCheckResult,
+    SparkAdsCodeResult,
+    TikTokAdvancedVideoManager,
+    TikTokAudioNotificationAndHealthSuite,
+    TikTokChallengeAndTuringSuite,
+    TikTokCreatorReapplyEngine,
+    TikTokCredentialLoginOrchestrator,
+    TikTokLiveWebcastSuite,
+    TikTokMessagingAndInboxSuite,
+    TikTokMultiTenantGateway,
+    TikTokOrganicEngagementFunnel,
+    TikTokPassportAuthSuite,
+    TikTokPassportDiagnostics,
+    TikTokPenaltyScanner,
+    TikTokShopEcommerceSuite,
+    TikTokTwoStepAndPasskeySuite,
+    TikTokWebMirrorEngine,
+    TuringChallengeKind,
+    TuringVerifyStatusResult,
+    TwoStepVerificationOutcome,
+    UnreadNoticeSummary,
+    VideoAuditStatusResult,
+    VideoStats,
+    WebRtcLiveCoreSession,
+    format_cooldown_duration,
+    generate_totp_code,
+    load_hotmail_otp_sdk,
+    parse_dual_login_credential,
+    parse_penalty_timestamp,
+    with_reapply_result,
+    COMPLIANCE_CDD_TO_STATE,
+    DEFAULT_PAYOUT_BUSINESS_LINE,
+    INCENTIVE_KYC_TO_STATE,
+    KYC_STATUS_MAP,
+    ONBOARDING_KICKED_DEFAULT_STATUSES,
+    PAYPAL_STATUS_VI_MAP,
+    PI_KICKED_STATUSES,
+    TAX_STATUS_MAP,
+    MeasuredPostingHour,
+    PayoutWalletAuditReport,
+    TikTokPayoutWalletAndPipoSuite,
+    TikTokStudioAnalyticsAndShadowbanSuite,
+    build_paypal_bind_url,
+    calculate_optimal_post_hours,
+    classify_kyc_status,
+    classify_paypal_status,
+    decode_jwt_claims_unverified,
+    evaluate_fyf_shadowban_from_traffic,
+    hash_count_data,
+    is_allowed_pipo_host,
+    mask_paypal_identity,
+    measured_optimal_schedule,
+    parse_ai_comments,
+    parse_audience_demographics,
+    parse_competitor_intelligence,
+    parse_m10n_center_payload,
+    parse_retention_data,
+    parse_search_terms,
+    parse_studio_insights_overview,
+    parse_studio_user_payload,
+    parse_traffic_source_matrix,
+    peak_window,
+    wallet_balance,
+    CompleteVideoUploadResult,
+    DEFAULT_VIDEO_SLICE_SIZE,
+    MIN_MP4_HEADER_BYTES,
+    SanitizedVideoResult,
+    TikTokVideoUploadOrchestrator,
+    UPLOAD_FLOOR_BYTES_PER_SEC,
+    UPLOAD_SIZE_SCALE_THRESHOLD,
+    UPLOAD_TIMEOUT_CAP_SEC,
+    VideoUploadProgress,
+    VideoUploadResult,
+    VideoUploadTask,
+    build_sanitize_command,
+    compose_full_caption,
+    extract_publish_moderation_telemetry,
+    extract_published_aweme_id,
+    extract_video_poster_bytes,
+    parse_mp4_box_metadata,
+    part_timeout_ms,
+    prepare_budget_sec,
+    probe_video_metadata,
+    resolve_ffmpeg_binary,
+    sanitize_video_for_upload,
+    upload_timeout_for,
+    AccountHealthStatus,
+    AccountNurtureTier,
+    BatchExecutionTask,
+    BatchRunSummary,
+    BatchTaskResult,
+    FarmAccountProfile,
+    NurtureActionType,
+    ProxyRotationStrategy,
+    ProxyServerNode,
+    TIER_PERMISSIONS,
+    TikTokAccountFarmManager,
+    TikTokAccountNurtureEngine,
+    TikTokBatchOrchestrator,
+    TikTokFarmTelemetryExporter,
+    TikTokProxyPoolManager,
+)
+from .hardware_dna import (
+    ArgusHardwareTelemetryFrame,
+    HardwareAuditEngine,
+    HardwareAuditReport,
+    TemporalAnchor,
+    build_10group_collector_payload,
+    build_argus_telemetry_frame,
+    format_cronet_network_headers,
+)
+from .lookup import DEFAULT_BASE_URL, TikTokLookup
+from .protocols import ApiResponse, FeaturePacketEnricherProtocol, PersistedDevice
+from .proxy_manager import (
+    CarrierSpec,
+    MOBILE_CARRIERS_BY_REGION,
+    MobileCarrierProxySynchronizer,
+    ProxyBinding,
+    ProxyNetworkProfile,
+    ProxyRecord,
+    align_profile_with_proxy,
+)
+from .risk_monitor import RiskMonitor
+from .legacy_cli_compat import (
+    AUTHENTIC_DEVICE_CATALOG,
+    LEGACY_CLI_COMMANDS,
+    LegacyDisplayMetrics,
+    LegacySensorSnapshot,
+    LegacyTelephonySnapshot,
+    MetasecUnidbgOracle,
+    SynthesizedLegacyProfile,
+    TenantSessionRecord,
+    TikTokAccountHealthAuditor,
+    TikTokCreatorMonetizationClient,
+    TikTokCreatorProgramManager,
+    TikTokDeviceAccountManager,
+    TikTokDeviceRegisterClient,
+    TikTokFirebaseSessionStore,
+    TikTokHeadlessCookieLoginBridge,
+    TikTokMobileSigner,
+    TikTokMultiTenantGatewayDispatcher,
+    TikTokPinnedDevice,
+    convert_pinned_to_hardware_dna,
+    dispatch_legacy_cli_command,
+    generate_dynamic_device_id,
+    generate_dynamic_install_id,
+    register_legacy_cli_subparsers,
+    resolve_default_transport,
+    synthesize_device_profile,
+)
+from .sensor_profile import (
+    ImuMotionFrame,
+    KinematicTouchSynthesizer,
+    KinematicTrajectoryReport,
+    MEMS_IMU_CHIP_SPECS,
+    MemsImuChipSpec,
+    SensorAuditCheckResult,
+    SensorAuditEngine,
+    SensorAuditReport,
+    SensorProfile,
+    SyntheticMotionSample,
+    WMM2025_REGIONAL_FIELDS,
+    Wmm2025RegionalField,
+    compute_allan_deviation,
+    compute_rotation_quaternion,
+    quantize_to_adc_lsb,
+)
+from .signer import (
+    DEFAULT_UNIDBG_URL,
+    DEFAULT_WEB_UA,
+    PurePythonSigner,
+    TikTokWebSigner,
+    TikTokWebSignResult,
+    UnidbgSigner,
+    frame_sign,
+    generate_s_v_web_id,
+    generate_web_ttwid,
+)
+from .ttencrypt import (
+    TTCompressType,
+    TTRequestCompressManager,
+    UnidbgEncryptor,
+    aosp_gzip_compress,
+    compute_x_ss_stub,
+    maybe_encrypt_body,
+)
+from .transport_pipeline import (
+    AwemeStatsHardwareEnricher,
+    BtmEcommerceJsonEnricher,
+    CallbackPacketEnricher,
+    CommonParamTimestampEnricher,
+    CreatorProgramMonetizationEnricher,
+    CurlCffiCronetTransport,
+    DeviceSessionLifecycleManager,
+    DevicesNullSanitizerEnricher,
+    DirectMessageFrontierTokenEnricher,
+    DoctorReport,
+    FeedCompoundHardwareEnricher,
+    LiveWebcastTelemetryEnricher,
+    MutablePacketContext,
+    NetworkAuditCheckResult,
+    NetworkAuditReport,
+    NetworkPacketAuditEngine,
+    PolymorphicPacketPipeline,
+    PrimpBoringSSLTransport,
+    ResilientExecutionRunner,
+    RetryPolicy,
+    SearchHardwareContextEnricher,
+    SecUidPairEnricher,
+    StoreRegionPassportEnricher,
+    TTNetInterceptorPipeline,
+    TabletAndOrientationHardwareEnricher,
+    TikTokHttpDnsResolver,
+    TikTokPersistentCookieJar,
+    TikTokQuicCronetEngine,
+    TikTokSDKDoctor,
+    UnidbgDaemonSupervisor,
+    UnidbgNativeSandboxAuditEngine,
+    UnidbgSandboxAuditEngine,
+    VideoPublishHardwareCodecEnricher,
+    ViolationStrikeAndAppealEnricher,
+    extract_region_from_proxy_url,
+    normalize_proxy_url_for_remote_dns,
+    resolve_boringssl_impersonate_target,
+)
+from .warmup_orchestrator import WarmupOrchestrator
+
+DEFAULT_API_HOST = DEFAULT_BASE_URL
+
+
+class TikTokSDK:
+    """High-level APK-parity TikTok Android SDK supporting persistent devices and arbitrary API calls."""
+
+    def __init__(
+        self,
+        profile: DeviceProfile | None = None,
+        registration: DeviceRegistrationResult | None = None,
+        *,
+        store: DeviceStore | None = None,
+        proxy: str | None = None,
+        api_host: str = DEFAULT_API_HOST,
+        log_host: str = DEFAULT_LOG_HOST,
+        use_unidbg: bool = True,
+        sign_server: str = DEFAULT_UNIDBG_URL,
+        fallback_python: bool = True,
+        cookies: dict[str, str] | None = None,
+        ecdsa_private_key_hex: str = "",
+        persisted_state: PersistedDevice | None = None,
+    ) -> None:
+        self.profile = profile or generate_realistic_device()
+        self.registration = registration
+        self.store = store
+        self.proxy = proxy
+        self.api_host = api_host.rstrip("/")
+        self.log_host = log_host.rstrip("/")
+        self.use_unidbg = use_unidbg
+        self.sign_server = sign_server
+        self.fallback_python = fallback_python
+
+        did = registration.device_id if registration else ""
+        iid = registration.install_id if registration else ""
+        imp_target, imp_os = resolve_boringssl_impersonate_target(self.profile)
+        self.client = TikTokClient(
+            device_id=did,
+            iid=iid,
+            user_agent=TikTokDeviceRegistrar._format_ua(self.profile),
+            impersonate=imp_target,
+            impersonate_os=imp_os,
+            proxy=proxy,
+            sign_server=sign_server,
+            use_unidbg=use_unidbg,
+            fallback_python=fallback_python,
+        )
+        if cookies:
+            self.client.import_cookies(cookies)
+
+        self.registrar = TikTokDeviceRegistrar(
+            client=self.client,
+            log_host=self.log_host,
+            use_unidbg=use_unidbg,
+            sign_server=sign_server,
+            fallback_python=fallback_python,
+        )
+        self.signer = UnidbgSigner(sign_server=sign_server, fallback_python=fallback_python) if use_unidbg else PurePythonSigner()
+        self.encryptor = UnidbgEncryptor(
+            endpoint=self.client.ttencrypt_url,
+            fallback_python=fallback_python,
+        )
+        self.lookup = TikTokLookup(
+            client=self.client,
+            base_url=self.api_host,
+            device_id=did or "7123456789012345678",
+            iid=iid or "7123456789012345679",
+            cdid=self.profile.cdid,
+            region=self.profile.region,
+            language=self.profile.language,
+        )
+        self.validator = DeviceCoherenceValidator()
+        self.sensor = SensorProfile.for_region(
+            self.profile.region,
+            imu_chip_name=getattr(self.profile, "imu_chip_name", "LSM6DSV16X"),
+        )
+        self.risk_monitor = RiskMonitor(self.store) if self.store is not None else None
+        self.proxy_manager = ProxyBinding(self.store) if self.store is not None else None
+        self.warmup = (
+            WarmupOrchestrator(self, self.store, self.risk_monitor)
+            if (self.store is not None and self.risk_monitor is not None)
+            else None
+        )
+        raw_key_hex = (
+            ecdsa_private_key_hex
+            or (persisted_state.ecdsa_private_key_hex if persisted_state else "")
+            or secrets.token_hex(32)
+        )
+        self._ecdsa_private_key_hex = raw_key_hex if len(raw_key_hex) == 64 else secrets.token_hex(32)
+        self.ticket_guard = TicketGuardCoordinator(private_key_seed=bytes.fromhex(self._ecdsa_private_key_hex))
+        self.waf_breaker = WafCircuitBreaker()
+        self.password_encryptor = TikTokPasswordEncryptor()
+        self.taxonomist = TikTokErrorTaxonomist()
+        self.applog_precondition = AppLogPreconditionBuilder()
+        self._ttreq_seq_id = persisted_state.ttreq_seq_id if persisted_state else 0
+        self._ttreq_prev_url = persisted_state.ttreq_prev_url if persisted_state else ""
+        self.cookie_jar = TikTokPersistentCookieJar(
+            seq_id=self._ttreq_seq_id,
+            prev_url=self._ttreq_prev_url,
+        )
+        if cookies:
+            self.cookie_jar.import_dict(cookies)
+        self.quic_engine = self.client.quic_engine
+        self.httpdns = TikTokHttpDnsResolver()
+        self.transport = self.client.transport
+        self.curl_cffi_transport = CurlCffiCronetTransport(
+            proxy_url=self.proxy,
+            quic_engine=self.quic_engine,
+            fallback_transport=self.transport,
+        )
+        self.resilient_runner = ResilientExecutionRunner(waf_breaker=self.waf_breaker)
+        self.daemon_supervisor = UnidbgDaemonSupervisor(sign_server_url=self.sign_server)
+        self.lifecycle = DeviceSessionLifecycleManager(initial_battery_pct=float(self.sensor.battery_level))
+        self._device_token = (
+            (persisted_state.device_token if persisted_state else "")
+            or (registration.device_token if registration else "")
+        )
+        self._klink_egdi = (
+            (persisted_state.klink_egdi if persisted_state else "")
+            or (registration.klink_egdi if registration else "")
+        )
+        self._x_tt_token = (
+            (persisted_state.x_tt_token if persisted_state else "")
+            or (registration.x_tt_token if registration else "")
+        )
+        self._store_idc = (
+            (persisted_state.store_idc if persisted_state else "")
+            or (registration.store_idc if registration else "")
+        )
+        self._store_country = (
+            (persisted_state.store_country if persisted_state else "")
+            or (registration.store_country if registration else "")
+            or self.profile.region.lower()
+        )
+        self._cmpl_token = (
+            (persisted_state.cmpl_token if persisted_state else "")
+            or (registration.cmpl_token if registration else "")
+        )
+        self._bdturing_verify_ticket = persisted_state.bdturing_verify_ticket if persisted_state else ""
+        self._bd_client_key = "dzBzEgAjS8_YVF_DEFAULT_PIN"
+        self._bd_kmsv = "1"
+        self._aweme_detail_cache: dict[str, dict[str, Any]] = {}
+        self._user_unique_id_cache: dict[str, str] = {}
+        self.packet_pipeline = PolymorphicPacketPipeline(include_defaults=True)
+        self.video_uploader = TikTokVideoUploadEngine(aid=self.client.aid)
+        self.creator_suite = TikTokCreatorMonetizationSuite()
+        self.token_beat_manager = TikTokTokenBeatManager(self)
+        self.cookie_bridge = TikTokBrowserToMobileSessionBridge(self)
+        self.adb_cookie_bridge = TikTokRealDeviceCookieBridge()
+        self.challenge_suite = TikTokChallengeAndTuringSuite(self)
+        self.passport_suite = TikTokPassportAuthSuite(self)
+        self.two_step_suite = TikTokTwoStepAndPasskeySuite(self)
+        self.messaging_suite = TikTokMessagingAndInboxSuite(self)
+        self.live_suite = TikTokLiveWebcastSuite(self)
+        self.shop_suite = TikTokShopEcommerceSuite(self)
+        self.audio_health_suite = TikTokAudioNotificationAndHealthSuite(self)
+        self.organic_funnel = TikTokOrganicEngagementFunnel(self)
+        self.credential_login = TikTokCredentialLoginOrchestrator(self)
+        self.web_signer = TikTokWebSigner()
+        self.web_mirror = TikTokWebMirrorEngine(self, web_signer=self.web_signer)
+        self.advanced_video_manager = TikTokAdvancedVideoManager(self)
+        self.creator_reapply_engine = TikTokCreatorReapplyEngine(self)
+        self.penalty_scanner = TikTokPenaltyScanner(self)
+        self.passport_diagnostics = TikTokPassportDiagnostics()
+        self.payout_wallet_suite = TikTokPayoutWalletAndPipoSuite(self)
+        self.studio_analytics_suite = TikTokStudioAnalyticsAndShadowbanSuite(self)
+        self.video_upload_orchestrator = TikTokVideoUploadOrchestrator(self)
+        self.multi_tenant_gateway = TikTokMultiTenantGateway(self)
+        self.farm_manager = TikTokAccountFarmManager(self, store=self.store)
+        self.nurture_engine = TikTokAccountNurtureEngine(
+            db_path=self.store.db_path if self.store is not None else ":memory:",
+            store=self.store,
+        )
+        self.proxy_pool_manager = TikTokProxyPoolManager()
+        self.batch_orchestrator = TikTokBatchOrchestrator(self)
+        self.telemetry_exporter = TikTokFarmTelemetryExporter(
+            farm_manager=self.farm_manager,
+            proxy_pool_manager=self.proxy_pool_manager,
+        )
+
+    @classmethod
+    def from_store(
+        cls,
+        region: str = "US",
+        *,
+        db_path: str | Path = DEFAULT_DB_PATH,
+        device_id: str | None = None,
+        auto_register: bool = True,
+        encrypt_register: bool = True,
+        proxy: str | None = None,
+        use_unidbg: bool = True,
+        sign_server: str = DEFAULT_UNIDBG_URL,
+        fallback_python: bool = True,
+        seed: str | None = None,
+    ) -> TikTokSDK:
+        """Load a persisted device from SQLite DeviceStore or register, activate, and persist a new one.
+
+        When no device is persisted, a `seed` makes the synthesized hardware identity deterministic
+        and reproducible per account (same seed -> same openudid/imei/dna), instead of random."""
+        store = DeviceStore(db_path=db_path)
+        persisted: PersistedDevice | None = (
+            store.get(device_id) if device_id else store.get_latest(region=region)
+        )
+        if persisted is not None:
+            ecdsa_hex = store.ensure_ecdsa_key(persisted.registration.device_id)
+            return cls(
+                profile=persisted.profile,
+                registration=persisted.registration,
+                store=store,
+                proxy=proxy or persisted.proxy,
+                use_unidbg=use_unidbg,
+                sign_server=sign_server,
+                fallback_python=fallback_python,
+                cookies=persisted.cookies,
+                ecdsa_private_key_hex=ecdsa_hex,
+                persisted_state=persisted,
+            )
+
+        target_region = extract_region_from_proxy_url(proxy, default_region=region) if proxy else region
+        sdk = cls(
+            profile=generate_realistic_device(region=target_region, proxy_url=proxy, seed=seed),
+            store=store,
+            proxy=proxy,
+            use_unidbg=use_unidbg,
+            sign_server=sign_server,
+            fallback_python=fallback_python,
+        )
+        if auto_register:
+            sdk.register(activate=True, encrypt_body=encrypt_register, persist=True)
+        return sdk
+
+    @property
+    def device_id(self) -> str:
+        return self.client.device_id
+
+    @property
+    def install_id(self) -> str:
+        return self.client.iid
+
+    def __enter__(self) -> TikTokSDK:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        return None
+
+    def health(self, *, auto_start: bool = False) -> dict[str, Any]:
+        """Inspect Unidbg SignServer & EncryptorEngine readiness, optionally auto-starting app.jar."""
+        if auto_start:
+            return self.daemon_supervisor.ensure_running(auto_start=True)
+        health_url = self.sign_server.rsplit("/", 1)[0] + "/health"
+        try:
+            with urllib.request.urlopen(health_url, timeout=3.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            raise SignatureError("health", f"Unidbg SignServer unreachable at {health_url}", exc) from exc
+
+    def doctor(self) -> DoctorReport:
+        """Execute the 100-point 7-subsystem production readiness & cryptographic parity self-test."""
+        return TikTokSDKDoctor.run_diagnostics(self)
+
+    def _sync_identity(self, res: DeviceRegistrationResult) -> None:
+        self.registration = res
+        self.client.device_id = res.device_id
+        self.client.iid = res.install_id
+        self.lookup.device_id = res.device_id
+        self.lookup.iid = res.install_id
+        self.lookup.cdid = self.profile.cdid
+        if res.device_token:
+            self._device_token = res.device_token
+        if res.klink_egdi:
+            self._klink_egdi = res.klink_egdi
+        if res.x_tt_token:
+            self._x_tt_token = res.x_tt_token
+        if res.store_idc:
+            self._store_idc = res.store_idc
+        if res.store_country:
+            self._store_country = res.store_country
+        if res.cmpl_token:
+            self._cmpl_token = res.cmpl_token
+
+    def _harvest_response_security_keys(self, resp: ApiResponse) -> dict[str, str]:
+        """Extract post-registration & runtime security tokens from HTTP response headers/cookies/JSON."""
+        low_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
+        self.cookie_jar.extract_from_headers(resp.url, resp.headers)
+        cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+        self.cookie_jar.import_dict(cookies)
+        data = resp.json_data if isinstance(resp.json_data, dict) else {}
+        inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+
+        harvested: dict[str, str] = {}
+        x_tt_tok = low_hdrs.get("x-tt-token") or str(inner.get("x_tt_token") or data.get("x_tt_token") or "")
+        if x_tt_tok:
+            self._x_tt_token = x_tt_tok
+            harvested["x_tt_token"] = x_tt_tok
+
+        store_idc = (
+            low_hdrs.get("x-tt-store-idc")
+            or cookies.get("store-idc")
+            or str(data.get("store_idc") or "")
+        )
+        if store_idc:
+            self._store_idc = store_idc
+            harvested["store_idc"] = store_idc
+
+        store_cc = (
+            low_hdrs.get("x-tt-store-region")
+            or cookies.get("store-country-code")
+            or str(data.get("store_country") or "")
+        )
+        if store_cc:
+            self._store_country = store_cc
+            harvested["store_country"] = store_cc
+
+        dtok = str(
+            low_hdrs.get("tt-device-guard-server-data")
+            or data.get("device_token")
+            or inner.get("device_token")
+            or ""
+        )
+        if dtok:
+            self._device_token = dtok
+            harvested["device_token"] = dtok
+
+        egdi = str(data.get("klink_egdi") or inner.get("klink_egdi") or "")
+        if egdi:
+            self._klink_egdi = egdi
+            harvested["klink_egdi"] = egdi
+
+        cmpl = (
+            low_hdrs.get("x-tt-cmpl-token")
+            or cookies.get("cmpl_token")
+            or str(data.get("cmpl_token") or inner.get("cmpl_token") or "")
+        )
+        if cmpl:
+            self._cmpl_token = cmpl
+            harvested["cmpl_token"] = cmpl
+
+        ssid = cookies.get("ssid") or str(data.get("ssid") or "")
+        if ssid:
+            harvested["ssid"] = ssid
+
+        csrf = (
+            low_hdrs.get("x-tt-passport-csrf-token")
+            or cookies.get("passport_csrf_token")
+            or cookies.get("passport_csrf_token_default")
+            or ""
+        )
+        if csrf:
+            harvested["passport_csrf_token"] = csrf
+
+        sess = cookies.get("sessionid") or cookies.get("sessionid_ss") or str(inner.get("session_key") or "")
+        if sess:
+            harvested["session_key"] = sess
+
+        # Dynamic ClientKeyManager rotation (SsInterceptor.java:118-160 & ClientKeyManager.java:156-164)
+        lanusk = low_hdrs.get("x-bd-lanusk") or ""
+        lanusv = low_hdrs.get("x-bd-lanusv") or ""
+        if lanusk and lanusv:
+            self._bd_client_key = lanusk
+            self._bd_kmsv = lanusv
+            harvested["x_bd_client_key"] = lanusk
+            harvested["x_bd_kmsv"] = lanusv
+
+        # Newly observed live Passport / Clover no1a security & OIDC flags
+        for hdr_key, out_key in (
+            ("x-tt-store-sec-uid", "x_tt_store_sec_uid"),
+            ("x-tt-token-sign", "x_tt_token_sign"),
+            ("x-tt-token-appid", "x_tt_token_appid"),
+            ("x-tt-session-sign", "x_tt_session_sign"),
+            ("x-tt-passport-ztis", "x_tt_passport_ztis"),
+            ("x-tt-paladin-process", "x_tt_paladin_process"),
+            ("tt-idc-switch", "tt_idc_switch"),
+            ("tt-session-tlb-tag", "tt_session_tlb_tag"),
+            ("x-ss-etag", "x_ss_etag"),
+            ("x-janus-info", "x_janus_info"),
+        ):
+            val = low_hdrs.get(hdr_key)
+            if val:
+                harvested[out_key] = val
+
+        for body_key in (
+            "email_ticket",
+            "id_token",
+            "id_token_id",
+            "oidc_device_secret",
+            "successful_login_token",
+            "store_geo",
+        ):
+            bval = str(inner.get(body_key) or data.get(body_key) or "").strip()
+            if bval:
+                harvested[body_key] = bval
+
+        if self.store is not None and self.device_id:
+            self.store.update_security_keys(
+                self.device_id,
+                device_token=harvested.get("device_token"),
+                klink_egdi=harvested.get("klink_egdi"),
+                x_tt_token=harvested.get("x_tt_token"),
+                store_idc=harvested.get("store_idc"),
+                store_country=harvested.get("store_country"),
+                cmpl_token=harvested.get("cmpl_token"),
+                ssid=harvested.get("ssid"),
+                passport_csrf_token=harvested.get("passport_csrf_token"),
+                session_key=harvested.get("session_key"),
+                ttreq_seq_id=self._ttreq_seq_id,
+                ttreq_prev_url=self._ttreq_prev_url,
+                cookies=cookies,
+            )
+        return harvested
+
+    def cache_bdturing_ticket(self, verify_ticket: str) -> None:
+        """Cache a solved BDTuring `x-vc-bdturing-verify-ticket` in memory and SQLite DeviceStore."""
+        self._bdturing_verify_ticket = verify_ticket
+        if self.store is not None and self.device_id:
+            self.store.update_security_keys(self.device_id, bdturing_verify_ticket=verify_ticket)
+
+    def register(
+        self,
+        *,
+        activate: bool = True,
+        encrypt_body: bool = True,
+        persist: bool = True,
+        validate_coherence: bool = True,
+        bootstrap_trust: bool = False,
+    ) -> DeviceRegistrationResult:
+        """Register the active DeviceProfile with TikTok, bind returned IDs, and optionally run 4-step trust bootstrap."""
+        if validate_coherence:
+            self.validator.validate_strict(self.profile)
+        res = self.registrar.register_device(
+            self.profile,
+            activate=activate,
+            encrypt_body=encrypt_body,
+        )
+        if not res.device_id or not res.install_id:
+            raise RegistrationError(f"Registration did not return valid DID/IID: {res.raw_response}")
+        self._sync_identity(res)
+        if persist and self.store is not None:
+            self.store.save(
+                self.profile,
+                res,
+                cookies=self.client.export_cookies(),
+                proxy=self.proxy,
+                ecdsa_private_key_hex=self._ecdsa_private_key_hex,
+            )
+            self.store.update_trust(
+                res.device_id,
+                delta=10 if activate else 5,
+                event="device_registered",
+                event_data={
+                    "new_user": res.new_user,
+                    "store_idc": self._store_idc,
+                    "ecdsa_pub": self.ticket_guard.export_public_key_x962_b64()[:24],
+                },
+                warmup_stage=1,
+                ssid=res.ssid or None,
+            )
+            if self.risk_monitor is not None and res.new_user:
+                self.risk_monitor.record_positive(res.device_id, "registered")
+            if self.proxy and self.proxy_manager is not None:
+                self.proxy_manager.bind(res.device_id, self.proxy, expected_region=self.profile.region)
+        if bootstrap_trust:
+            self.bootstrap_initial_trust()
+        return res
+
+    def bootstrap_initial_trust(self, *, dwell_sec: float = 0.0) -> dict[str, Any]:
+        """Execute the Full 6-Step Post-Registration Trust & Attestation Bootstrap (`Androiky v4.154.0` + `v36.5.4` DEX):
+        1. `GET /service/settings/v3/?...&googleServiceEnable=1` (harvests `X-Tt-Store-Idc` & settings)
+        2. `GET /service/2/log_settings/` (initializes BDTracker AppLog sampling config)
+        3. `GET /tiktok/v1/ultimate/cmpl/settings/` (harvests `x-tt-cmpl-token` compliance token)
+        4. `POST /service/2/dsign/` (synchronizes pinned REE NIST P-256 ECDSA `tt-ticket-guard-public-key` & `DeviceGuard` token)
+        5. `POST /service/2/device_sdk/stats_collect/` (reports 10-group hardware vitality & electrochemical battery state)
+        6. `POST /service/2/app_log/` (cold-start `launch` with 6-DoF gravity tilt + `feed_show` -> `video_play` -> `play_time` -> `slide_slip`)
+        """
+        summary: dict[str, Any] = {"device_id": self.device_id, "steps": {}}
+        r_set = self.call_catalog("settings_v3", params={"googleServiceEnable": "1"})
+        summary["steps"]["settings_v3"] = r_set.status_code
+
+        r_log = self.log_settings()
+        summary["steps"]["log_settings"] = r_log.status_code
+
+        r_cmpl = self.compliance_settings()
+        summary["steps"]["cmpl_settings"] = r_cmpl.status_code
+
+        r_dsign = self.sync_device_guard_dsign()
+        summary["steps"]["dsign_device_guard"] = r_dsign.status_code
+
+        r_stats = self.send_device_sdk_stats()
+        summary["steps"]["device_sdk_stats_collect"] = r_stats.status_code
+
+        if dwell_sec > 0.0:
+            time.sleep(dwell_sec)
+
+        r_app = self.send_browsing_precondition()
+        summary["steps"]["app_log_precondition"] = r_app.status_code
+
+        if self.store is not None and self.device_id:
+            new_score = self.store.update_trust(
+                self.device_id,
+                delta=35,
+                event="trust_bootstrap_6step_completed",
+                event_data=summary["steps"],
+                warmup_stage=2,
+                mark_applog=True,
+            )
+            summary["trust_score"] = new_score
+            summary["warmup_stage"] = 2
+        summary["lifecycle_state"] = {
+            "is_cold_start": self.lifecycle.state.is_cold_start,
+            "request_sequence_id": self.lifecycle.state.request_sequence_id,
+            "dur_from_cold_start_ms": self.lifecycle.state.dur_from_cold_start_ms,
+            "battery_pct": self.lifecycle.state.battery_pct,
+        }
+        summary["collected_keys"] = self.collected_keys_snapshot()
+        return summary
+
+    def ensure_session_trust_ready(self, *, dwell_sec: float = 0.0, send_applog: bool = True) -> bool:
+        """Ensure the active device has completed initial trust bootstrap and fresh session AppLog."""
+        if not self.device_id:
+            return False
+        dev = self.store.get(self.device_id) if self.store is not None else None
+        if dev is None or dev.warmup_stage < 2 or not self._cmpl_token or not self._store_idc:
+            self.bootstrap_initial_trust(dwell_sec=dwell_sec)
+            return True
+        if send_applog:
+            self.send_browsing_precondition()
+        return False
+
+    def ensure_veteran_trust_ready(
+        self,
+        *,
+        age_days: int = 45,
+        dwell_sec: float = 0.5,
+    ) -> dict[str, Any]:
+        """Bring the active device to a trusted long-lived veteran state before a high-risk
+        password login: run the 6-step trust bootstrap (if not already done) then instantly
+        backdate the install to a multi-day veteran (`user_period=1`, `warmup_stage=3`) so the
+        first credential POST does not originate from a seconds-old device. No real dwell."""
+        summary: dict[str, Any] = {"device_id": self.device_id}
+        self.ensure_session_trust_ready(dwell_sec=dwell_sec, send_applog=False)
+        if age_days <= 0:
+            summary["aged"] = False
+            return summary
+        persisted = self.store.get(self.device_id) if (self.store and self.device_id) else None
+        already_veteran = bool(
+            persisted
+            and persisted.warmup_stage >= 3
+            and getattr(persisted.profile, "user_period", 0) == 1
+        )
+        if already_veteran:
+            summary["aged"] = False
+            summary["already_veteran"] = True
+            return summary
+        import hashlib as _hashlib
+
+        seed = _hashlib.sha256(f"age:{self.profile.openudid}".encode("utf-8")).digest()
+        jitter = int.from_bytes(seed[:4], "big") % 21 - 10
+        effective_days = max(14, age_days + jitter)
+        veteran = self.mature_to_veteran_device(age_days=effective_days)
+        summary["aged"] = True
+        summary["device_age_days"] = veteran.profile.device_age_days
+        summary["warmup_stage"] = veteran.warmup_stage
+        return summary
+
+    @property
+    def effective_api_host(self) -> str:
+        """Resolve regional API gateway (`api16-normal-no1a.tiktokv.eu` for EU Clover `no1a`/EMEA, `api16-normal-c-useast1a.tiktokv.com` for Americas, `api16-normal-c-alisg.tiktokv.com` for APAC)."""
+        if self.api_host != DEFAULT_API_HOST.rstrip("/"):
+            return self.api_host
+        cookies = self.client.export_cookies()
+        idc = self._store_idc or cookies.get("store-idc", "")
+        return resolve_regional_host(region=self.profile.region, store_idc=idc, host_type="api")
+
+    @property
+    def effective_log_host(self) -> str:
+        """Resolve regional log gateway (`log16-normal-no1a.tiktokv.eu` for EU Clover `no1a`/EMEA, `api16-normal-useast5.tiktokv.us` for US TDS, `log-va.tiktokv.com` for APAC/Global) to prevent `HTTP 403 tt_block=2022` cross-perimeter blocks."""
+        if self.log_host != DEFAULT_LOG_HOST.rstrip("/"):
+            return self.log_host
+        cookies = self.client.export_cookies()
+        idc = self._store_idc or cookies.get("store-idc", "")
+        return resolve_regional_host(region=self.profile.region, store_idc=idc, host_type="log")
+
+    def sync_device_guard_dsign(self) -> ApiResponse:
+        """Step 4 (`TikTokDeviceGuardManager.build_dsign_request`): Synchronize pinned ECDSA P-256 public key & device_token via `/service/2/dsign/`."""
+        import hashlib
+
+        tok = self._device_token or f"dtok_{self.device_id or self.profile.openudid}"
+        dg_hdrs = self.ticket_guard.build_device_guard_headers(
+            device_token=tok,
+            request_path=Endpoints.DSIGN_DEVICE_GUARD,
+        )
+        raw_digest = hashlib.sha256(tok.encode("utf-8")).digest()
+        return self.call(
+            "POST",
+            Endpoints.DSIGN_DEVICE_GUARD,
+            params={"token": tok},
+            raw_body=raw_digest,
+            encrypt=True,
+            host=self.effective_log_host,
+            extra_headers=dg_hdrs,
+        )
+
+    def execute_stateful_lifecycle_handshake(
+        self,
+        *,
+        provisioned_device_id: str = "7712260435706414600",
+        provisioned_install_id: str = "7712262302921492242",
+        provisioned_device_token: str = "dtok_stateful_session_01",
+        provisioned_tt_token: str = "0300f201_stateful_passport_token",
+        ts: int = 1795654558,
+    ) -> dict[str, Any]:
+        """Execute and trace the complete 4-Phase Stateful Native Emulation Lifecycle
+        (`1_init_environment` -> `2_register_device_pre_did` -> `3_provision_tokens_and_dsign` -> `4_stateful_authenticated_sign_request`)
+        preventing 'Orphaned Requests' across Unidbg worker context switches."""
+        import hashlib
+
+        # Phase 1: init_environment (Pre-DID state: empty device_id/install_id, pinned ECDSA P-256 keypair)
+        orig_did, orig_iid, orig_dtok, orig_tt = self.device_id, self.install_id, self._device_token, self._x_tt_token
+        try:
+            # Phase 2: register_device_pre_did (device_id="", x-tt-request-tag="t=0;n=1", tt_data=a)
+            pre_reg_req = self.registrar.prepare_register_request(
+                self.profile,
+                ts=ts,
+                encrypt_body=True,
+                device_id="",
+                install_id="",
+            )
+
+            # Phase 3: provision_tokens_and_dsign (hydrate issued DID/IID, pin ECDSA P-256 public key via /service/2/dsign/)
+            self._sync_identity(
+                DeviceRegistrationResult(
+                    device_id=provisioned_device_id,
+                    install_id=provisioned_install_id,
+                    cdid=self.profile.cdid,
+                    openudid=self.profile.openudid,
+                    device_token=provisioned_device_token,
+                    x_tt_token=provisioned_tt_token,
+                )
+            )
+            self._device_token = provisioned_device_token
+            self._x_tt_token = provisioned_tt_token
+            dg_hdrs = self.ticket_guard.build_device_guard_headers(
+                device_token=provisioned_device_token,
+                request_path=Endpoints.DSIGN_DEVICE_GUARD,
+                timestamp_sec=ts + 1,
+            )
+            dsign_req = self.prepare_api_request(
+                "POST",
+                Endpoints.DSIGN_DEVICE_GUARD,
+                params={"token": provisioned_device_token},
+                raw_body=hashlib.sha256(provisioned_device_token.encode("utf-8")).digest(),
+                encrypt=True,
+                host=self.effective_log_host,
+                extra_headers=dg_hdrs,
+                ts=ts + 1,
+            )
+
+            # Phase 4: stateful_authenticated_sign_request (post-DID tag="t=0;n=0", hydrated DID/IID in Unidbg + TicketGuard v3 + ttreq chain)
+            auth_like_req = self.prepare_like_video(
+                "7665165595221970198",
+                digg_type=1,
+                enter_from="others_homepage",
+                ts=ts + 2,
+            )
+            return {
+                "1_init_environment": {
+                    "model": self.profile.device_model,
+                    "openudid": self.profile.openudid,
+                    "ecdsa_public_key_x962": self.ticket_guard.export_public_key_x962_b64(),
+                    "hardware_dna_hash": self.profile.hardware_dna_hash,
+                },
+                "2_register_device_pre_did": pre_reg_req,
+                "3_provision_tokens_and_dsign": dsign_req,
+                "4_stateful_authenticated_sign_request": auth_like_req,
+            }
+        finally:
+            self._device_token = orig_dtok
+            self._x_tt_token = orig_tt
+            if orig_did or orig_iid:
+                self._sync_identity(
+                    DeviceRegistrationResult(
+                        device_id=orig_did,
+                        install_id=orig_iid,
+                        cdid=self.profile.cdid,
+                        openudid=self.profile.openudid,
+                    )
+                )
+
+    def send_device_sdk_stats(self) -> ApiResponse:
+        """Step 5 (`Endpoints.DEVICE_SDK_STATS_COLLECT`): Dispatch hardware & session vitality telemetry to `/service/2/device_sdk/stats_collect/`."""
+        stats_payload = self.lifecycle.build_stats_collect_payload(
+            self.profile,
+            device_id=self.device_id,
+            install_id=self.install_id,
+        )
+        return self.call(
+            "POST",
+            Endpoints.DEVICE_SDK_STATS_COLLECT,
+            json_body=stats_payload,
+            encrypt=True,
+            host=self.effective_log_host,
+        )
+
+    def reinstall_clear(self, *, encrypt_body: bool = True) -> DeviceRegistrationResult:
+        """Simulate Android pm clear / reinstall: preserve openudid + hardware, rotate cdid + clientudid, re-register."""
+        if self.store is not None and self.device_id:
+            self.profile = self.store.prepare_reinstall(self.device_id)
+        else:
+            from dataclasses import replace
+
+            self.profile = replace(
+                self.profile,
+                cdid=str(uuid.uuid4()),
+                clientudid=str(uuid.uuid4()),
+            )
+        self.client.device_id = ""
+        self.client.iid = ""
+        return self.register(activate=True, encrypt_body=encrypt_body, persist=True)
+
+    def common_params(
+        self,
+        ts: int | None = None,
+        req_id: str | None = None,
+        anchor: TemporalAnchor | None = None,
+    ) -> list[tuple[str, str]]:
+        """Return full MuMu-verified APK query params bound to the active DeviceProfile & DID/IID (Δt = 0ms)."""
+        ta = anchor or TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
+        return self.registrar._build_query_params(
+            self.profile,
+            now_s=ta.epoch_sec,
+            now_ms=ta.epoch_ms,
+            req_id=req_id or str(uuid.uuid4()),
+            device_id=self.device_id,
+            iid=self.install_id,
+        )
+
+    def apk_headers(self, *, req_ticket_ms: int, has_did: bool = True) -> dict[str, str]:
+        """Return full MuMu-verified APK baseline HTTP headers + Anti-Akamai / Anti-BDTuring tokens prior to MetaSec signing."""
+        cookies = self.client.export_cookies()
+        is_logged_in = 1 if (cookies.get("sessionid") or self._x_tt_token) else 0
+        hdrs: dict[str, str] = {
+            "accept": "application/json",
+            "accept-encoding": "gzip",
+            "passport-sdk-version": "6030790",
+            "rpc-persist-pyxis-policy-v-tnc": "1",
+            "sdk-version": "2",
+            "user-agent": self.client.user_agent,
+            "x-bd-client-key": self._bd_client_key,
+            "x-bd-kmsv": self._bd_kmsv,
+            "x-metasec-event-source": "native",
+            "x-metasec-pns-event-id": f"pns_v1_{uuid.uuid4().hex}",
+            "x-ss-req-ticket": str(req_ticket_ms),
+            "x-tt-dm-status": f"login={is_logged_in};ct=1;rt={1 if has_did else 7}",
+            "x-tt-pba-enable": "1, 1",
+            "x-tt-request-tag": f"t=0;n={0 if has_did else 1}",
+            "x-tt-store-region": (self._store_country or self.profile.region).lower(),
+            "x-tt-store-region-src": "did",
+            "x-tt-trace-id": generate_tiktok_trace_id(device_id=self.device_id, aid=self.client.aid),
+            "x-vc-bdturing-sdk-version": "2.3.8.i18n",
+            **format_cronet_network_headers(rtt_ms=self.sensor.rtt_ms, access=self.profile.access or "wifi"),
+        }
+        if self._x_tt_token:
+            hdrs["x-tt-token"] = self._x_tt_token
+        if self._cmpl_token:
+            hdrs["x-tt-cmpl-token"] = self._cmpl_token
+        csrf = cookies.get("passport_csrf_token") or cookies.get("passport_csrf_token_default")
+        if csrf:
+            hdrs["x-tt-passport-csrf-token"] = csrf
+        if self._bdturing_verify_ticket:
+            hdrs["x-vc-bdturing-verify-ticket"] = self._bdturing_verify_ticket
+        self.lifecycle.advance_request(now_ms=req_ticket_ms)
+        hdrs.update(self.lifecycle.lifecycle_headers())
+        # Sync gradual battery drain (-0.05%/req) and electrochemical voltage back to active SensorProfile
+        new_lvl = int(self.lifecycle.state.battery_pct)
+        object.__setattr__(self.sensor, "battery_level", new_lvl)
+        object.__setattr__(self.sensor, "battery_voltage_mv", 3600 + int(new_lvl * 7.5))
+        return hdrs
+
+    def prepare_api_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: list[tuple[str, str]] | dict[str, str] | None = None,
+        form: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | list[Any] | None = None,
+        raw_body: bytes | None = None,
+        encrypt: bool = False,
+        compress_type: TTCompressType | str | None = None,
+        host: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        include_common_params: bool = True,
+        ts: int | None = None,
+        anchor: TemporalAnchor | None = None,
+    ) -> dict[str, Any]:
+        """Build, optionally ttEncrypt (via libEncryptor.so) or TTRequestCompressManager-compress,
+        and MetaSec-sign ANY TikTok APK endpoint with Δt=0ms."""
+        active_anchor = anchor if anchor is not None else TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
+        now_s = active_anchor.epoch_sec
+        now_ms = active_anchor.epoch_ms
+        base = (host or self.effective_api_host).rstrip("/")
+        norm_path = path if path.startswith("/") else f"/{path}"
+
+        query_items: list[tuple[str, str]] = []
+        trailing_sig_items: list[tuple[str, str]] = []
+        if encrypt:
+            query_items.append(("tt_data", "a"))
+        if params:
+            raw_pairs = list(params.items()) if isinstance(params, dict) else list(params)
+            for k, v in raw_pairs:
+                if k in ("X-Bogus", "_signature"):
+                    trailing_sig_items.append((k, v))
+                else:
+                    query_items.append((k, v))
+        if include_common_params:
+            existing_keys = {k for k, _ in query_items}
+            for k, v in self.common_params(anchor=active_anchor):
+                if k not in existing_keys:
+                    query_items.append((k, v))
+        if trailing_sig_items:
+            query_items.extend(trailing_sig_items)
+
+        url = self.client.build_url(f"{base}{norm_path}", query_items)
+
+        body_bytes = b""
+        content_type: str | None = None
+        content_encoding: str | None = None
+        if raw_body is not None:
+            body_bytes = raw_body
+            content_type = "application/octet-stream"
+        elif json_body is not None:
+            body_bytes = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
+            content_type = "application/json; charset=utf-8"
+        elif form is not None:
+            body_bytes = urlencode(form).encode("utf-8")
+            content_type = "application/x-www-form-urlencoded; charset=UTF-8"
+
+        final_body, encrypted = maybe_encrypt_body(
+            body_bytes,
+            encrypt=encrypt,
+            use_unidbg=self.use_unidbg,
+            ttencrypt_url=self.client.ttencrypt_url,
+            fallback_python=self.fallback_python,
+        )
+        if encrypted:
+            content_type = "application/octet-stream;tt-data=a"
+        elif compress_type is not None and final_body:
+            final_body, content_encoding = TTRequestCompressManager.compress_body(
+                final_body,
+                compress_type=compress_type,
+            )
+
+        stub = compute_x_ss_stub(final_body) if final_body else ""
+        cookies_dict = {**self.cookie_jar.export_dict(), **self.client.export_cookies()}
+        if extra_headers and extra_headers.get("x-internal-strip-web-session") == "1":
+            extra_headers = {k: v for k, v in extra_headers.items() if k != "x-internal-strip-web-session"}
+            for s_key in ("sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss", "multi_sids", "sid_ucp_v1", "ssid_ucp_v1"):
+                cookies_dict.pop(s_key, None)
+        if self._store_idc:
+            cookies_dict.setdefault("store-idc", self._store_idc)
+        if self._store_country:
+            cookies_dict.setdefault("store-country-code", self._store_country)
+        self._ttreq_seq_id += 1
+        cookies_dict.setdefault("ttreq", calculate_ttreq_token(self._ttreq_seq_id, now_ms, self._ttreq_prev_url))
+        self._ttreq_prev_url = url
+        self.cookie_jar._seq_id = self._ttreq_seq_id
+        self.cookie_jar._prev_url = url
+        cookie_hdr = "; ".join(f"{k}={v}" for k, v in cookies_dict.items())
+        unidbg_profile = self.profile.to_unidbg_device_profile(
+            device_id=self.device_id,
+            install_id=self.install_id,
+        )
+        sig_headers = self.signer.sign(
+            url,
+            stub=stub,
+            cookies=cookie_hdr,
+            device_id=self.device_id,
+            iid=self.install_id,
+            user_agent=self.client.user_agent,
+            khronos=now_s,
+            device_profile=unidbg_profile,
+        )
+
+        headers = self.apk_headers(req_ticket_ms=now_ms, has_did=bool(self.device_id and self.install_id))
+        if self._device_token:
+            headers.update(
+                self.ticket_guard.build_device_guard_headers(
+                    device_token=self._device_token,
+                    request_path=norm_path,
+                    timestamp_sec=now_s,
+                )
+            )
+        if content_type:
+            headers["content-type"] = content_type
+        if content_encoding:
+            headers["content-encoding"] = content_encoding
+        if stub:
+            headers["x-ss-stub"] = stub
+        if cookie_hdr:
+            headers["cookie"] = cookie_hdr
+        if extra_headers:
+            headers.update(extra_headers)
+        headers.update(sig_headers)
+        headers = serialize_canonical_headers(headers)
+
+        return {
+            "method": method.upper(),
+            "url": url,
+            "headers": headers,
+            "body": final_body,
+            "body_encrypted": encrypted,
+            "temporal_anchor_ms": now_ms,
+            "execution_stages": TTNetInterceptorPipeline.STAGE_NAMES,
+            "unidbg_device_profile": unidbg_profile,
+        }
+
+    def call(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: list[tuple[str, str]] | dict[str, str] | None = None,
+        form: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | list[Any] | None = None,
+        raw_body: bytes | None = None,
+        encrypt: bool = False,
+        host: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        include_common_params: bool = True,
+    ) -> ApiResponse:
+        """Prepare, sign, and execute ANY TikTok APK endpoint, harvesting response tokens into DeviceStore."""
+        req = self.prepare_api_request(
+            method,
+            path,
+            params=params,
+            form=form,
+            json_body=json_body,
+            raw_body=raw_body,
+            encrypt=encrypt,
+            host=host,
+            extra_headers=extra_headers,
+            include_common_params=include_common_params,
+        )
+        resp = self.client.execute(req)
+        self._harvest_response_security_keys(resp)
+        if self.store is not None and self.device_id:
+            self.store.touch(self.device_id, cookies=self.client.export_cookies())
+            if self.risk_monitor is not None:
+                self.risk_monitor.check_response(resp, self.device_id, endpoint=path)
+            if path in ("/aweme/v2/feed/", "/aweme/v1/feed/") and resp.ok and isinstance(resp.json_data, dict):
+                if resp.json_data.get("aweme_list"):
+                    self.store.update_trust(
+                        self.device_id,
+                        delta=5,
+                        event="organic_feed_progress",
+                        mark_first_feed=True,
+                    )
+        return resp
+
+    def validate_profile(self) -> list[CoherenceViolation]:
+        """Return any coherence violations on the active DeviceProfile."""
+        return self.validator.validate(self.profile)
+
+    def hardware_dna_matrix(self) -> dict[str, dict[str, Any]]:
+        """Return the complete 10-group MetaSec hardware collector matrix (200+ probe points)."""
+        return build_10group_collector_payload(self.profile, sensor_dict=self.sensor.to_dict())
+
+    def argus_telemetry_frame(self) -> ArgusHardwareTelemetryFrame:
+        """Build the Protobuf-serializable `ArgusHardwareTelemetryFrame` for this device."""
+        return build_argus_telemetry_frame(self.profile, sensor_dict=self.sensor.to_dict())
+
+    def audit_hardware(self) -> HardwareAuditReport:
+        """Run the 12-check open-source HardwareAuditEngine (`nelenkov/android-device-check`,
+        `PlayIntegrityFix`, `xTheEc0/Android-Device-Hardware-Specs-Database`, `rootbeer`,
+        `trustdecision/trustdevice-android`, `AppSentinelLabs`) on the active device."""
+        return HardwareAuditEngine.audit_profile(self.profile, sensor_dict=self.sensor.to_dict())
+
+    def audit_sensors(self) -> SensorAuditReport:
+        """Run the 8-check open-source `SensorAuditEngine` (`varunagrawal/allan_variance_analyzer`,
+        `ori-drs/allan_variance_ros`, `Yossioren/SDIOS`, `NOAA WMM2025`, `rpng/kalibr_allan`,
+        `pfizer-opensource/scikit-digital-health`) on the active `SensorProfile`."""
+        return SensorAuditEngine.audit_sensor_profile(self.sensor, region=self.profile.region)
+
+    def audit_network(self) -> NetworkAuditReport:
+        """Run the 13-check bytecode & open-source `NetworkPacketAuditEngine`
+        (AOSP `GZIPOutputStream`, `libEncryptor.so`, `TTRequestCompressManager`, `X.DD6`,
+        `libsscronet.so`, `FoxIO-LLC/ja4`, `Frontier 0xFEED`) on the active SDK instance."""
+        return NetworkPacketAuditEngine.audit_network(self)
+
+    def audit_unidbg_sandbox(self) -> NetworkAuditReport:
+        """Run the 10-check open-source `UnidbgNativeSandboxAuditEngine`
+        (`Dr-TSNG/NativeDetector`, `ezsecurity-official/Android-Emulator-Hunter`,
+        `Kanxue Anti-Unidbg`, `AFL++ Unicorn CoW Snapshot`, `anjia0532/unidbg-boot-server`,
+        `r0ysue/r0env`, and `DEX v36.5.4 + MuMu Dynamic Social Interaction Suite`)."""
+        return UnidbgNativeSandboxAuditEngine.audit_sandbox_and_interactions(self)
+
+    def audit_all(self) -> dict[str, Any]:
+        """Run all 5 independent certification & diagnostic engines (50 total checks / 500 max points):
+        1. `HardwareAuditEngine` (12 checks, 100 pts)
+        2. `SensorAuditEngine` (8 checks, 100 pts)
+        3. `NetworkPacketAuditEngine` (13 checks, 100 pts)
+        4. `UnidbgNativeSandboxAuditEngine` (10 checks, 100 pts)
+        5. `TikTokSDKDoctor` (7 subsystems, 100 pts)
+        """
+        hw = self.audit_hardware()
+        sn = self.audit_sensors()
+        nw = self.audit_network()
+        ub = self.audit_unidbg_sandbox()
+        doc = self.doctor()
+        total_score = hw.score + sn.score + nw.score + ub.score + doc.total_score
+        max_score = hw.max_score + sn.max_score + nw.max_score + ub.max_score + doc.max_score
+        total_passed = hw.passed_checks + sn.passed_checks + nw.passed_checks + ub.passed_checks + sum(1 for s in doc.subsystems if s.passed)
+        total_checks = hw.total_checks + sn.total_checks + nw.total_checks + ub.total_checks + len(doc.subsystems)
+        all_certified = hw.is_certified and sn.is_certified and nw.is_certified and ub.is_certified and (doc.total_score == 100)
+        return {
+            "total_score": total_score,
+            "max_score": max_score,
+            "passed_checks": total_passed,
+            "total_checks": total_checks,
+            "is_certified": all_certified,
+            "grade": "A+ (FULL_STACK_INDUSTRIAL_CERTIFIED_500_OF_500)" if all_certified else "DEGRADED",
+            "suites": {
+                "1_hardware_dna_audit": {"score": f"{hw.score}/{hw.max_score}", "checks": f"{hw.passed_checks}/{hw.total_checks}", "grade": hw.grade},
+                "2_sensor_imu_audit": {"score": f"{sn.score}/{sn.max_score}", "checks": f"{sn.passed_checks}/{sn.total_checks}", "grade": sn.grade},
+                "3_network_cronet_audit": {"score": f"{nw.score}/{nw.max_score}", "checks": f"{nw.passed_checks}/{nw.total_checks}", "grade": nw.grade},
+                "4_unidbg_sandbox_audit": {"score": f"{ub.score}/{ub.max_score}", "checks": f"{ub.passed_checks}/{ub.total_checks}", "grade": ub.grade},
+                "5_sdk_doctor_suite": {"score": f"{doc.total_score}/{doc.max_score}", "checks": f"{sum(1 for s in doc.subsystems if s.passed)}/{len(doc.subsystems)}", "status": doc.status},
+            },
+        }
+
+    def collected_keys_snapshot(self) -> dict[str, Any]:
+        """Return all collected registration & anti-bot cryptographic keys pinned to this device."""
+        persisted = self.store.get(self.device_id) if (self.store and self.device_id) else None
+        cookies = self.client.export_cookies()
+        return {
+            "device_id": self.device_id,
+            "install_id": self.install_id,
+            "openudid": self.profile.openudid,
+            "cdid": self.profile.cdid,
+            "clientudid": self.profile.clientudid,
+            "google_aid": self.profile.google_aid,
+            "bd_did": self.registration.bd_did if self.registration else "",
+            "ssid": (persisted.ssid if persisted and persisted.ssid else "") or (self.registration.ssid if self.registration else "") or cookies.get("ssid", ""),
+            "device_token": self._device_token,
+            "klink_egdi": self._klink_egdi,
+            "x_tt_token": self._x_tt_token,
+            "store_idc": self._store_idc or cookies.get("store-idc", ""),
+            "store_country": self._store_country or cookies.get("store-country-code", ""),
+            "cmpl_token": self._cmpl_token or cookies.get("cmpl_token", ""),
+            "passport_csrf_token": (persisted.passport_csrf_token if persisted else "") or cookies.get("passport_csrf_token", ""),
+            "bdturing_verify_ticket": self._bdturing_verify_ticket,
+            "tt_ticket_guard_public_key": self.ticket_guard.export_public_key_x962_b64(),
+            "ecdsa_key_pinned": bool(self._ecdsa_private_key_hex),
+            "ttreq_seq_id": self._ttreq_seq_id,
+            "imei": self.profile.imei,
+            "sim_serial_iccid": self.profile.sim_serial_iccid,
+            "mac_address": self.profile.mac_address,
+            "hardware_serial": self.profile.hardware_serial,
+            "widevine_system_id": self.profile.widevine_system_id,
+            "build_fingerprint": self.profile.build_fingerprint,
+            "hardware_dna_hash": self.profile.hardware_dna_hash,
+            "sim_dna_hash": self.profile.sim_dna_hash,
+            "carrier": self.profile.carrier,
+            "mcc_mnc": self.profile.mcc_mnc,
+            "access": self.profile.access,
+            "ac2": self.profile.ac2,
+            "apk_first_install_time": self.profile.apk_first_install_time,
+            "apk_last_update_time": self.profile.effective_apk_last_update_time,
+            "user_period": self.profile.user_period,
+            "device_age_days": self.profile.device_age_days,
+            "launch_times": persisted.launch_times if persisted else 1,
+            "cumulative_active_days": persisted.cumulative_active_days if persisted else 1,
+            "total_watch_time_sec": persisted.total_watch_time_sec if persisted else 0.0,
+            "total_video_play_count": persisted.total_video_play_count if persisted else 0,
+        }
+
+    def mature_to_veteran_device(
+        self,
+        *,
+        age_days: int = 60,
+        warmup_stage: int = 3,
+        min_trust_score: int = 115,
+    ) -> PersistedDevice:
+        """Promote the active device in SQLite `DeviceStore` into a Long-Lived Veteran Device
+        (`apk_first_install_time` backdated by `age_days`, separated `apk_last_update_time`,
+        `user_period=1`, multi-day `launch_times`, `cumulative_active_days`, `total_watch_time_sec`,
+        `warmup_stage=3`, while preserving `hardware_dna_hash`)."""
+        if self.store is None or not self.device_id:
+            raise RegistrationError("Cannot mature device without an active DeviceStore and registered device_id")
+        updated = self.store.mature_device_to_veteran(
+            self.device_id,
+            age_days=age_days,
+            warmup_stage=warmup_stage,
+            min_trust_score=min_trust_score,
+        )
+        self.profile = updated.profile
+        self.registration = updated.registration
+        self._ttreq_seq_id = updated.ttreq_seq_id
+        self.cookie_jar._seq_id = updated.ttreq_seq_id
+        return updated
+
+    def sync_proxy_hardware(
+        self,
+        proxy_url: str,
+        *,
+        network_mode: str | None = None,
+        carrier_hint: str | None = None,
+        probe_live: bool = False,
+        persist: bool = True,
+    ) -> ProxyNetworkProfile:
+        """Bind `proxy_url` and synchronize active `DeviceProfile` SIM/carrier/locale/4G-5G radio telemetry."""
+        aligned_prof, net_prof = align_profile_with_proxy(
+            self.profile,
+            proxy_url,
+            network_mode=network_mode,
+            carrier_hint=carrier_hint,
+            probe_live=probe_live,
+        )
+        self.profile = aligned_prof
+        norm_proxy = self.client.set_proxy(proxy_url) or proxy_url
+        self.proxy = norm_proxy
+        self.transport = self.client.transport
+        self.curl_cffi_transport = CurlCffiCronetTransport(
+            proxy_url=norm_proxy,
+            quic_engine=self.quic_engine,
+            fallback_transport=self.transport,
+        )
+        self.client.user_agent = TikTokDeviceRegistrar._format_ua(self.profile)
+        self.lookup.region = self.profile.region
+        self.lookup.language = self.profile.language
+        self.sensor = SensorProfile.for_region(
+            self.profile.region,
+            imu_chip_name=getattr(self.profile, "imu_chip_name", "LSM6DSV16X"),
+        )
+        if persist and self.store is not None and self.device_id and self.proxy_manager is not None:
+            self.proxy_manager.bind(
+                self.device_id,
+                norm_proxy,
+                expected_region=self.profile.region,
+                sync_hardware=True,
+                network_mode=network_mode,
+                carrier_hint=carrier_hint,
+                probe_live=probe_live,
+            )
+        return net_prof
+
+    def align_proxy_and_warn_geo(self, proxy_url: str) -> ProxyNetworkProfile:
+        """Probe the bound proxy's live egress country and realign the active device profile to it
+        BEFORE any trust bootstrap or login request, so every request in the session is geographically
+        coherent. Logs a warning (never blocks) when the egress country differs from the intended
+        region, since the proxy still masks the real IP."""
+        intended = (self.profile.region or "").upper()
+        net_prof = self.sync_proxy_hardware(proxy_url, probe_live=True, persist=True)
+        egress = (net_prof.region or "").upper()
+        if net_prof.egress_ip and egress and intended and egress != intended:
+            logging.getLogger("tiktok_sdk.credential_login").warning(
+                "Proxy egress country %s differs from intended region %s (egress_ip=%s asn=%s); "
+                "device profile realigned to egress before trust bootstrap and login",
+                egress,
+                intended,
+                net_prof.egress_ip,
+                net_prof.asn_org,
+            )
+        return net_prof
+
+    def trust_status(self) -> dict[str, Any]:
+        """Inspect active device trust score, warmup stage, collected keys, 10-group hardware DNA & sensor telemetry."""
+        violations = [str(v) for v in self.validate_profile()]
+        persisted = self.store.get(self.device_id) if (self.store and self.device_id) else None
+        argus_frame = self.argus_telemetry_frame()
+        return {
+            "device_id": self.device_id,
+            "region": self.profile.region,
+            "model": self.profile.device_model,
+            "build_fingerprint": self.profile.build_fingerprint,
+            "trust_score": persisted.trust_score if persisted else 0,
+            "warmup_stage": persisted.warmup_stage if persisted else 0,
+            "risk_flags": persisted.risk_flags if persisted else [],
+            "proxy": persisted.proxy if persisted else self.proxy,
+            "api_call_count": persisted.api_call_count if persisted else 0,
+            "coherence_violations": violations,
+            "collected_security_keys": self.collected_keys_snapshot(),
+            "argus_protobuf_len_bytes": len(argus_frame.to_protobuf_bytes()),
+            "gravity_norm_ms2": round(argus_frame.gravity_norm, 5),
+            "hardware_audit": self.audit_hardware().to_dict(),
+            "sensor_audit": self.audit_sensors().to_dict(),
+            "network_audit": self.audit_network().to_dict(),
+            "unidbg_sandbox_audit": self.audit_unidbg_sandbox().to_dict(),
+            "sensor_snapshot": self.sensor.to_dict(),
+        }
+
+    # --- Built-in APK Core & Lookup Endpoints ---
+
+    def activate(self) -> dict[str, Any]:
+        return self.registrar.activate_device(self.profile, self.device_id, self.install_id)
+
+    def log_settings(self) -> ApiResponse:
+        return self.call("GET", "/service/2/log_settings/", host=self.effective_log_host)
+
+    def compliance_settings(self) -> ApiResponse:
+        return self.call("GET", "/tiktok/v1/ultimate/cmpl/settings/")
+
+    def send_app_log(self, events: list[dict[str, Any]] | None = None, encrypt: bool = True) -> ApiResponse:
+        payload = self.registrar.build_register_payload_dict(self.profile)
+        payload["header"]["device_id"] = self.device_id
+        payload["header"]["install_id"] = self.install_id
+        payload["event_v3"] = events or []
+        return self.call("POST", "/service/2/app_log/", json_body=payload, encrypt=encrypt, host=self.effective_log_host)
+
+    def send_browsing_precondition(
+        self,
+        aweme_id: str = "7290123456789012345",
+        watch_duration_sec: float = 4.2,
+    ) -> ApiResponse:
+        """Synthesize and dispatch AppLog browsing precondition (`launch` -> `feed_show` -> `video_play` -> `slide_slip` -> `terminate`)."""
+        persisted = self.store.get(self.device_id) if (self.store and self.device_id) else None
+        launches = persisted.launch_times if persisted else (15 if self.profile.user_period == 1 else 1)
+        is_first = 0 if (self.profile.user_period == 1 or launches > 1) else 1
+        events = self.applog_precondition.build_browsing_chain(
+            aweme_id=aweme_id,
+            watch_duration_sec=watch_duration_sec,
+            sensor_snapshot=self.sensor.to_dict(),
+            is_first_time=is_first,
+            launch_times=launches,
+            user_period=self.profile.user_period,
+            include_terminate=(launches > 1),
+        )
+        return self.send_app_log(events=events, encrypt=True)
+
+    def prepare_interaction_with_telemetry(
+        self,
+        action_type: str,
+        aweme_id: str,
+        *,
+        enter_from: str = "homepage_hot",
+        watch_duration_sec: float | None = 4.5,
+        comment_text: str = "Awesome video!",
+        target_user_id: str = "7506796457644917782",
+        target_sec_user_id: str = "MS4wLjABAAAA_sec_uid",
+        ts: int | None = None,
+        seed: int | None = 42,
+    ) -> dict[str, Any]:
+        """Prepare a causally synchronized (1) Precondition AppLog Batch (`POST /service/2/app_log/?tt_data=a`
+        containing Cubic Bézier + Minimum-Jerk `slide_slip`, `feed_show`, `video_play`, `play_time`, and `click_*`
+        with coupled IMU recoil) and (2) the anchored Social Interaction Request (`like`/`comment`/`follow`/`collect`/`repost`)
+        sharing the exact same `TemporalAnchor` (`t_tap == _rticket == x-ss-req-ticket`) and chained `ttreq` cookie."""
+        anchor = TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
+        kin_bundle = self.applog_precondition.build_interaction_precondition_chain(
+            aweme_id=aweme_id,
+            action_type=action_type,
+            enter_from=enter_from,
+            watch_duration_sec=watch_duration_sec,
+            action_time_ms=anchor.epoch_ms,
+            sensor_snapshot=self.sensor.to_dict(),
+            seed=seed,
+        )
+        applog_payload = self.registrar.build_register_payload_dict(self.profile, now_ms=anchor.epoch_ms - 50)
+        applog_payload["header"]["device_id"] = self.device_id
+        applog_payload["header"]["install_id"] = self.install_id
+        applog_payload["event_v3"] = kin_bundle["events_v3"]
+        applog_req = self.prepare_api_request(
+            "POST",
+            "/service/2/app_log/",
+            json_body=applog_payload,
+            encrypt=True,
+            host=self.effective_log_host,
+            ts=anchor.epoch_sec,
+            anchor=anchor,
+        )
+
+        act = action_type.lower().strip()
+        if act == "comment":
+            action_req = self.prepare_post_comment(aweme_id, comment_text, enter_from=enter_from, ts=anchor.epoch_sec)
+        elif act == "follow":
+            action_req = self.prepare_follow_user(target_user_id, target_sec_user_id, enter_from=enter_from, ts=anchor.epoch_sec)
+        elif act == "collect":
+            action_req = self.prepare_collect_video(aweme_id, action=1, enter_from=enter_from, ts=anchor.epoch_sec)
+        elif act == "repost":
+            action_req = self.prepare_repost_video(aweme_id, text=comment_text, enter_from=enter_from, ts=anchor.epoch_sec)
+        else:
+            action_req = self.prepare_like_video(aweme_id, digg_type=1, enter_from=enter_from, ts=anchor.epoch_sec)
+
+        return {
+            "kinematic_bundle": kin_bundle,
+            "precondition_applog_request": applog_req,
+            "interaction_request": action_req,
+        }
+
+    def register_packet_enricher(self, enricher: FeaturePacketEnricherProtocol) -> None:
+        """Register a polymorphic `FeaturePacketEnricherProtocol` (`X.C1MU<C35329DtU>`) into the outgoing packet pipeline."""
+        self.packet_pipeline.register(enricher)
+
+    def register_feature_callback(
+        self,
+        tag: str,
+        callback: Any,
+        *,
+        priority: int = 100,
+        category: str | None = None,
+        path_prefix: str | None = None,
+    ) -> CallbackPacketEnricher:
+        """Register a custom feature enrichment callback that runs BEFORE compression, `X-SS-STUB`, and MetaSec signing."""
+        return self.packet_pipeline.register_callback(
+            tag=tag,
+            callback=callback,
+            priority=priority,
+            category=category,
+            path_prefix=path_prefix,
+        )
+
+    def bind_sec_uid(self, uid: str, sec_uid: str) -> None:
+        """Bind a `uid -> sec_uid` pair in `SecUidPairEnricher` (`X.C35363Du2.LJIIIIZZ`, `classes6.dex`)."""
+        self.packet_pipeline.bind_sec_uid(uid, sec_uid)
+
+    # --- High-Level DEX v36.5.4 + MuMu Dynamic Social Interaction Suite ---
+
+    def prepare_like_video(
+        self,
+        aweme_id: str,
+        *,
+        digg_type: int = 1,
+        enter_from: str = "homepage_hot",
+        friends_upvote: bool = False,
+        use_dex_get: bool = True,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare signed Video Like (`digg_type=1`) or Unlike (`digg_type=0`) request matching
+        `FeedActionApi.java:46` (`@OUO("/aweme/v1/commit/item/digg/")`) & `VideoDiggVM.Nc1` (`classes7.dex`).
+        """
+        from .api_catalog import resolve_channel_id
+
+        fields = {
+            "aweme_id": str(aweme_id),
+            "enter_from": enter_from,
+            "friends_upvote": "true" if friends_upvote else "false",
+            "type": str(int(digg_type)),
+            "channel_id": str(resolve_channel_id(enter_from)),
+        }
+        if use_dex_get:
+            return self.prepare_catalog_request("dex_like_video_get", params=fields, ts=ts)
+        return self.prepare_catalog_request("like_video", payload=fields, ts=ts)
+
+    def like_video(
+        self,
+        aweme_id: str,
+        *,
+        digg_type: int = 1,
+        enter_from: str = "homepage_hot",
+        friends_upvote: bool = False,
+        use_dex_get: bool = True,
+    ) -> ApiResponse:
+        """Execute Video Like (`digg_type=1`) or Unlike (`digg_type=0`) on `/aweme/v1/commit/item/digg/`."""
+        req = self.prepare_like_video(
+            aweme_id,
+            digg_type=digg_type,
+            enter_from=enter_from,
+            friends_upvote=friends_upvote,
+            use_dex_get=use_dex_get,
+        )
+        resp = self.client.execute(req)
+        self._harvest_response_security_keys(resp)
+        return resp
+
+    def prepare_like_comment(
+        self,
+        cid: str,
+        aweme_id: str,
+        *,
+        digg_type: int = 1,
+        enter_from: str = "homepage_hot",
+        use_dex_get: bool = True,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare signed Comment Like (`digg_type=1`), Unlike (`2`), Dislike (`3`), or Undislike (`4`)
+        request matching `CommentApi.java:88` (`@OUI("/aweme/v1/comment/digg/")`) & `CommentLikeViewModel.java:159`.
+        """
+        from .api_catalog import resolve_channel_id
+
+        fields = {
+            "cid": str(cid),
+            "aweme_id": str(aweme_id),
+            "digg_type": str(int(digg_type)),
+            "channel_id": str(resolve_channel_id(enter_from)),
+        }
+        if use_dex_get:
+            return self.prepare_catalog_request("dex_like_comment_get", params=fields, ts=ts)
+        return self.prepare_catalog_request("like_comment", payload=fields, ts=ts)
+
+    def like_comment(
+        self,
+        cid: str,
+        aweme_id: str,
+        *,
+        digg_type: int = 1,
+        enter_from: str = "homepage_hot",
+        use_dex_get: bool = True,
+    ) -> ApiResponse:
+        """Execute Comment Like/Unlike/Dislike on `/aweme/v1/comment/digg/`."""
+        req = self.prepare_like_comment(
+            cid,
+            aweme_id,
+            digg_type=digg_type,
+            enter_from=enter_from,
+            use_dex_get=use_dex_get,
+        )
+        resp = self.client.execute(req)
+        self._harvest_response_security_keys(resp)
+        return resp
+
+    def prepare_post_comment(
+        self,
+        aweme_id: str,
+        text: str,
+        *,
+        reply_id: str = "",
+        reply_to_reply_id: str = "",
+        enter_from: str = "homepage_hot",
+        is_self_see: int = 0,
+        skip_rethink: int = 0,
+        publish_scenario: int = 0,
+        action_type: int = 0,
+        text_extra: str = "[]",
+        image_extra: str = "[]",
+        sticker_info: str = "",
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare signed Comment Publish request matching `CommentApi.java:113-155` & `CommentApiV2.java:56-98`
+        (`@OUL("/aweme/v1/comment/publish/") @OUX` FormUrlEncoded) + `TabletCommonParamsInterceptor`.
+        """
+        from .api_catalog import resolve_channel_id
+
+        form_payload = {
+            "aweme_id": str(aweme_id),
+            "text": str(text),
+            "reply_id": str(reply_id),
+            "text_extra": str(text_extra),
+            "image_extra": str(image_extra),
+            "sticker_info": str(sticker_info),
+            "is_self_see": str(int(is_self_see)),
+            "reply_to_reply_id": str(reply_to_reply_id),
+            "channel_id": str(resolve_channel_id(enter_from)),
+            "action_type": str(int(action_type)),
+            "ad_info": "",
+            "publish_scenario": str(int(publish_scenario)),
+            "skip_rethink": str(int(skip_rethink)),
+            "current_shown_count": "0",
+        }
+        return self.prepare_catalog_request("post_comment", payload=form_payload, ts=ts)
+
+    def post_comment(
+        self,
+        aweme_id: str,
+        text: str,
+        *,
+        reply_id: str = "",
+        reply_to_reply_id: str = "",
+        enter_from: str = "homepage_hot",
+        is_self_see: int = 0,
+        skip_rethink: int = 0,
+    ) -> ApiResponse:
+        """Publish a comment on `/aweme/v1/comment/publish/` (live-verified `status_code=0`, returns `comment.cid`)."""
+        req = self.prepare_post_comment(
+            aweme_id,
+            text,
+            reply_id=reply_id,
+            reply_to_reply_id=reply_to_reply_id,
+            enter_from=enter_from,
+            is_self_see=is_self_see,
+            skip_rethink=skip_rethink,
+        )
+        resp = self.client.execute(req)
+        self._harvest_response_security_keys(resp)
+        return resp
+
+    def prepare_delete_comment(
+        self,
+        cid: str,
+        *,
+        enter_from: str = "homepage_hot",
+        action: int = 1,
+        scenario: int = 0,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare signed Comment Delete request matching `CommentApi.java:81-86` (`POST /aweme/v1/comment/delete/`)."""
+        from .api_catalog import resolve_channel_id
+
+        form_payload = {
+            "cid": str(cid),
+            "channel_id": str(resolve_channel_id(enter_from)),
+            "action": str(int(action)),
+            "scenario": str(int(scenario)),
+        }
+        return self.prepare_catalog_request("delete_comment", payload=form_payload, ts=ts)
+
+    def delete_comment(
+        self,
+        cid: str,
+        *,
+        enter_from: str = "homepage_hot",
+        action: int = 1,
+        scenario: int = 0,
+    ) -> ApiResponse:
+        """Delete a comment by `cid` on `/aweme/v1/comment/delete/` (live-verified `status_code=0`)."""
+        req = self.prepare_delete_comment(cid, enter_from=enter_from, action=action, scenario=scenario)
+        resp = self.client.execute(req)
+        self._harvest_response_security_keys(resp)
+        return resp
+
+    def prepare_follow_user(
+        self,
+        user_id: str = "",
+        sec_user_id: str = "",
+        *,
+        follow_type: int = 1,
+        enter_from: str = "homepage_hot",
+        from_scene: int = 19,
+        from_pre: int = 13,
+        item_id: str = "",
+        rec_type: str = "",
+        use_dex_get: bool = True,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare signed Follow (`follow_type=1`) or Unfollow (`follow_type=0`) request matching
+        `SocialFollowApi.java:22`, `CommonFollowApi.java:26`, and `X/WZF.java:10-46` (`classes16.dex`).
+        """
+        from .api_catalog import resolve_channel_id
+
+        if user_id and sec_user_id:
+            self.bind_sec_uid(user_id, sec_user_id)
+        anchor = TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
+        fields: dict[str, str] = {
+            "type": str(int(follow_type)),
+            "channel_id": str(resolve_channel_id(enter_from)),
+            "from": str(int(from_scene)),
+            "from_pre": str(int(from_pre)),
+            "action_time": str(anchor.epoch_ms),
+            "is_network_available": "true",
+        }
+        if user_id:
+            fields["user_id"] = str(user_id)
+        if sec_user_id:
+            fields["sec_user_id"] = str(sec_user_id)
+        if item_id:
+            fields["item_id"] = str(item_id)
+        if rec_type:
+            fields["rec_type"] = str(rec_type)
+        if use_dex_get:
+            return self.prepare_catalog_request("dex_follow_user_get", params=fields, ts=ts)
+        return self.prepare_catalog_request("follow_user", payload=fields, ts=ts)
+
+    def follow_user(
+        self,
+        user_id: str = "",
+        sec_user_id: str = "",
+        *,
+        follow_type: int = 1,
+        enter_from: str = "homepage_hot",
+        from_scene: int = 19,
+        from_pre: int = 13,
+        item_id: str = "",
+        rec_type: str = "",
+        use_dex_get: bool = True,
+    ) -> ApiResponse:
+        """Execute Follow (`follow_type=1`) or Unfollow (`follow_type=0`) on `/aweme/v1/commit/follow/user/`."""
+        req = self.prepare_follow_user(
+            user_id=user_id,
+            sec_user_id=sec_user_id,
+            follow_type=follow_type,
+            enter_from=enter_from,
+            from_scene=from_scene,
+            from_pre=from_pre,
+            item_id=item_id,
+            rec_type=rec_type,
+            use_dex_get=use_dex_get,
+        )
+        resp = self.client.execute(req)
+        self._harvest_response_security_keys(resp)
+        return resp
+
+    def prepare_collect_video(
+        self,
+        aweme_id: str,
+        *,
+        action: int = 1,
+        collect_privacy_setting: int = 0,
+        use_dex_get: bool = True,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare signed Collect/Favorite (`action=1`) or Uncollect (`action=0`) request matching
+        `FavoriteAwemeApi.java:10` (`@OUI("/aweme/v1/aweme/collect/")`) & `X/C47132IeN.java:88` (`classes7.dex`).
+        """
+        fields = {
+            "aweme_id": str(aweme_id),
+            "action": str(int(action)),
+            "collect_privacy_setting": str(int(collect_privacy_setting)),
+        }
+        if use_dex_get:
+            return self.prepare_catalog_request("dex_collect_video_get", params=fields, ts=ts)
+        return self.prepare_catalog_request("collect_video", payload=fields, ts=ts)
+
+    def collect_video(
+        self,
+        aweme_id: str,
+        *,
+        action: int = 1,
+        collect_privacy_setting: int = 0,
+        use_dex_get: bool = True,
+    ) -> ApiResponse:
+        """Execute Collect/Favorite (`action=1`) or Uncollect (`action=0`) on `/aweme/v1/aweme/collect/`."""
+        req = self.prepare_collect_video(
+            aweme_id,
+            action=action,
+            collect_privacy_setting=collect_privacy_setting,
+            use_dex_get=use_dex_get,
+        )
+        resp = self.client.execute(req)
+        self._harvest_response_security_keys(resp)
+        return resp
+
+    def prepare_repost_video(
+        self,
+        aweme_id: str,
+        *,
+        text: str = "",
+        skip_rethink: int = 0,
+        batch: bool = False,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare signed Video Repost (Upvote) request matching `UpvoteApi.java:30-46` (`classes9.dex`)."""
+        if batch:
+            return self.prepare_catalog_request(
+                "upvote_batch_publish",
+                payload={"item_ids": f"[{aweme_id}]", "experiment_map": "{}"},
+                ts=ts,
+            )
+        return self.prepare_catalog_request(
+            "upvote_publish",
+            payload={
+                "item_id": str(aweme_id),
+                "text": str(text),
+                "skip_rethink": str(int(skip_rethink)),
+                "text_extra": "[]",
+                "image_extra": "[]",
+                "experiment_map": "{}",
+            },
+            ts=ts,
+        )
+
+    def repost_video(
+        self,
+        aweme_id: str,
+        *,
+        text: str = "",
+        skip_rethink: int = 0,
+        batch: bool = False,
+    ) -> ApiResponse:
+        """Execute Video Repost (Upvote) on `/tiktok/v1/upvote/publish` or `/tiktok/v1/upvote/batch_publish/`."""
+        req = self.prepare_repost_video(aweme_id, text=text, skip_rethink=skip_rethink, batch=batch)
+        resp = self.client.execute(req)
+        self._harvest_response_security_keys(resp)
+        return resp
+
+    # --- High-Level Feature Pipelines: Video Upload, Creator Programs, Violations & Re-apply ---
+
+    def prepare_video_upload_pipeline(
+        self,
+        video_bytes: bytes,
+        spec: ExtendedPublishVideoSpec,
+        *,
+        auth_response: dict[str, Any] | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Construct the complete 5-Phase Video Upload & Feed Publication bundle (`libbdvideouploader.so`
+        + `AWSV4Auth.java` + `classes10.dex` `/aweme/v1/create/aweme/`):
+        - `applog_precondition_events`: 4 organic BDTracker editing & publish events (`enter_video_edit_page`
+          -> `video_edit` -> `video_cover_select` -> `video_publish_click`)
+        - `phase1_authkey_request`: signed `/aweme/v1/upload/authkey/` with hardware SoC codec & ByteBench `device_score`
+        - `phase2_vod_apply_request`: AWS4-HMAC-SHA256 signed `/top/v1?Action=ApplyUploadInner`
+        - `phase3_tos_multipart`: AWS4-HMAC-SHA256 signed `init`, `transfer` chunks (with IEEE 802.3 CRC32), and `finish`
+        - `phase4_vod_commit_request`: AWS4-HMAC-SHA256 signed `/top/v1?Action=CommitUploadInner`
+        - `phase5_create_aweme_request`: Polymorphically enriched & MetaSec/TicketGuard-signed `/aweme/v1/create/aweme/`
+        """
+        hw_codec = VideoPublishHardwareCodecEnricher.select_hardware_video_codec(self.profile)
+        dev_score = float(VideoPublishHardwareCodecEnricher.compute_bytebench_device_score(self.profile))
+        creation_id = spec.creation_id or str(uuid.uuid4())
+        precondition_events = self.applog_precondition.build_video_publish_chain(
+            video_id=spec.video_id,
+            creation_id=creation_id,
+            duration_ms=spec.video_duration_ms,
+            cover_tsp=spec.cover_tsp,
+            privacy=int(spec.privacy),
+            is_hash_tag=spec.is_hash_tag,
+            hw_codec=hw_codec,
+            device_score=dev_score,
+        )
+        phase1_authkey = self.prepare_catalog_request("upload_authkey", ts=ts)
+        sts2_auth = self.video_uploader.parse_authkey_response(auth_response or {})
+        phase2_vod_apply = self.video_uploader.build_vod_top_v1_request(
+            method="GET",
+            action="ApplyUploadInner",
+            auth=sts2_auth,
+            extra_params={"FileType": "media", "SpaceName": sts2_auth.space_name, "UploadNum": "1"},
+        )
+        slices = self.video_uploader.slice_video_bytes(video_bytes, slice_size=sts2_auth.slice_size)
+        tos_init = self.video_uploader.build_tos_init_request(sts2_auth)
+        tos_transfers = [self.video_uploader.build_tos_slice_transfer_request(sts2_auth, ch) for ch in slices]
+        tos_finish = self.video_uploader.build_tos_finish_request(sts2_auth, slices)
+        commit_body = json.dumps(
+            {"SpaceName": sts2_auth.space_name, "SessionKey": f"sess_{sts2_auth.tos_key}"},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        phase4_vod_commit = self.video_uploader.build_vod_top_v1_request(
+            method="POST",
+            action="CommitUploadInner",
+            auth=sts2_auth,
+            extra_params={"SpaceName": sts2_auth.space_name},
+            body=commit_body,
+        )
+        create_form = self.video_uploader.build_create_aweme_form_payload(spec)
+        create_form["creation_id"] = creation_id
+        phase5_create_aweme = self.prepare_catalog_request("create_aweme", payload=create_form, ts=ts)
+        return {
+            "creation_id": creation_id,
+            "hardware_video_codec": hw_codec,
+            "bytebench_device_score": dev_score,
+            "applog_precondition_events": precondition_events,
+            "phase1_authkey_request": phase1_authkey,
+            "phase2_vod_apply_request": phase2_vod_apply,
+            "phase3_tos_multipart": {
+                "init_request": tos_init,
+                "slice_transfer_requests": tos_transfers,
+                "finish_request": tos_finish,
+                "slice_count": len(slices),
+            },
+            "phase4_vod_commit_request": phase4_vod_commit,
+            "phase5_create_aweme_request": phase5_create_aweme,
+        }
+
+    def upload_video(
+        self,
+        video_path: str = "",
+        *,
+        caption: str = "",
+        tags: list[str] | None = None,
+        privacy: VideoPrivacy = VideoPrivacy.PUBLIC,
+        allow_comment: bool = True,
+        allow_duet: bool = True,
+        allow_stitch: bool = True,
+        allow_react: bool = True,
+        cover_tsp: float = 0.5,
+        music_id: str = "",
+        schedule_time: int = 0,
+        sanitize_container: bool = True,
+        reencode_audio: bool = False,
+        use_studio_web_publish: bool = False,
+        run_content_precheck: bool = False,
+        emit_applog_precondition: bool = True,
+        upload_binary_only: bool = False,
+        slice_size: int = DEFAULT_VIDEO_SLICE_SIZE,
+        video_bytes: bytes = b"",
+        progress_callback: Any = None,
+        dry_run: bool = False,
+    ) -> VideoUploadResult:
+        """Execute or simulate the complete 5-Stage TikTok Video Upload & Feed Publication flow
+        via `TikTokVideoUploadOrchestrator` (`sdk.video_upload_orchestrator`)."""
+        task = VideoUploadTask(
+            video_path=video_path,
+            caption=caption,
+            tags=list(tags or []),
+            privacy=privacy,
+            allow_comment=allow_comment,
+            allow_duet=allow_duet,
+            allow_stitch=allow_stitch,
+            allow_react=allow_react,
+            cover_tsp=cover_tsp,
+            music_id=music_id,
+            schedule_time=schedule_time,
+            sanitize_container=sanitize_container,
+            reencode_audio=reencode_audio,
+            use_studio_web_publish=use_studio_web_publish,
+            run_content_precheck=run_content_precheck,
+            emit_applog_precondition=emit_applog_precondition,
+            upload_binary_only=upload_binary_only,
+            slice_size=slice_size,
+            video_bytes=video_bytes,
+        )
+        return self.video_upload_orchestrator.execute_upload(
+            task,
+            progress_callback=progress_callback,
+            dry_run=dry_run,
+        )
+
+    def prepare_creator_programs_overview(self, *, ts: int | None = None) -> dict[str, Any]:
+        """Prepare signed requests for fetching Creator Rewards Program (CRP), Creator Plus,
+        Monetization Center (`m10n_center`), and hidden Lynx/Roma incentive campaigns.
+        """
+        return {
+            "creator_tools": self.prepare_catalog_request("creator_tools", ts=ts),
+            "creator_plus_features": self.prepare_catalog_request("creator_plus_features", ts=ts),
+            "m10n_entry": self.prepare_catalog_request("creator_m10n_entry", ts=ts),
+            "m10n_all_programs": self.prepare_catalog_request("creator_m10n_all_programs", ts=ts),
+            "m10n_balance_details": self.prepare_catalog_request("creator_m10n_balance_details", ts=ts),
+            "m10n_reward_analytics": self.prepare_catalog_request("creator_m10n_reward_analytics", ts=ts),
+            "crp_status": self.prepare_catalog_request("creator_monetization_status", ts=ts),
+            "crp_dashboard": self.prepare_catalog_request("creator_monetization_dashboard", ts=ts),
+            "hidden_campaigns": [asdict(c) for c in VERIFIED_HIDDEN_CAMPAIGNS],
+        }
+
+    def prepare_violation_and_strike_audit(
+        self,
+        *,
+        aweme_id: str = "7290001112223334445",
+        violation_id: str = "viol_99887766",
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare signed requests for inspecting Account Strikes, Policy Warnings,
+        Video Originality Violations (`AppealApi.java`, `classes15/22.dex`), and Channel Health.
+        """
+        return {
+            "violation_list_v1": self.prepare_catalog_request("violation_list_v1", ts=ts),
+            "violation_detail_v2": self.prepare_catalog_request(
+                "violation_detail_v2",
+                params={"aweme_id": aweme_id, "violation_id": violation_id},
+                ts=ts,
+            ),
+            "appeal_status_v2": self.prepare_catalog_request("appeal_status_v2", ts=ts),
+            "account_ban_detail_v1": self.prepare_catalog_request("account_ban_detail_v1", ts=ts),
+            "crp_video_violations": self.prepare_catalog_request("creator_monetization_violations", ts=ts),
+            "crp_violation_detail": self.prepare_catalog_request(
+                "creator_monetization_violation_detail",
+                params={"aweme_id": aweme_id, "violation_id": violation_id},
+                ts=ts,
+            ),
+            "video_audit_detail": self.prepare_catalog_request(
+                "video_audit_detail",
+                params={"aweme_id": aweme_id},
+                ts=ts,
+            ),
+            "creator_account_health": self.prepare_catalog_request("creator_account_health", ts=ts),
+            "web_moderation_penalties": self.prepare_catalog_request("web_moderation_penalties", ts=ts),
+        }
+
+    def prepare_creator_appeal_and_reapply(
+        self,
+        *,
+        aweme_id: str = "7290001112223334445",
+        violation_id: str = "viol_99887766",
+        reason_type: AppealReasonType = AppealReasonType.ORIGINAL_CREATION,
+        appeal_text: str = "Original 1080p60 self-shot video; timeline project proof attached.",
+        evidence_bytes: bytes = b"RAW_TIMELINE_PROJECT_PROOF_BYTES",
+        evidence_type: EvidenceType = EvidenceType.TIMELINE_PROJECT,
+        evidence_filename: str = "timeline_project_proof.mp4",
+        pledge: ReinstatementPledgeSpec | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare signed requests for uploading appeal evidence, disputing a video strike,
+        checking 30-day cooldown eligibility, and re-enrolling in Creator Rewards Program
+        (`/aweme/v1/creator/monetization/reapply/` & Lynx-bypass `/tiktok/v1/creator/plus/enroll`).
+        """
+        evidence_upload_req = self.prepare_catalog_request(
+            "creator_monetization_evidence_upload",
+            raw_body=evidence_bytes,
+            extra_headers={
+                "x-evidence-type": evidence_type.value,
+                "x-evidence-filename": evidence_filename,
+            },
+            ts=ts,
+        )
+        attachment = EvidenceAttachment(
+            evidence_type=evidence_type,
+            tos_uri=f"tos://musical.ly/{evidence_filename}",
+            file_name=evidence_filename,
+            description=appeal_text,
+        )
+        appeal_payload = self.creator_suite.build_violation_appeal_payload(
+            aweme_id=aweme_id,
+            violation_id=violation_id,
+            reason_type=reason_type,
+            appeal_text=appeal_text,
+            evidence_attachments=[attachment],
+        )
+        violation_appeal_req = self.prepare_catalog_request(
+            "creator_monetization_appeal",
+            payload=appeal_payload,
+            ts=ts,
+        )
+        eligibility_req = self.prepare_catalog_request("creator_monetization_reapply_eligibility", ts=ts)
+        pledge_payload = self.creator_suite.build_reapply_pledge_payload(pledge)
+        reapply_crp_req = self.prepare_catalog_request(
+            "creator_monetization_reapply",
+            payload=pledge_payload,
+            ts=ts,
+        )
+        direct_creator_plus_enroll_req = self.prepare_catalog_request("creator_plus_enroll", ts=ts)
+        retroactive_payout_req = self.prepare_catalog_request(
+            "creator_monetization_retroactive",
+            params={"aweme_id": aweme_id},
+            ts=ts,
+        )
+        return {
+            "evidence_upload_request": evidence_upload_req,
+            "violation_appeal_request": violation_appeal_req,
+            "reapply_eligibility_request": eligibility_req,
+            "reapply_crp_request": reapply_crp_req,
+            "direct_creator_plus_enroll_request": direct_creator_plus_enroll_req,
+            "retroactive_payout_request": retroactive_payout_req,
+        }
+
+    def prepare_activate_all_creator_rewards(
+        self,
+        *,
+        pledge: ReinstatementPledgeSpec | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare signed wire requests to inspect all 6 UI button-hiding gates and activate
+        100% of Creator Rewards & Monetization sub-programs discovered in `com.ss.android.ugc.aweme.creatortools.*`:
+        1. `ui_gate_inspection`: `creator_tools`, `creator_plus_features`, `ba_quit_check`, `appeal_status_v2`, `reapply_eligibility`
+        2. `crp_and_creator_plus_activation`: `creator_monetization_status`, `creator_monetization_apply`, `creator_monetization_reapply`, `creator_plus_enroll`
+        3. `m10n_center_full_suite`: `entry`, `all_programs`, `landing`, `balance_details`, `reward_analytics`, `settings`, `task_list`
+        4. `video_gifts_activation`: `video_gift_eligibility` (`GET /tiktok/v1/gift/eligibility/`) + `video_gift_setting` (`POST /tiktok/v1/gift/setting/` with `accept_video_gift=1`)
+        5. `affiliate_and_series_activation`: `dex_affiliate_ttshop_showcase` (`GET /api/v1/affiliate/account/ttshop/showcase`) + `paid_content_creator_collections` (`GET /tiktok/v1/paid_content/creator/collections/`)
+        6. `ad_auth_and_milestone_sync`: `ad_authorization_update` (`POST /aweme/v1/ad/authorization/update/`) + `creator_record_event` (`POST /tiktok/v1/creator/record_event`)
+        """
+        pledge_payload = self.creator_suite.build_reapply_pledge_payload(pledge)
+        return {
+            "ui_gate_inspection": {
+                "creator_tools": self.prepare_catalog_request("creator_tools", ts=ts),
+                "creator_plus_features": self.prepare_catalog_request("creator_plus_features", ts=ts),
+                "ba_quit_check": self.prepare_catalog_request("ba_quit_check", ts=ts),
+                "appeal_status_v2": self.prepare_catalog_request("appeal_status_v2", ts=ts),
+                "reapply_eligibility": self.prepare_catalog_request("creator_monetization_reapply_eligibility", ts=ts),
+            },
+            "crp_and_creator_plus_activation": {
+                "crp_status": self.prepare_catalog_request("creator_monetization_status", ts=ts),
+                "crp_apply": self.prepare_catalog_request("creator_monetization_apply", ts=ts),
+                "crp_reapply": self.prepare_catalog_request("creator_monetization_reapply", payload=pledge_payload, ts=ts),
+                "creator_plus_enroll": self.prepare_catalog_request("creator_plus_enroll", ts=ts),
+            },
+            "m10n_center_full_suite": {
+                "m10n_entry": self.prepare_catalog_request("creator_m10n_entry", ts=ts),
+                "m10n_all_programs": self.prepare_catalog_request("creator_m10n_all_programs", ts=ts),
+                "m10n_landing": self.prepare_catalog_request("creator_m10n_landing", ts=ts),
+                "m10n_balance_details": self.prepare_catalog_request("creator_m10n_balance_details", ts=ts),
+                "m10n_reward_analytics": self.prepare_catalog_request("creator_m10n_reward_analytics", ts=ts),
+                "m10n_settings": self.prepare_catalog_request("creator_m10n_settings", ts=ts),
+                "m10n_task_list": self.prepare_catalog_request("creator_m10n_task_list", ts=ts),
+            },
+            "video_gifts_activation": {
+                "video_gift_eligibility": self.prepare_catalog_request("video_gift_eligibility", ts=ts),
+                "video_gift_enable": self.prepare_catalog_request("video_gift_setting", payload={"accept_video_gift": "1"}, ts=ts),
+            },
+            "affiliate_and_series_activation": {
+                "ttshop_showcase": self.prepare_catalog_request("dex_affiliate_ttshop_showcase", ts=ts),
+                "paid_content_series": self.prepare_catalog_request("paid_content_creator_collections", ts=ts),
+            },
+            "ad_auth_and_milestone_sync": {
+                "ad_authorization_enable": self.prepare_catalog_request("ad_authorization_update", payload={"ad_authorization": "1"}, ts=ts),
+                "creator_record_event": self.prepare_catalog_request("creator_record_event", payload={"event_type": "1"}, ts=ts),
+            },
+            "studio_wallet_and_kyc_suite": {
+                "studio_web_user": self.prepare_catalog_request("studio_web_user", ts=ts),
+                "webcast_payout_onboarding_v2": self.prepare_catalog_request("webcast_payout_onboarding_v2", ts=ts),
+                "webcast_mywallet_v2": self.prepare_catalog_request("webcast_mywallet_v2", ts=ts),
+                "webcast_compliance_kyc_detail": self.prepare_catalog_request("webcast_compliance_kyc_detail", ts=ts),
+                "webcast_kyc_incentive": self.prepare_catalog_request("webcast_kyc_incentive", ts=ts),
+            },
+            "hidden_lynx_roma_campaigns": [asdict(c) for c in VERIFIED_HIDDEN_CAMPAIGNS],
+        }
+
+    def prepare_catalog_request(
+        self,
+        name_or_path: str,
+        *,
+        params: dict[str, str] | list[tuple[str, str]] | None = None,
+        payload: dict[str, Any] | None = None,
+        raw_body: bytes | None = None,
+        host: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        bdturing_verify_ticket: str = "",
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare a signed request for any of the 229 endpoints in `TIKTOK_API_CATALOG`,
+        executing the Polymorphic Feature Packet Enrichment Pipeline (`X.C1MU` / `InterfaceC32412CnX`)
+        at Stage 1.5 before body compression/encryption, `X-SS-STUB`, and MetaSec signing."""
+        spec: ApiEndpointSpec = get_api_spec(name_or_path)
+        cookies = self.client.export_cookies()
+        store_idc = self._store_idc or cookies.get("store-idc", "")
+        resolved_host = host or self.waf_breaker.select_host(
+            resolve_regional_host(region=self.profile.region, store_idc=store_idc, host_type=spec.host_type)
+        )
+
+        merged_params: dict[str, str] = dict(spec.default_params)
+        if isinstance(params, dict):
+            merged_params.update({k: str(v) for k, v in params.items()})
+        elif isinstance(params, list):
+            for k, v in params:
+                merged_params[k] = str(v)
+
+        merged_payload: dict[str, Any] = dict(spec.default_payload)
+        if payload:
+            merged_payload.update(payload)
+
+        hdrs: dict[str, str] = dict(extra_headers or {})
+        anchor = TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
+        if spec.requires_ticket_guard:
+            ticket = cookies.get("sessionid") or self._x_tt_token or self.device_id or "anon_ticket"
+            hdrs.update(
+                self.ticket_guard.build_ticket_guard_v3_headers(
+                    ticket=ticket,
+                    request_path=spec.path,
+                    timestamp_sec=anchor.epoch_sec,
+                )
+            )
+        csrf = cookies.get("passport_csrf_token") or cookies.get("passport_csrf_token_default")
+        if csrf:
+            hdrs.setdefault("x-tt-passport-csrf-token", csrf)
+        active_turing_ticket = bdturing_verify_ticket or self._bdturing_verify_ticket
+        if active_turing_ticket:
+            hdrs["x-vc-bdturing-verify-ticket"] = active_turing_ticket
+
+        is_json_ct = bool(spec.content_type and "json" in spec.content_type)
+        form_arg: dict[str, Any] = {} if (spec.method.upper() == "POST" and not is_json_ct) else {}
+        json_arg: dict[str, Any] | None = None
+        if spec.method.upper() == "POST" and raw_body is None:
+            if is_json_ct:
+                json_arg = dict(merged_payload)
+            else:
+                form_arg = dict(merged_payload)
+
+        # Stage 1.5: Polymorphic Feature Packet Enrichment (X.C1MU<C35329DtU> / InterfaceC32412CnX)
+        pkt_ctx = MutablePacketContext(
+            method=spec.method.upper(),
+            path=spec.path,
+            category=spec.category,
+            anchor=anchor,
+            profile=self.profile,
+            sensor=self.sensor,
+            device_id=self.device_id,
+            install_id=self.install_id,
+            is_cold_start=self.lifecycle.state.is_cold_start,
+            query_params=merged_params,
+            headers=hdrs,
+            form_body=form_arg,
+            json_body=json_arg,
+        )
+        self.packet_pipeline.enrich(pkt_ctx)
+
+        final_form = pkt_ctx.form_body if (spec.method.upper() == "POST" and raw_body is None and not is_json_ct and pkt_ctx.form_body) else None
+        final_json = pkt_ctx.json_body if (spec.method.upper() == "POST" and raw_body is None and is_json_ct and pkt_ctx.json_body) else None
+
+        prepared = self.prepare_api_request(
+            spec.method,
+            spec.path,
+            params=pkt_ctx.query_params or None,
+            form=final_form,
+            json_body=final_json,
+            raw_body=raw_body,
+            encrypt=spec.encrypt_body,
+            host=resolved_host,
+            extra_headers=pkt_ctx.headers,
+            ts=ts,
+            anchor=anchor,
+        )
+        prepared["applied_enrichers"] = tuple(pkt_ctx.applied_enrichers)
+        return prepared
+
+    def call_catalog(
+        self,
+        name_or_path: str,
+        *,
+        params: dict[str, str] | list[tuple[str, str]] | None = None,
+        payload: dict[str, Any] | None = None,
+        raw_body: bytes | None = None,
+        host: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        bdturing_verify_ticket: str = "",
+        enforce_warmup: bool = False,
+    ) -> ApiResponse:
+        """Execute any named endpoint from `TIKTOK_API_CATALOG` with optional warmup gate & WAF tracking."""
+        spec = get_api_spec(name_or_path)
+        if enforce_warmup and self.warmup is not None and self.device_id:
+            if spec.warmup_stage >= 2:
+                self.warmup.check_action(self.device_id, "follow" if spec.warmup_stage == 2 else "post")
+        req = self.prepare_catalog_request(
+            name_or_path,
+            params=params,
+            payload=payload,
+            raw_body=raw_body,
+            host=host,
+            extra_headers=extra_headers,
+            bdturing_verify_ticket=bdturing_verify_ticket,
+        )
+        resp = self.client.execute(req)
+        low_resp_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
+        # Transparently recover from transient TikTok TLB / Orcas empty-200 drops (HTTP 200 content-length: 0 / x-janus-info)
+        # On public read endpoints (!spec.requires_auth), a web-only sessionid (aid=1459) without a mobile x-tt-token (aid=1233)
+        # triggers an empty-200 gate on /aweme/v1/aweme/post/, /aweme/v1/aweme/detail/, /aweme/v2/comment/list/, /aweme/v1/discover/search/;
+        # stripping the web session cookies on retry switches the request to pure mobile device-authenticated mode.
+        retry_attempt = 0
+        while (
+            retry_attempt < 2
+            and resp.status_code == 200
+            and not resp.body
+            and (
+                low_resp_hdrs.get("tt_orcas_res") == "1"
+                or "x-janus-info" in low_resp_hdrs
+                or low_resp_hdrs.get("content-length") == "0"
+                or "x-tt-logid" in low_resp_hdrs
+            )
+        ):
+            retry_attempt += 1
+            retry_hdrs = dict(extra_headers or {})
+            if not spec.requires_auth:
+                retry_hdrs["x-internal-strip-web-session"] = "1"
+            else:
+                time.sleep(0.15 * retry_attempt)
+            req = self.prepare_catalog_request(
+                name_or_path,
+                params=params,
+                payload=payload,
+                raw_body=raw_body,
+                host=host,
+                extra_headers=retry_hdrs,
+                bdturing_verify_ticket=bdturing_verify_ticket,
+            )
+            resp = self.client.execute(req)
+            low_resp_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
+
+        self._harvest_response_security_keys(resp)
+        self._index_response_entities(resp)
+        # Only trip the cluster WAF circuit breaker on genuine Akamai Edge WAF blocks (tt_block=2022),
+        # never on path-specific 404/502 or cross-region 403 responses.
+        if low_resp_hdrs.get("tt_block") == "2022":
+            parsed_host = f"{urllib.parse.urlparse(req['url']).scheme}://{urllib.parse.urlparse(req['url']).netloc}"
+            self.waf_breaker.record_block(parsed_host)
+
+        # Automatic live protocol fallbacks discovered during v36.5.4 live verification:
+        # 1. `/passport/token/beat/v2/` returns HTTP 404 on EU Clover `no1a`; fallback to `passport_account_info_v2` (never v1 `/passport/token/beat/` which revokes cross-device sessions)
+        if spec.name == "passport_token_beat_v2" and resp.status_code == 404:
+            return self.call_catalog(
+                "passport_account_info_v2",
+                host=host,
+                extra_headers=extra_headers,
+                bdturing_verify_ticket=bdturing_verify_ticket,
+            )
+        # 2. `/aweme/v1/comment/list/` returns status_code=2146 ("Please upgrade TikTok") on v36.5.4; auto-upgrade to `/aweme/v2/comment/list/`
+        if spec.name == "comment_list_v1" and isinstance(resp.json_data, dict) and resp.json_data.get("status_code") == 2146:
+            return self.call_catalog(
+                "comment_list",
+                params=params,
+                payload=payload,
+                host=host,
+                extra_headers=extra_headers,
+                bdturing_verify_ticket=bdturing_verify_ticket,
+            )
+        # 3. Group 1 Web Mirror Fallback: when an account only has a Web Browser cookie (`aid=1459`) and mobile `api16`
+        #    returns an empty-200 TLB/Orcas gate (`content-length: 0` / `tt_orcas_res: 1`) on `user_posts` or `video_detail`,
+        #    automatically fall back to `self.web_mirror.call_web_mirror()`.
+        if (
+            resp.status_code == 200
+            and not resp.body
+            and spec.name in ("user_posts", "video_detail", "user_favorites")
+        ):
+            web_resp = self.web_mirror.call_web_mirror(
+                spec.name,
+                params=params,
+                payload=payload,
+            )
+            if web_resp.body and isinstance(web_resp.json_data, dict) and web_resp.json_data:
+                self._index_response_entities(web_resp)
+                resp = web_resp
+
+        if self.store is not None and self.device_id:
+            self.store.touch(self.device_id, cookies=self.client.export_cookies())
+            if self.risk_monitor is not None:
+                self.risk_monitor.check_response(resp, self.device_id, endpoint=spec.path)
+        return resp
+
+    def _index_response_entities(self, resp: ApiResponse) -> None:
+        """Index discovered `aweme_info` items and `(sec_uid, uid) -> unique_id` mappings from live API responses
+        into bounded in-memory caches (`_aweme_detail_cache`, `_user_unique_id_cache`) for Web Mirror correlation."""
+        data = resp.json_data
+        if not isinstance(data, dict) or not data:
+            return
+
+        def _cache_user(u_obj: Any) -> None:
+            if not isinstance(u_obj, dict):
+                return
+            uname = str(u_obj.get("unique_id") or u_obj.get("uniqueId") or u_obj.get("ins_id") or "").strip()
+            sec = str(u_obj.get("sec_uid") or u_obj.get("secUid") or "").strip()
+            uid = str(u_obj.get("uid") or u_obj.get("id") or "").strip()
+            if uid and sec:
+                self.bind_sec_uid(uid, sec)
+            if uname:
+                if sec:
+                    self._user_unique_id_cache[sec] = uname
+                if uid:
+                    self._user_unique_id_cache[uid] = uname
+
+        def _cache_aweme(aw: Any) -> None:
+            if not isinstance(aw, dict):
+                return
+            inner = aw.get("aweme_info") if isinstance(aw.get("aweme_info"), dict) else aw
+            aid = str(inner.get("aweme_id") or inner.get("id") or "").strip()
+            if aid:
+                if len(self._aweme_detail_cache) >= 500:
+                    oldest_key = next(iter(self._aweme_detail_cache))
+                    self._aweme_detail_cache.pop(oldest_key, None)
+                self._aweme_detail_cache[aid] = inner
+            _cache_user(inner.get("author"))
+
+        _cache_user(data.get("user"))
+        _cache_aweme(data.get("aweme_detail"))
+        for list_key in ("aweme_list", "search_item_list", "user_list", "followers", "followings", "data"):
+            items = data.get(list_key)
+            if isinstance(items, list):
+                for entry in items:
+                    if isinstance(entry, dict):
+                        if "user_info" in entry:
+                            _cache_user(entry.get("user_info"))
+                        elif "uid" in entry or "sec_uid" in entry:
+                            _cache_user(entry)
+                        _cache_aweme(entry)
+
+    # --- Group 1 & Group 2 High-Level Convenience Methods ---
+
+    def sign_web(
+        self,
+        url: str,
+        payload: bytes | str | None = None,
+        *,
+        user_agent: str = DEFAULT_WEB_UA,
+        timestamp: int | None = None,
+    ) -> TikTokWebSignResult:
+        """Sign a TikTok Web URL with `X-Bogus`, `_signature` (`acrawler`), `msToken`, `ttwid`, and `s_v_web_id`."""
+        return self.web_signer.sign(
+            url,
+            payload=payload,
+            user_agent=user_agent,
+            timestamp=timestamp,
+            seed=f"{self.device_id}:{url}",
+        )
+
+    def prepare_web_mirror_request(
+        self,
+        name_or_path: str,
+        *,
+        params: dict[str, str] | list[tuple[str, str]] | None = None,
+        payload: dict[str, Any] | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Build a signed TikTok Web Mirror request (`https://www.tiktok.com/api/*`)."""
+        return self.web_mirror.prepare_web_mirror_request(
+            name_or_path,
+            params=params,
+            payload=payload,
+            ts=ts,
+        )
+
+    def call_web_mirror(
+        self,
+        name_or_path: str,
+        *,
+        params: dict[str, str] | list[tuple[str, str]] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> ApiResponse:
+        """Execute a TikTok Web Mirror request with automatic `search32` + SSR/OpenGraph fallback."""
+        resp = self.web_mirror.call_web_mirror(name_or_path, params=params, payload=payload)
+        self._index_response_entities(resp)
+        return resp
+
+    def scan_account_penalties(
+        self,
+        account_id: str = "",
+        username: str = "",
+        *,
+        auto_reapply: bool = False,
+    ) -> AccountPenaltyAuditReport:
+        """Scan account for 30-day strike cooldown expiration and Creator Rewards re-apply eligibility."""
+        return self.penalty_scanner.scan_account(
+            account_id=account_id,
+            username=username,
+            auto_reapply=auto_reapply,
+        )
+
+    def diagnose_passport_response(
+        self,
+        resp: ApiResponse | dict[str, Any] | str,
+        *,
+        status_code: int = 200,
+        method: str = "mobile",
+        context: str = "",
+        emit_log: bool = False,
+    ) -> PassportDiagnosticVerdict:
+        """Analyze a ByteDance Passport response and return an exhaustive `PassportDiagnosticVerdict`."""
+        return TikTokPassportDiagnostics.analyze_response(
+            status_code=resp.status_code if isinstance(resp, ApiResponse) else status_code,
+            response_body=resp,
+            method=method,
+            context=context,
+            emit_log=emit_log,
+        )
+
+    def call_resilient(
+        self,
+        name_or_path: str,
+        *,
+        params: dict[str, str] | list[tuple[str, str]] | None = None,
+        payload: dict[str, Any] | None = None,
+        raw_body: bytes | None = None,
+        host: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        bdturing_verify_ticket: str = "",
+    ) -> ApiResponse:
+        """Execute any catalog endpoint through `ResilientExecutionRunner` with 3-state CircuitBreaker,
+        decorrelated full-jitter retry, and automatic Multi-Cluster WAF Failover + URL re-signing."""
+        spec = get_api_spec(name_or_path)
+        cookies = self.client.export_cookies()
+        store_idc = self._store_idc or cookies.get("store-idc", "")
+        primary_host = host or resolve_regional_host(
+            region=self.profile.region,
+            store_idc=store_idc,
+            host_type=spec.host_type,
+        )
+
+        def _prepare_for_host(selected_host: str) -> dict[str, Any]:
+            return self.prepare_catalog_request(
+                name_or_path,
+                params=params,
+                payload=payload,
+                raw_body=raw_body,
+                host=selected_host,
+                extra_headers=extra_headers,
+                bdturing_verify_ticket=bdturing_verify_ticket,
+            )
+
+        resp = self.resilient_runner.execute_with_failover(
+            primary_host=primary_host,
+            prepare_for_host_fn=_prepare_for_host,
+            dispatch_fn=self.client.execute,
+        )
+        self._harvest_response_security_keys(resp)
+        if self.store is not None and self.device_id:
+            self.store.touch(self.device_id, cookies=self.client.export_cookies())
+            if self.risk_monitor is not None:
+                self.risk_monitor.check_response(resp, self.device_id, endpoint=spec.path)
+        return resp
+
+    def diagnose_response(self, resp: ApiResponse, method: str = "GET") -> TikTokDiagnosticReport:
+        """Run Androiky 360-degree error taxonomy & cURL synthesis on an `ApiResponse`."""
+        return self.taxonomist.classify(
+            status_code=resp.status_code,
+            headers=resp.headers,
+            json_data=resp.json_data,
+            url=resp.url,
+            method=method,
+            proxy_url=self.proxy,
+            error=resp.error,
+        )
+
+    def sign(self, url: str, *, stub: str = "", data: str = "") -> dict[str, str]:
+        return self.signer.sign(
+            url,
+            stub=stub,
+            device_id=self.device_id,
+            iid=self.install_id,
+            user_agent=self.client.user_agent,
+            data=data,
+            device_profile=self.profile.to_unidbg_device_profile(
+                device_id=self.device_id,
+                install_id=self.install_id,
+            ),
+        )
+
+    def frame_sign(self, data: str, mode: int = 0) -> dict[str, str]:
+        return frame_sign(data, mode=mode, sign_server=self.sign_server)
+
+    def tt_encrypt(self, data: bytes, compress: bool = True) -> bytes:
+        return self.encryptor.encrypt(data, compress=compress)
+
+    # --- Browser Cookie to Mobile Native Device Session Bridge (Androiky v4.118.0 .. v4.120.6) ---
+
+    def normalize_browser_cookies(
+        self,
+        raw_cookies: str | list[dict[str, Any]] | dict[str, Any],
+        *,
+        default_store_idc: str | None = None,
+        default_country_code: str | None = None,
+    ) -> NormalizedSessionCookies:
+        """Parse and normalize browser cookies from Header string, Cookie-Editor JSON, Netscape cookies.txt,
+        Python dict, or bare 32-hex `sessionid` into mobile-ready `NormalizedSessionCookies`."""
+        return TikTokCookieBridgeNormalizer.normalize(
+            raw_cookies,
+            default_store_idc=default_store_idc or self._store_idc or "alisg",
+            default_country_code=default_country_code or self._store_country or self.profile.region.lower(),
+            install_id=self.install_id,
+        )
+
+    def prepare_browser_to_mobile_cookie_bridge(
+        self,
+        raw_cookies: str | list[dict[str, Any]] | dict[str, Any],
+        *,
+        host: str | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare the 3-step deterministic wire request bundle (`1_dsign_device_guard_request`
+        -> `2_passport_token_beat_v2_request` -> `3_passport_account_info_v2_request`) and hydrate
+        multi-domain mobile CookieJar (`.tiktokv.com`, `.tiktokv.eu`, `.tiktokv.us`) from browser cookies."""
+        return self.cookie_bridge.prepare_elevation_handshake_bundle(
+            raw_cookies,
+            host=host,
+            ts=ts,
+        )
+
+    def convert_browser_cookies_to_mobile_session(
+        self,
+        raw_cookies: str | list[dict[str, Any]] | dict[str, Any],
+        *,
+        proxy_url: str | None = None,
+        country_code: str | None = None,
+        preferred_host: str | None = None,
+        register_device_live: bool = False,
+        execute_network: bool = True,
+        send_dsign: bool = False,
+    ) -> MobileSessionElevationResult:
+        """Convert browser cookies (`aid=1459` / `.tiktok.com`) into an authenticated Android Mobile
+        Device Session (`aid=1233` / `.tiktokv.com`) pinned in SQLite `DeviceStore`, harvesting mobile
+        `X-Tt-Token`, `odin_tt`, `sec_user_id`, `uid_tt`, `store-idc`, and `store-country-code`."""
+        return self.cookie_bridge.elevate_browser_cookies_to_mobile_session(
+            raw_cookies,
+            proxy_url=proxy_url,
+            country_code=country_code,
+            preferred_host=preferred_host,
+            register_device_live=register_device_live,
+            execute_network=execute_network,
+            send_dsign=send_dsign,
+        )
+
+    def execute_token_beat_v2(
+        self,
+        raw_cookies: str | list[dict[str, Any]] | dict[str, Any] | NormalizedSessionCookies | None = None,
+        *,
+        host: str | None = None,
+        use_v2: bool = True,
+    ) -> TokenBeatResult:
+        """Execute `/passport/token/beat/v2/` (or `/passport/token/beat/`) with `TicketGuard v3`
+        to renew mobile `X-Tt-Token` and validate session liveness."""
+        norm = (
+            raw_cookies
+            if isinstance(raw_cookies, NormalizedSessionCookies)
+            else self.normalize_browser_cookies(raw_cookies if raw_cookies is not None else self.client.export_cookies())
+        )
+        return self.token_beat_manager.execute_token_beat(norm, host=host, use_v2=use_v2)
+
+    def generate_adb_cookie_injection(
+        self,
+        raw_cookies: str | list[dict[str, Any]] | dict[str, Any] | NormalizedSessionCookies | None = None,
+        *,
+        serial: str = "",
+        package_name: str = "com.zhiliaoapp.musically",
+        domain: str = ".tiktok.com",
+    ) -> dict[str, Any]:
+        """Generate Chromium/Android WebView SQLite `Cookies` SQL script and ADB injection commands."""
+        norm = (
+            raw_cookies
+            if isinstance(raw_cookies, NormalizedSessionCookies)
+            else self.normalize_browser_cookies(raw_cookies if raw_cookies is not None else self.client.export_cookies())
+        )
+        return {
+            "sqlite_sql": self.adb_cookie_bridge.generate_sqlite_cookie_sql(norm, domain=domain),
+            "adb_commands": self.adb_cookie_bridge.generate_adb_injection_commands(
+                norm,
+                serial=serial,
+                package_name=package_name,
+            ),
+        }
+
+    # --- Dual-Format Account Login (`user|pass|2fa` & `user|pass|hotmail` via D:\otpHotmail) ---
+
+    def prepare_account_login_plan(
+        self,
+        raw_credential: str | ParsedLoginCredential,
+        *,
+        hotmail_accounts_map: dict[str, str | dict[str, str]] | None = None,
+        hotmail_accounts_file: str | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare deterministic wire requests for every step of a `user|pass|2fa` or
+        `user|pass|hotmail` login flow without dispatching live traffic."""
+        return self.credential_login.prepare_dual_login_plan(
+            raw_credential,
+            hotmail_accounts_map=hotmail_accounts_map,
+            hotmail_accounts_file=hotmail_accounts_file,
+            ts=ts,
+        )
+
+    def login_account_credential(
+        self,
+        raw_credential: str | ParsedLoginCredential,
+        *,
+        hotmail_accounts_map: dict[str, str | dict[str, str]] | None = None,
+        hotmail_accounts_file: str | None = None,
+        proxy_url: str | None = None,
+        bdturing_verify_ticket: str = "",
+        prefer_direct_email_code_login: bool = False,
+        reset_password_on_otp: bool = False,
+        send_applog_warmup: bool = False,
+        otp_timeout_sec: float = 45.0,
+        otp_poll_interval_sec: float = 2.5,
+        elevate_network: bool = True,
+        issue_api_key: bool = True,
+        web_tls: bool = False,
+    ) -> DualFormatLoginResult:
+        """Execute end-to-end mobile login for `user|pass|2fa` (RFC 6238 TOTP) or
+        `user|pass|hotmail` (with automatic OTP retrieval via `D:\\otpHotmail`),
+        elevating the session to Mobile Native and persisting in SQLite `DeviceStore`."""
+        if web_tls:
+            return self.credential_login.login_with_web_tls(
+                raw_credential,
+                hotmail_accounts_map=hotmail_accounts_map,
+                hotmail_accounts_file=hotmail_accounts_file,
+                proxy_url=proxy_url,
+                otp_timeout_sec=otp_timeout_sec,
+                otp_poll_interval_sec=otp_poll_interval_sec,
+                elevate_network=elevate_network,
+            )
+        return self.credential_login.login_with_credential(
+            raw_credential,
+            hotmail_accounts_map=hotmail_accounts_map,
+            hotmail_accounts_file=hotmail_accounts_file,
+            proxy_url=proxy_url,
+            bdturing_verify_ticket=bdturing_verify_ticket,
+            prefer_direct_email_code_login=prefer_direct_email_code_login,
+            reset_password_on_otp=reset_password_on_otp,
+            send_applog_warmup=send_applog_warmup,
+            otp_timeout_sec=otp_timeout_sec,
+            otp_poll_interval_sec=otp_poll_interval_sec,
+            elevate_network=elevate_network,
+            issue_api_key=issue_api_key,
+        )
+
+
+def resolve_secret_cli_arg(inline_value: str | None, file_path: str | None) -> str | None:
+    if file_path:
+        path = Path(file_path)
+        if not path.is_file():
+            raise SystemExit(f"Secret file not found: {path}")
+        return path.read_text(encoding="utf-8-sig").strip() or None
+    stripped = (inline_value or "").strip()
+    return stripped or None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="TikTok v36.5.4 Industrial SDK CLI")
+    parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite DeviceStore")
+    parser.add_argument("--region", default="US")
+    parser.add_argument("--device-id", default=None, help="Reuse specific device_id from DeviceStore")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("health", help="Check Unidbg SignServer & libEncryptor health")
+    sub.add_parser("doctor", help="Run 100-point 7-subsystem production readiness & cryptographic parity self-test")
+    sub.add_parser("devices", help="List persisted registered devices in DeviceStore")
+    sub.add_parser("trust", help="Inspect trust score, warmup stage, risk flags & sensor telemetry")
+    sub.add_parser("hardware-dna", help="Inspect full 10-group MetaSec hardware collector matrix (200+ probe points)")
+    sub.add_parser("audit-hardware", help="Run 12-check OSS HardwareAuditEngine (PlayIntegrityFix / android-device-check / trustdevice)")
+    sub.add_parser("audit-sensors", help="Run 8-check OSS SensorAuditEngine (Allan Variance / SDIOS / NOAA WMM2025 / kalibr_allan)")
+    sub.add_parser("audit-network", help="Run 13-check DEX Bytecode & OSS NetworkPacketAuditEngine (AOSP GZIP / TTRequestCompressManager / Cronet / Frontier 0xFEED)")
+    sub.add_parser("audit-unidbg", help="Run 10-check OSS UnidbgNativeSandboxAuditEngine (Dr-TSNG/NativeDetector / Android-Emulator-Hunter / Kanxue Anti-Unidbg / AFL++ CoW)")
+    sub.add_parser("audit-all", help="Run all 5 certification suites (50 checks / 500 points: Hardware + Sensors + Network + Unidbg Sandbox + Doctor)")
+    sub.add_parser("bootstrap", help="Run 4-step post-registration trust warming & security key collection")
+
+    p_apis = sub.add_parser("apis", help="List all 185+ TikTok API endpoints (Androiky + v36.5.4 DEX bytecode)")
+    p_apis.add_argument("--category", default=None, help="Filter by category (device/passport/feed/search/interaction/upload/messaging/music/notification/live/shop/creator)")
+    p_apis.add_argument("--bytecode-only", action="store_true", help="Only show endpoints verified directly in v36.5.4 classes*.dex")
+
+    p_proxy = sub.add_parser("bind-proxy", help="Bind a 1-to-1 proxy to a registered device and sync SIM/mobile radio DNA")
+    p_proxy.add_argument("proxy_url", nargs="?", default=None, help="e.g. http://user:pass@1.2.3.4:8080 or socks5://user-country-vn-carrier-viettel-4g:pass@1.2.3.4:1080")
+    p_proxy.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing the proxy URL (preferred over positional proxy_url)")
+    p_proxy.add_argument("--network-mode", default=None, choices=("wifi", "4g", "5g", "cellular_4g", "cellular_5g"), help="Override radio interface mode")
+    p_proxy.add_argument("--carrier", default=None, help="Explicit mobile carrier name (e.g. Viettel, Vinaphone, Mobifone, Verizon)")
+    p_proxy.add_argument("--probe-live", action="store_true", help="Probe live egress IP / ASN / country through proxy")
+
+    p_age = sub.add_parser("age-device", help="Promote a persisted device into a Long-Lived Veteran Device (user_period=1, backdated install, multi-day history)")
+    p_age.add_argument("--days", type=int, default=60, help="Device installation age in days (default: 60)")
+
+    p_reg = sub.add_parser("register", help="Load or register a device and persist it to DeviceStore")
+    p_reg.add_argument("--encrypt", action="store_true", help="Use native libEncryptor (tt_data=a)")
+    p_reg.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_reg.add_argument("--fresh", action="store_true", help="Force registering a brand new device")
+    p_reg.add_argument("--bootstrap", action="store_true", help="Run 4-step post-registration trust bootstrap")
+
+    p_reinstall = sub.add_parser("reinstall", help="Simulate pm clear on saved device and re-register IID")
+    p_reinstall.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+
+    p_call = sub.add_parser("call", help="Call any TikTok API endpoint path")
+    p_call.add_argument("method", choices=("GET", "POST"))
+    p_call.add_argument("path", help="e.g. /service/2/log_settings/ or /aweme/v2/feed/")
+    p_call.add_argument("--host", default=None)
+    p_call.add_argument("--encrypt", action="store_true")
+    p_call.add_argument("--dry-run", action="store_true")
+    p_call.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_call.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+
+    p_cbridge = sub.add_parser("import-browser-cookie", help="Convert browser cookies (Header/JSON/Netscape/32-hex) into a pinned Mobile Device Session in DeviceStore")
+    p_cbridge.add_argument("--cookie", default="", help="Raw browser cookie string, JSON array, or 32-hex sessionid")
+    p_cbridge.add_argument("--cookie-file", default=None, help="Path to cookie JSON or Netscape cookies.txt file")
+    p_cbridge.add_argument("--proxy", default=None, help="Optional proxy URL to bind to the mobile device")
+    p_cbridge.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL (overrides --proxy)")
+    p_cbridge.add_argument("--country", default=None, help="Optional ISO country code (e.g. us, vn, de, gb)")
+    p_cbridge.add_argument("--live", action="store_true", help="Execute live /passport/token/beat/v2/ & /passport/account/info/v2/ elevation")
+    p_cbridge.add_argument("--register-live", action="store_true", help="Register a brand new DID/IID live via /service/2/device_register/ before elevating")
+    p_cbridge.add_argument("--adb-serial", default="", help="Also generate ADB WebView SQLite injection commands for a physical device serial")
+
+    sub.add_parser("tenants", help="List all registered multi-tenant X-API-Key bindings in DeviceStore")
+
+    p_funnel = sub.add_parser("funnel", help="Prepare or execute organic engagement funnel (detail -> dwell/AppLog -> comments -> like/comment/collect)")
+    p_funnel.add_argument("aweme_id", help="Target video aweme_id")
+    p_funnel.add_argument("--watch-sec", type=float, default=6.5)
+    p_funnel.add_argument("--comment", default="", help="Optional comment text")
+    p_funnel.add_argument("--collect", action="store_true")
+    p_funnel.add_argument("--live", action="store_true", help="Execute over live network instead of dry-run bundle preparation")
+
+    p_login = sub.add_parser("login-account", help="Login TikTok account with 'user|pass|2fa' (TOTP) or 'user|pass|hotmail' (Auto-OTP via D:\\otpHotmail)")
+    p_login.add_argument("--credential", default="", help="Account line: 'user|pass|2fa_secret' or 'user|pass|hotmail_email|mail_pass|refresh_token|client_id'")
+    p_login.add_argument("--credential-file", default=None, help="Path to text file containing credential line(s)")
+    p_login.add_argument("--hotmail-file", default=None, help="Optional file mapping 'hotmail_email|mail_pass|refresh_token|client_id' for 3-field user|pass|hotmail lines")
+    p_login.add_argument("--proxy", default=None, help="Optional proxy URL to bind to the device")
+    p_login.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL (overrides --proxy)")
+    p_login.add_argument("--bdturing-ticket", default="", help="Optional pre-solved x-vc-bdturing-verify-ticket")
+    p_login.add_argument("--bdturing-ticket-file", default=None, help="Path to DACL ephemeral file containing pre-solved bdturing ticket (overrides --bdturing-ticket)")
+    p_login.add_argument("--direct-email-otp", action="store_true", help="Skip password login and go straight to email OTP code_login (type=13)")
+    p_login.add_argument("--reset-password", action="store_true", help="Use email OTP check_code + reset_by_email_ticket flow")
+    p_login.add_argument("--otp-timeout", type=float, default=45.0, help="Hotmail OTP polling timeout in seconds (default: 45)")
+    p_login.add_argument("--web-tls", action="store_true", help="Execute lightweight Pure TLS Web Passport login (aid=1459) and elevate to Mobile")
+    p_login.add_argument("--age-days", type=int, default=45, help="Backdate a fresh device to an N-day veteran before login (0 disables aging; default: 45)")
+    p_login.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_login.add_argument("--live", action="store_true", help="Execute live Passport login & Hotmail OTP polling instead of dry-run plan inspection")
+
+    p_upload = sub.add_parser("upload-video", help="Execute or dry-run the 5-Stage TikTok Video Upload & Feed Publication pipeline")
+    p_upload.add_argument("--video", default="", help="Path to local .mp4 video file (optional in dry-run or binary probe)")
+    p_upload.add_argument("--caption", default="Original 1080p60 video #tiktok #fyp", help="Video caption text")
+    p_upload.add_argument("--tags", default="", help="Comma-separated hashtags (e.g. fyp,viral)")
+    p_upload.add_argument("--privacy", type=int, default=0, choices=(0, 1, 2), help="0=PUBLIC, 1=PRIVATE, 2=FRIENDS")
+    p_upload.add_argument("--schedule-time", type=int, default=0, help="Unix timestamp for scheduled post (0=immediate)")
+    p_upload.add_argument("--no-sanitize", action="store_true", help="Disable Zero-Trace FFmpeg container remuxing")
+    p_upload.add_argument("--reencode-audio", action="store_true", help="Apply +0.3% audio pitch/tempo micro-shift via FFmpeg")
+    p_upload.add_argument("--studio-web", action="store_true", help="Publish via TikTok Studio Web /tiktok/web/project/post/v1/")
+    p_upload.add_argument("--binary-only", action="store_true", help="Execute Stages 1-4 (STS2 -> ApplyUploadInner -> TOS -> CommitUploadInner) without feed publish")
+    p_upload.add_argument("--proxy", default=None, help="Optional proxy URL")
+    p_upload.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_upload.add_argument("--live", action="store_true", help="Execute over live TikTok VOD/TOS servers instead of dry-run")
+
+    p_totp = sub.add_parser("generate-totp", help="Compute an RFC 6238 6-digit TOTP code from a Base32 2FA secret")
+    p_totp.add_argument("--secret", default=None, help="Base32 TOTP 2FA secret (prefer --secret-file)")
+    p_totp.add_argument("--secret-file", default=None, help="Path to DACL ephemeral file containing the Base32 TOTP 2FA secret")
+    p_totp.add_argument("--period", type=int, default=30, help="TOTP time step in seconds")
+
+    p_hotmail = sub.add_parser("fetch-hotmail-otp", help="Read the latest TikTok 6-digit OTP from a Hotmail/Outlook inbox")
+    p_hotmail.add_argument("--email", default="", help="Hotmail/Outlook email address")
+    p_hotmail.add_argument("--password", default=None, help="Mailbox password (prefer --password-file)")
+    p_hotmail.add_argument("--password-file", default=None, help="Path to DACL ephemeral file containing the mailbox password")
+    p_hotmail.add_argument("--refresh-token-file", default=None, help="Path to DACL ephemeral file containing the OAuth2 refresh token")
+    p_hotmail.add_argument("--client-id", default="", help="OAuth2 application client id")
+    p_hotmail.add_argument("--timeout", type=float, default=20.0, help="Seconds to wait for a fresh OTP email")
+
+    register_legacy_cli_subparsers(sub)
+
+    args = parser.parse_args()
+    if args.cmd == "generate-totp":
+        secret = resolve_secret_cli_arg(args.secret, args.secret_file)
+        if not secret:
+            raise SystemExit("Provide --secret or --secret-file")
+        period = max(1, int(args.period))
+        code = generate_totp_code(secret, period_sec=period)
+        remaining = period - int(time.time()) % period
+        print(json.dumps({"code": code, "period_remaining_sec": remaining}, ensure_ascii=False))
+        return 0
+    if args.cmd == "fetch-hotmail-otp":
+        email = (args.email or "").strip()
+        password = resolve_secret_cli_arg(args.password, args.password_file) or ""
+        refresh_token = resolve_secret_cli_arg(None, args.refresh_token_file) or ""
+        client_id = (args.client_id or "").strip()
+        if not email:
+            raise SystemExit("Provide --email")
+        cred = ParsedLoginCredential(
+            login_mode=DualCredentialMode.HOTMAIL_OTP,
+            username=email,
+            password="",
+            hotmail_email=email,
+            hotmail_password=password,
+            hotmail_refresh_token=refresh_token,
+            hotmail_client_id=client_id,
+        )
+        result = HotmailOtpAutoFetcher().poll_tiktok_otp(cred, timeout_sec=max(1.0, float(args.timeout)))
+        print(json.dumps({"email": email, "code": result.otp_code, "found": result.success}, ensure_ascii=False))
+        return 0
+    if args.cmd in LEGACY_CLI_COMMANDS:
+        return dispatch_legacy_cli_command(args)
+    if args.cmd == "health":
+        sdk = TikTokSDK()
+        print(json.dumps(sdk.health(auto_start=True), indent=2))
+        return 0
+    if args.cmd == "doctor":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        print(json.dumps(sdk.doctor().to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "devices":
+        store = DeviceStore(args.db)
+        rows = [
+            {
+                "device_id": d.registration.device_id,
+                "install_id": d.registration.install_id,
+                "openudid": d.profile.openudid,
+                "model": d.profile.device_model,
+                "region": d.profile.region,
+                "status": d.status,
+                "use_count": d.use_count,
+                "trust_score": d.trust_score,
+                "warmup_stage": d.warmup_stage,
+                "proxy": d.proxy,
+                "risk_flags": d.risk_flags,
+            }
+            for d in store.list_devices()
+        ]
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "trust":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        print(json.dumps(sdk.trust_status(), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "hardware-dna":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        print(json.dumps(sdk.hardware_dna_matrix(), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "audit-hardware":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        print(json.dumps(sdk.audit_hardware().to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "audit-sensors":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        print(json.dumps(sdk.audit_sensors().to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "audit-network":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        print(json.dumps(sdk.audit_network().to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "audit-unidbg":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        print(json.dumps(sdk.audit_unidbg_sandbox().to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "audit-all":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        print(json.dumps(sdk.audit_all(), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "bootstrap":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=True)
+        print(json.dumps(sdk.bootstrap_initial_trust(), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "apis":
+        specs = list_api_catalog(category=args.category, bytecode_only=args.bytecode_only)
+        out = [
+            {
+                "name": s.name,
+                "category": s.category,
+                "method": s.method,
+                "path": s.path,
+                "host_type": s.host_type,
+                "requires_auth": s.requires_auth,
+                "ticket_guard": s.requires_ticket_guard,
+                "warmup_stage": s.warmup_stage,
+                "bytecode_verified": s.bytecode_verified,
+                "dex_sources": list(s.dex_sources),
+                "description": s.description,
+            }
+            for s in specs
+        ]
+        bc_count = sum(1 for s in specs if s.bytecode_verified)
+        print(json.dumps({"total": len(out), "bytecode_verified_count": bc_count, "endpoints": out}, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "bind-proxy":
+        proxy_url_resolved = resolve_secret_cli_arg(args.proxy_url, args.proxy_file)
+        if not proxy_url_resolved:
+            raise SystemExit("bind-proxy requires a proxy URL: pass it as the positional argument or via --proxy-file")
+        store = DeviceStore(args.db)
+        pm = ProxyBinding(store)
+        target_did = args.device_id
+        if not target_did:
+            latest = store.get_latest(region=args.region) or store.get_latest()
+            if not latest:
+                raise SystemExit("No persisted device found; specify --device-id or register first.")
+            target_did = latest.registration.device_id
+        rec = pm.bind(
+            target_did,
+            proxy_url_resolved,
+            network_mode=args.network_mode,
+            carrier_hint=args.carrier,
+            probe_live=args.probe_live,
+        )
+        updated_dev = store.get(target_did)
+        print(
+            json.dumps(
+                {
+                    "proxy_record": asdict(rec),
+                    "synced_sim_radio": {
+                        "device_id": target_did,
+                        "region": updated_dev.profile.region if updated_dev else rec.region,
+                        "carrier": updated_dev.profile.carrier if updated_dev else rec.carrier,
+                        "mcc_mnc": updated_dev.profile.mcc_mnc if updated_dev else rec.mcc_mnc,
+                        "sim_serial_iccid": updated_dev.profile.sim_serial_iccid if updated_dev else "",
+                        "access": updated_dev.profile.access if updated_dev else "wifi",
+                        "ac2": updated_dev.profile.ac2 if updated_dev else "wifi5g",
+                        "hardware_dna_hash": updated_dev.profile.hardware_dna_hash if updated_dev else "",
+                        "sim_dna_hash": updated_dev.profile.sim_dna_hash if updated_dev else "",
+                    },
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if args.cmd == "age-device":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        veteran = sdk.mature_to_veteran_device(age_days=args.days)
+        print(
+            json.dumps(
+                {
+                    "device_id": veteran.registration.device_id,
+                    "region": veteran.profile.region,
+                    "device_age_days": veteran.profile.device_age_days,
+                    "user_period": veteran.profile.user_period,
+                    "apk_first_install_time": veteran.profile.apk_first_install_time,
+                    "apk_last_update_time": veteran.profile.effective_apk_last_update_time,
+                    "launch_times": veteran.launch_times,
+                    "cumulative_active_days": veteran.cumulative_active_days,
+                    "total_watch_time_sec": veteran.total_watch_time_sec,
+                    "total_video_play_count": veteran.total_video_play_count,
+                    "trust_score": veteran.trust_score,
+                    "warmup_stage": veteran.warmup_stage,
+                    "hardware_dna_hash": veteran.hardware_dna_hash,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if args.cmd == "register":
+        if args.fresh:
+            sdk = TikTokSDK(
+                profile=generate_realistic_device(region=args.region, seed=getattr(args, "seed", None)),
+                store=DeviceStore(args.db),
+            )
+            res = sdk.register(
+                activate=True,
+                encrypt_body=args.encrypt,
+                persist=True,
+                bootstrap_trust=args.bootstrap,
+            )
+        else:
+            sdk = TikTokSDK.from_store(
+                region=args.region,
+                db_path=args.db,
+                device_id=args.device_id,
+                encrypt_register=args.encrypt,
+                seed=getattr(args, "seed", None),
+            )
+            if args.bootstrap:
+                sdk.bootstrap_initial_trust()
+            res = sdk.registration
+        print(
+            json.dumps(
+                {
+                    "device_id": sdk.device_id,
+                    "install_id": sdk.install_id,
+                    "collected_keys": sdk.collected_keys_snapshot(),
+                    "profile": asdict(sdk.profile),
+                    "registration": asdict(res) if res else None,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if args.cmd == "reinstall":
+        sdk = TikTokSDK.from_store(
+            region=args.region,
+            db_path=args.db,
+            device_id=args.device_id,
+            seed=getattr(args, "seed", None),
+        )
+        res = sdk.reinstall_clear()
+        print(json.dumps({"device_id": res.device_id, "install_id": res.install_id, "openudid": res.openudid, "cdid": sdk.profile.cdid}, indent=2))
+        return 0
+    if args.cmd == "call":
+        call_proxy = resolve_secret_cli_arg(None, args.proxy_file)
+        sdk = TikTokSDK.from_store(
+            region=args.region,
+            db_path=args.db,
+            device_id=args.device_id,
+            proxy=call_proxy,
+            seed=getattr(args, "seed", None),
+        )
+        if args.dry_run:
+            req = sdk.prepare_api_request(args.method, args.path, encrypt=args.encrypt, host=args.host)
+            out = {k: (v.hex()[:64] if isinstance(v, bytes) else v) for k, v in req.items()}
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+        else:
+            resp = sdk.call(args.method, args.path, encrypt=args.encrypt, host=args.host)
+            print(json.dumps({"status_code": resp.status_code, "ok": resp.ok, "json": resp.json_data or resp.body[:300].decode("utf-8", "replace")}, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "import-browser-cookie":
+        raw_cookie = args.cookie
+        if args.cookie_file:
+            raw_cookie = Path(args.cookie_file).read_text(encoding="utf-8")
+        if not raw_cookie:
+            raise SystemExit("Provide --cookie or --cookie-file")
+        cookie_proxy = resolve_secret_cli_arg(args.proxy, args.proxy_file)
+        sdk = TikTokSDK.from_store(
+            region=(args.country or args.region).upper(),
+            db_path=args.db,
+            device_id=args.device_id,
+            auto_register=False,
+            proxy=cookie_proxy,
+        )
+        if args.live and sdk.device_id and not args.register_live:
+            sdk.ensure_session_trust_ready(send_applog=True)
+        res = sdk.convert_browser_cookies_to_mobile_session(
+            raw_cookie,
+            proxy_url=cookie_proxy,
+            country_code=args.country or args.region,
+            register_device_live=args.register_live,
+            execute_network=args.live,
+            send_dsign=args.live,
+        )
+        payload_out = res.to_dict()
+        if args.adb_serial:
+            payload_out["adb_injection"] = sdk.generate_adb_cookie_injection(raw_cookie, serial=args.adb_serial)
+        print(json.dumps(payload_out, indent=2, ensure_ascii=False))
+        return 0 if res.success else 1
+    if args.cmd == "tenants":
+        store = DeviceStore(args.db)
+        print(json.dumps(store.list_tenants(), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "funnel":
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        f_spec = OrganicFunnelSpec(
+            aweme_id=args.aweme_id,
+            watch_duration_sec=args.watch_sec,
+            like=True,
+            comment_text=args.comment,
+            collect=args.collect,
+        )
+        if args.live:
+            sdk.ensure_session_trust_ready(send_applog=False)
+            rep = sdk.organic_funnel.execute_funnel(f_spec)
+            print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+            return 0 if rep.success else 1
+        bundle = sdk.organic_funnel.prepare_funnel_bundle(f_spec)
+        safe_bundle = {
+            "kinematic_timeline_ms": bundle["kinematic_timeline_ms"],
+            "1_video_detail_url": bundle["1_video_detail_request"]["url"],
+            "2_applog_encrypted_bytes": len(bundle["2_kinematic_applog_precondition"]["body"]),
+            "3_comment_list_url": bundle["3_comment_list_request"]["url"] if bundle["3_comment_list_request"] else None,
+            "4_social_actions": list(bundle["4_social_action_requests"].keys()),
+        }
+        print(json.dumps(safe_bundle, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "login-account":
+        cred_line = args.credential.strip()
+        if args.credential_file:
+            for line in Path(args.credential_file).read_text(encoding="utf-8-sig").splitlines():
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    cred_line = s
+                    break
+        if not cred_line:
+            raise SystemExit("Provide --credential or --credential-file")
+        login_proxy = resolve_secret_cli_arg(args.proxy, args.proxy_file)
+        login_ticket = resolve_secret_cli_arg(args.bdturing_ticket, args.bdturing_ticket_file) or ""
+        sdk = TikTokSDK.from_store(
+            region=args.region,
+            db_path=args.db,
+            device_id=args.device_id,
+            auto_register=args.live,
+            encrypt_register=False,
+            proxy=login_proxy,
+            seed=getattr(args, "seed", None),
+        )
+        if args.live:
+            if login_proxy:
+                sdk.align_proxy_and_warn_geo(login_proxy)
+            sdk.ensure_veteran_trust_ready(age_days=args.age_days)
+            login_res = sdk.login_account_credential(
+                cred_line,
+                hotmail_accounts_file=args.hotmail_file,
+                proxy_url=login_proxy,
+                bdturing_verify_ticket=login_ticket,
+                prefer_direct_email_code_login=args.direct_email_otp,
+                reset_password_on_otp=args.reset_password,
+                send_applog_warmup=True,
+                otp_timeout_sec=args.otp_timeout,
+                elevate_network=True,
+                issue_api_key=True,
+                web_tls=args.web_tls,
+            )
+            print(json.dumps(login_res.to_dict(), indent=2, ensure_ascii=False))
+            return 0 if login_res.success else 1
+        plan = sdk.prepare_account_login_plan(
+            cred_line,
+            hotmail_accounts_file=args.hotmail_file,
+        )
+        safe_plan: dict[str, Any] = {}
+        for k, v in plan.items():
+            if isinstance(v, dict) and "url" in v and "headers" in v:
+                safe_plan[k] = {
+                    "method": v.get("method"),
+                    "url": v.get("url"),
+                    "has_x_argus": bool(v["headers"].get("x-argus")),
+                    "has_ticket_guard": v["headers"].get("tt-ticket-guard-version") == "3",
+                }
+            else:
+                safe_plan[k] = v
+        print(json.dumps(safe_plan, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "upload-video":
+        upload_proxy = args.proxy
+        if not upload_proxy and args.proxy_file:
+            pf = Path(args.proxy_file)
+            if pf.is_file():
+                upload_proxy = pf.read_text(encoding="utf-8").strip() or None
+        sdk = TikTokSDK.from_store(
+            region=args.region,
+            db_path=args.db,
+            device_id=args.device_id,
+            auto_register=False,
+            proxy=upload_proxy,
+        )
+        tag_list = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else []
+        if args.live:
+            sdk.ensure_session_trust_ready(dwell_sec=1.0, send_applog=True)
+        res = sdk.upload_video(
+            video_path=args.video,
+            caption=args.caption,
+            tags=tag_list,
+            privacy=VideoPrivacy(args.privacy),
+            schedule_time=args.schedule_time,
+            sanitize_container=not args.no_sanitize,
+            reencode_audio=args.reencode_audio,
+            use_studio_web_publish=args.studio_web,
+            upload_binary_only=args.binary_only,
+            dry_run=not args.live,
+        )
+        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+        return 0 if res.success else 1
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
