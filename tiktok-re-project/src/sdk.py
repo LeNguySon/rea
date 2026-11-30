@@ -2974,6 +2974,7 @@ def main() -> int:
     p_funnel.add_argument("--collect", action="store_true")
     p_funnel.add_argument("--live", action="store_true", help="Execute over live network instead of dry-run bundle preparation")
 
+    p_funnel.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL (overrides the persisted device proxy for this run)")
     p_login = sub.add_parser("login-account", help="Login TikTok account with 'user|pass|2fa' (TOTP) or 'user|pass|hotmail' (Auto-OTP via D:\\otpHotmail)")
     p_login.add_argument("--credential", default="", help="Account line: 'user|pass|2fa_secret' or 'user|pass|hotmail_email|mail_pass|refresh_token|client_id'")
     p_login.add_argument("--credential-file", default=None, help="Path to text file containing credential line(s)")
@@ -3295,7 +3296,13 @@ def main() -> int:
         print(json.dumps(store.list_tenants(), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "funnel":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        sdk = TikTokSDK.from_store(
+            region=args.region,
+            db_path=args.db,
+            device_id=args.device_id,
+            auto_register=False,
+            proxy=resolve_secret_cli_arg(None, getattr(args, "proxy_file", None)),
+        )
         f_spec = OrganicFunnelSpec(
             aweme_id=args.aweme_id,
             watch_duration_sec=args.watch_sec,
