@@ -739,6 +739,13 @@ class RemoteMobileSignerTests(unittest.TestCase):
                     self.assertEqual(rep.passed_checks, 10)
                     self.assertEqual(rep.grade, "A+ (CLOUD_REMOTE_SIGNER_DELEGATED)")
 
+    def test_remote_mobile_signer_enforces_tls12_minimum(self) -> None:
+        import ssl
+        import src.remote_mobile_signer as rms
+
+        client = rms.RemoteMobileSignerClient()
+        self.assertGreaterEqual(client._ssl_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
 
 if __name__ == "__main__":
     unittest.main()

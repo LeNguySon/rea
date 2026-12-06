@@ -149,6 +149,7 @@ class RemoteMobileSignerClient:
         self._lock = threading.Lock()
         self._lease_cache = _CachedLease()
         self._ssl_ctx = ssl.create_default_context()
+        self._ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         self._public_key_cache: dict[str, str] = {}
 
     def _read_lease_token(self, *, force_reload: bool = False) -> str:
