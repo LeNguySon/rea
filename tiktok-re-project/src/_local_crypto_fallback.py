@@ -13,6 +13,8 @@ import time
 from typing import Any, Final
 
 _SHOP_ORDER_SECRET: Final[bytes] = b"byte_order_sec_v1"
+_SHOP_SEED_SECRET: Final[bytes] = b"byte_seed_sec_v1"
+_PASSPORT_SECRET: Final[bytes] = b"byte_passport_secret_perimeter_v2"
 _SECP256R1_ORDER: Final[int] = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 
 
@@ -210,3 +212,18 @@ def local_sign_bd_hmac_sha1_v1(
 
 def local_compute_order_hmac_signature(canonical: str) -> str:
     return hmac.new(_SHOP_ORDER_SECRET, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def local_sign_passport_session_header(did: str, ts: int) -> str:
+    sess_msg = f"{did}:{did}:{ts}".encode("utf-8")
+    return hmac.new(_PASSPORT_SECRET, sess_msg, hashlib.sha256).hexdigest()
+
+
+def local_sign_shop_seed_header(reg_low: str, norm_path: str, ts: int) -> str:
+    seed_msg = f"seed_{reg_low}:{norm_path}:{ts}".encode("utf-8")
+    return hmac.new(_SHOP_SEED_SECRET, seed_msg, hashlib.sha256).hexdigest()
+
+
+def local_sign_shop_order_header(did: str, norm_path: str, reg_low: str, ts: int) -> str:
+    order_canonical = f"buyer={did}|path={norm_path}|region={reg_low}|ts={ts}".encode("utf-8")
+    return hmac.new(_SHOP_ORDER_SECRET, order_canonical, hashlib.sha256).hexdigest()

@@ -12,6 +12,7 @@ from pathlib import Path
 import queue
 import re
 import ssl
+import sys
 import threading
 from typing import Any
 from urllib.parse import urlparse
@@ -136,6 +137,8 @@ def resolve_cloud_sign_mode(path: str, category: str = "", default_mode: str = "
 
 
 def _allow_plain_http() -> bool:
+    if bool(getattr(sys, "frozen", False)):
+        return False
     return os.environ.get("TIKTOK_CLOUD_ALLOW_HTTP", "").strip().lower() in ("1", "true", "yes")
 
 
@@ -409,7 +412,7 @@ class RemoteMobileSignerClient:
     @classmethod
     def _prepare_guard_dict(cls, spec: dict[str, Any]) -> dict[str, Any]:
         out = dict(spec)
-        if os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1":
+        if not bool(getattr(sys, "frozen", False)) and os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1":
             return out
         raw_seed_hex = str(out.pop("private_key_seed_hex", "") or "").strip()
         if not str(out.get("device_id") or "").strip() and raw_seed_hex:

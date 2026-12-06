@@ -600,6 +600,43 @@ class RemoteMobileSignerTests(unittest.TestCase):
                     with self.assertRaises(PermissionError):
                         TikTokShopEcommerceSuite.compute_order_hmac_signature(order, 1700000000)
 
+    def test_transport_pipeline_clean_and_frozen_guards_and_ttencrypt_error_export(self) -> None:
+        import importlib.util
+        import sys
+        from src import remote_mobile_signer as rms
+
+        repo_root = Path(__file__).resolve().parents[1]
+        tp_src = (repo_root / "src" / "transport_pipeline.py").read_text(encoding="utf-8")
+        for forbidden in ("byte_passport_secret_perimeter_v2", "byte_seed_sec_v1", "byte_order_sec_v1"):
+            self.assertNotIn(forbidden, tp_src)
+
+        spec = importlib.util.spec_from_file_location("src._test_ttencrypt_err", repo_root / "cloud_thin_overrides/ttencrypt_cloud.py")
+        assert spec is not None and spec.loader is not None
+        mod_t = importlib.util.module_from_spec(spec)
+        mod_t.__package__ = "src"
+        sys.modules["src._test_ttencrypt_err"] = mod_t
+        try:
+            spec.loader.exec_module(mod_t)
+            self.assertTrue(hasattr(mod_t, "EncryptionError"))
+        finally:
+            sys.modules.pop("src._test_ttencrypt_err", None)
+
+        orig_frozen = getattr(sys, "frozen", False)
+        sys.frozen = True  # type: ignore[attr-defined]
+        try:
+            with patch.dict(os.environ, {"TIKTOK_CLOUD_ALLOW_HTTP": "1", "TUP_CLOUD_ALLOW_WIRE_SEED": "1"}, clear=False):
+                self.assertFalse(rms._allow_plain_http())
+                cleaned = rms.RemoteMobileSignerClient._prepare_guard_dict(
+                    {"ticket": "t", "private_key_seed_hex": "aa" * 32}
+                )
+                self.assertNotIn("private_key_seed_hex", cleaned)
+                self.assertTrue(str(cleaned.get("device_id", "")).startswith("seed_"))
+        finally:
+            if orig_frozen:
+                sys.frozen = orig_frozen  # type: ignore[attr-defined]
+            elif hasattr(sys, "frozen"):
+                delattr(sys, "frozen")
+
 
 if __name__ == "__main__":
     unittest.main()

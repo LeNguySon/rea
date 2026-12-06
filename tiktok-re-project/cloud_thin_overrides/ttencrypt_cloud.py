@@ -13,6 +13,7 @@ from typing import Any, Final
 import urllib.parse
 import zlib
 
+from .exceptions import EncryptionError
 from .remote_mobile_signer import REMOTE_MOBILE_SIGNER, is_cloud_mobile_signing_enabled
 
 MAX_TTENCRYPT_BODY_BYTES: Final[int] = 102400

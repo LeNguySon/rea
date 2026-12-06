@@ -1191,6 +1191,7 @@ class TikTokSDK:
             is_cloud_mobile_signing_enabled,
             resolve_cloud_sign_mode,
         )
+        from .ttencrypt import MAX_TTENCRYPT_BODY_BYTES
 
         use_cloud = is_cloud_mobile_signing_enabled()
         eff_cloud_mode = sign_mode_hint or resolve_cloud_sign_mode(norm_path)
@@ -1201,7 +1202,7 @@ class TikTokSDK:
         )
 
         if use_cloud_envelope:
-            encrypted = bool(encrypt and body_bytes)
+            encrypted = bool(encrypt and body_bytes and len(body_bytes) <= MAX_TTENCRYPT_BODY_BYTES)
             final_body = body_bytes
         else:
             final_body, encrypted = maybe_encrypt_body(
@@ -2952,19 +2953,25 @@ class TikTokSDK:
         # 3. Group 1 Web Mirror Fallback: when an account only has a Web Browser cookie (`aid=1459`) and mobile `api16`
         #    returns an empty-200 TLB/Orcas gate (`content-length: 0` / `tt_orcas_res: 1`) on `user_posts` or `video_detail`,
         #    automatically fall back to `self.web_mirror.call_web_mirror()`.
+        from .remote_mobile_signer import is_remote_sign_only
+
         if (
-            resp.status_code == 200
+            not is_remote_sign_only()
+            and resp.status_code == 200
             and not resp.body
             and spec.name in ("user_posts", "video_detail", "user_favorites")
         ):
-            web_resp = self.web_mirror.call_web_mirror(
-                spec.name,
-                params=params,
-                payload=payload,
-            )
-            if web_resp.body and isinstance(web_resp.json_data, dict) and web_resp.json_data:
-                self._index_response_entities(web_resp)
-                resp = web_resp
+            try:
+                web_resp = self.web_mirror.call_web_mirror(
+                    spec.name,
+                    params=params,
+                    payload=payload,
+                )
+                if web_resp.body and isinstance(web_resp.json_data, dict) and web_resp.json_data:
+                    self._index_response_entities(web_resp)
+                    resp = web_resp
+            except PermissionError:
+                pass
 
         if self.store is not None and self.device_id:
             with self._cookie_lock:
