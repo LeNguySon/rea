@@ -8265,18 +8265,21 @@ class TikTokVideoUploadOrchestrator:
             payload=create_form,
             ts=ts,
         )
-        studio_post_body = self.build_studio_web_post_payload(
-            task,
-            video_id=sts2_auth.tos_key,
-            creation_id=creation_id,
-            video_meta=meta,
-        )
-        base_bundle["phase5_studio_web_post_request"] = self.sdk.prepare_catalog_request(
-            "studio_web_project_post_v1",
-            params={"app_name": "tiktok_web", "channel": "tiktok_web", "device_platform": "web", "aid": "1988"},
-            payload=studio_post_body,
-            ts=ts,
-        )
+        from .remote_mobile_signer import is_remote_sign_only
+
+        if task.use_studio_web_publish or not is_remote_sign_only():
+            studio_post_body = self.build_studio_web_post_payload(
+                task,
+                video_id=sts2_auth.tos_key,
+                creation_id=creation_id,
+                video_meta=meta,
+            )
+            base_bundle["phase5_studio_web_post_request"] = self.sdk.prepare_catalog_request(
+                "studio_web_project_post_v1",
+                params={"app_name": "tiktok_web", "channel": "tiktok_web", "device_platform": "web", "aid": "1988"},
+                payload=studio_post_body,
+                ts=ts,
+            )
         base_bundle["probed_video_metadata"] = meta
         base_bundle["full_caption"] = spec.caption
         base_bundle["text_extra"] = text_extra

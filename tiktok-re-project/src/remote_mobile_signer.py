@@ -569,5 +569,66 @@ class RemoteMobileSignerClient:
             "headers": {str(k).lower(): str(v) for k, v in hdrs.items()},
         }
 
+    def health(self, *, timeout: float = 5.0) -> dict[str, Any]:
+        endpoints = resolve_cloud_mobile_endpoints()
+        if not endpoints:
+            raise RuntimeError("TIKTOK_CLOUD_SIGN_URL is not configured")
+        last_err: Exception | None = None
+        for base_url in endpoints:
+            parsed = urlparse(base_url)
+            scheme = (parsed.scheme or "https").lower()
+            if scheme not in ("https", "http"):
+                raise ValueError(f"Unsupported cloud mobile signer scheme: {base_url}")
+            host = parsed.hostname or ""
+            if not host:
+                raise ValueError(f"Invalid cloud mobile signer base URL: {base_url}")
+            if scheme == "http" and not _is_loopback_host(host) and not _allow_plain_http():
+                raise ValueError(
+                    f"Refusing plaintext http:// cloud mobile signer for non-loopback host {host}; set https:// or TIKTOK_CLOUD_ALLOW_HTTP=1 for dev"
+                )
+            port = parsed.port or (443 if scheme == "https" else 80)
+            host_hdr = host if ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)) else f"{host}:{port}"
+            conn = self._make_conn(scheme, host, port, timeout)
+            try:
+                conn.request(
+                    "GET",
+                    "/health",
+                    headers={
+                        "Host": host_hdr,
+                        "Accept": "application/json",
+                        "Connection": "close",
+                        "User-Agent": "TUP-Client/1.0",
+                    },
+                )
+                resp = conn.getresponse()
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise _NonRetryableClientError("Cloud health response exceeded 2 MiB limit")
+                if resp.status != 200:
+                    msg = redact_lease_tokens(raw.decode("utf-8", errors="replace"))
+                    raise RuntimeError(f"Cloud health HTTP {resp.status} on {scheme}://{host}:{port}/health: {msg}")
+                parsed_json = json.loads(raw.decode("utf-8"))
+                if not isinstance(parsed_json, dict) or not parsed_json.get("ok"):
+                    raise RuntimeError(f"Cloud health unhealthy response from {scheme}://{host}:{port}/health")
+                return {
+                    "ready": True,
+                    "ok": True,
+                    "mode": "cloud",
+                    "service": str(parsed_json.get("service") or "tup-edge-gateway"),
+                    "endpoint": f"{scheme}://{host}:{port}",
+                    "encryptor_ready": True,
+                    "session_handle": "cloud-edge",
+                }
+            except (ValueError, _NonRetryableClientError):
+                raise
+            except Exception as exc:
+                last_err = exc
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        raise RuntimeError(redact_lease_tokens(f"Cloud health check failed: {last_err}"))
+
 
 REMOTE_MOBILE_SIGNER = RemoteMobileSignerClient()

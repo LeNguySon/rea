@@ -30,6 +30,22 @@ class _MockCloudHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         return
 
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            if type(self).fail_mode:
+                self.send_response(503)
+                self.end_headers()
+                return
+            raw = json.dumps({"ok": True, "service": "tup-edge-gateway"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        self.send_response(404)
+        self.end_headers()
+
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
@@ -636,6 +652,67 @@ class RemoteMobileSignerTests(unittest.TestCase):
                 sys.frozen = orig_frozen  # type: ignore[attr-defined]
             elif hasattr(sys, "frozen"):
                 delattr(sys, "frozen")
+
+    def test_cloud_health_doctor_upload_dry_run_and_cli_help_in_remote_only_mode(self) -> None:
+        import io
+        import sys
+        from src import remote_mobile_signer as rms
+        from src.sdk import TikTokSDK, VideoUploadTask, _build_cli_parser
+
+        with patch.dict(
+            os.environ,
+            {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.tok.sig",
+                "TIKTOK_REMOTE_SIGN_ONLY": "1",
+            },
+            clear=False,
+        ):
+            res = REMOTE_MOBILE_SIGNER.health()
+            self.assertTrue(res["ready"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "cloud")
+            self.assertEqual(res["service"], "tup-edge-gateway")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                sdk = TikTokSDK.from_store(db_path=str(Path(tmp) / "dev.sqlite"), auto_register=False)
+                with patch.object(sdk.daemon_supervisor, "ensure_running", side_effect=AssertionError("must not start local jar")):
+                    h = sdk.health(auto_start=True)
+                    self.assertTrue(h["ready"])
+                    self.assertEqual(h["mode"], "cloud")
+
+                bundle = sdk.video_upload_orchestrator.prepare_upload_execution_plan(
+                    VideoUploadTask(caption="cloud dry run", use_studio_web_publish=False)
+                )
+                self.assertIn("phase5_create_aweme_request", bundle)
+                self.assertNotIn("phase5_studio_web_post_request", bundle)
+
+        orig_frozen = getattr(sys, "frozen", False)
+        sys.frozen = True  # type: ignore[attr-defined]
+        try:
+            with patch.dict(
+                os.environ,
+                {"TIKTOK_CLOUD_SIGN_URL": "http://api.example.invalid/v1/mobile", "TIKTOK_CLOUD_ALLOW_HTTP": "1"},
+                clear=False,
+            ):
+                with self.assertRaises(ValueError):
+                    rms.RemoteMobileSignerClient().health()
+        finally:
+            if orig_frozen:
+                sys.frozen = orig_frozen  # type: ignore[attr-defined]
+            elif hasattr(sys, "frozen"):
+                delattr(sys, "frozen")
+
+        buf = io.StringIO()
+        parser = _build_cli_parser()
+        for action in parser._subparsers._actions:
+            choices = getattr(action, "choices", None)
+            if isinstance(choices, dict) and "upload-video" in choices:
+                choices["upload-video"].print_help(buf)
+                break
+        help_txt = buf.getvalue()
+        self.assertIn("+0.3% audio", help_txt)
+        self.assertNotIn("'option_strings'", help_txt)
 
 
 if __name__ == "__main__":

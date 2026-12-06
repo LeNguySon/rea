@@ -613,6 +613,10 @@ class TikTokSDK:
 
     def health(self, *, auto_start: bool = False) -> dict[str, Any]:
         """Inspect Unidbg SignServer & EncryptorEngine readiness, optionally auto-starting app.jar."""
+        from .remote_mobile_signer import REMOTE_MOBILE_SIGNER, is_cloud_mobile_signing_enabled
+
+        if is_cloud_mobile_signing_enabled():
+            return REMOTE_MOBILE_SIGNER.health()
         if auto_start:
             return self.daemon_supervisor.ensure_running(auto_start=True)
         health_url = self.sign_server.rsplit("/", 1)[0] + "/health"
@@ -3474,7 +3478,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_upload.add_argument("--privacy", type=int, default=0, choices=(0, 1, 2), help="0=PUBLIC, 1=PRIVATE, 2=FRIENDS")
     p_upload.add_argument("--schedule-time", type=int, default=0, help="Unix timestamp for scheduled post (0=immediate)")
     p_upload.add_argument("--no-sanitize", action="store_true", help="Disable Zero-Trace FFmpeg container remuxing")
-    p_upload.add_argument("--reencode-audio", action="store_true", help="Apply +0.3% audio pitch/tempo micro-shift via FFmpeg")
+    p_upload.add_argument("--reencode-audio", action="store_true", help="Apply +0.3%% audio pitch/tempo micro-shift via FFmpeg")
     p_upload.add_argument("--unique-dna", action="store_true", help="Apply Level-2 Unique DNA video+audio re-encoding")
     p_upload.add_argument("--allow-comment", dest="allow_comment", action="store_true", default=True, help="Allow comments (default)")
     p_upload.add_argument("--no-comment", dest="allow_comment", action="store_false", help="Disable comments")
