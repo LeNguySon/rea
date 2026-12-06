@@ -2135,9 +2135,9 @@ class TikTokSDK:
         - `applog_precondition_events`: 4 organic BDTracker editing & publish events (`enter_video_edit_page`
           -> `video_edit` -> `video_cover_select` -> `video_publish_click`)
         - `phase1_authkey_request`: signed `/aweme/v1/upload/authkey/` with hardware SoC codec & ByteBench `device_score`
-        - `phase2_vod_apply_request`: AWS4-HMAC-SHA256 signed `/top/v1?Action=ApplyUploadInner`
-        - `phase3_tos_multipart`: AWS4-HMAC-SHA256 signed `init`, `transfer` chunks (with IEEE 802.3 CRC32), and `finish`
-        - `phase4_vod_commit_request`: AWS4-HMAC-SHA256 signed `/top/v1?Action=CommitUploadInner`
+        - `phase2_vod_apply_request`: SigV4 signed `/top/v1?Action=ApplyUploadInner`
+        - `phase3_tos_multipart`: SigV4 signed `init`, `transfer` chunks (with IEEE 802.3 CRC32), and `finish`
+        - `phase4_vod_commit_request`: SigV4 signed `/top/v1?Action=CommitUploadInner`
         - `phase5_create_aweme_request`: Polymorphically enriched & MetaSec/TicketGuard-signed `/aweme/v1/create/aweme/`
         """
         hw_codec = VideoPublishHardwareCodecEnricher.select_hardware_video_codec(self.profile)
