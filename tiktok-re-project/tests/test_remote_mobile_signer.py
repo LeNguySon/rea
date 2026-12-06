@@ -1,0 +1,430 @@
+"""Tests for fail-closed Remote Cloud Mobile Signing Client."""
+
+from __future__ import annotations
+
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from src.api_catalog import TicketGuardCoordinator, TikTokVideoUploadEngine
+from src.remote_mobile_signer import REMOTE_MOBILE_SIGNER, redact_lease_tokens
+from src.signer import frame_sign, sign_request
+from src.ttencrypt import unidbg_tt_encrypt
+
+
+class _MockCloudHandler(BaseHTTPRequestHandler):
+    seen_paths: list[str] = []
+    seen_auths: list[str] = []
+    fail_mode: bool = False
+    expired_once_old_lease: str = ""
+    client_err_status: int = 0
+    error_envelope_no_data: bool = False
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        auth_val = str(self.headers.get("Authorization", ""))
+        type(self).seen_paths.append(self.path)
+        type(self).seen_auths.append(auth_val)
+
+        if type(self).expired_once_old_lease and auth_val == f"Bearer {type(self).expired_once_old_lease}":
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": False, "error": {"code": "LEASE_EXPIRED"}}).encode("utf-8"))
+            return
+
+        if type(self).client_err_status:
+            self.send_response(type(self).client_err_status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": False, "error": {"code": "BAD_ARGS"}}).encode("utf-8"))
+            return
+
+        if type(self).error_envelope_no_data:
+            raw = json.dumps({"success": False, "error": {"code": "BAD"}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if type(self).fail_mode:
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": False, "error": {"code": "REVOKED"}}).encode("utf-8"))
+            return
+
+        if self.path == "/v1/mobile/sign":
+            payload = {
+                "success": True,
+                "data": {
+                    "ok": True,
+                    "success": True,
+                    "result": {
+                        "x-argus": "cloud-argus",
+                        "x-gorgon": "8404cloud",
+                        "x-ladon": "cloud-ladon",
+                        "x-khronos": "1700000000",
+                    },
+                    "engine": body.get("mode", "native"),
+                },
+                "request_id": "req-1",
+            }
+        elif self.path == "/v1/mobile/frame-sign":
+            payload = {
+                "success": True,
+                "data": {
+                    "ok": True,
+                    "success": True,
+                    "result": {"signinfo": "cloud-si", "signvalue": "cloud-sv", "lid": "cloud-lid"},
+                },
+                "request_id": "req-2",
+            }
+        elif self.path == "/v1/mobile/ttencrypt":
+            payload = {
+                "success": True,
+                "data": {
+                    "ok": True,
+                    "encrypted_b64": base64.b64encode(b"tc\x05\x10\x00\x00cloud").decode("ascii"),
+                    "stub": "0123",
+                    "length": 11,
+                    "magic": "746305100000",
+                },
+                "request_id": "req-3",
+            }
+        elif self.path == "/v1/mobile/ticket-guard":
+            payload = {
+                "success": True,
+                "data": {
+                    "ok": True,
+                    "public_key_b64": "B" + "A" * 87,
+                    "headers": {"tt-ticket-guard-version": "3", "tt-ticket-guard-client-data": "cloud_tg"},
+                },
+                "request_id": "req-4",
+            }
+        elif self.path == "/v1/mobile/device-guard":
+            payload = {
+                "success": True,
+                "data": {
+                    "ok": True,
+                    "public_key_b64": "B" + "A" * 87,
+                    "headers": {"tt-device-guard-version": "1", "tt-device-guard-client-data": "cloud_dg"},
+                },
+                "request_id": "req-5",
+            }
+        elif self.path == "/v1/mobile/sign-envelope":
+            tg_hdrs = (
+                {"tt-ticket-guard-version": "3", "tt-ticket-guard-client-data": "env_tg"}
+                if body.get("ticket_guard")
+                else {}
+            )
+            dg_hdrs = (
+                {"tt-device-guard-version": "1", "tt-device-guard-client-data": "env_dg"}
+                if body.get("device_guard")
+                else {}
+            )
+            payload = {
+                "success": True,
+                "data": {
+                    "ok": True,
+                    "success": True,
+                    "encrypted_b64": base64.b64encode(b"tc\x05\x10\x00\x00env_body").decode("ascii"),
+                    "stub": "ENV_STUB_HEX",
+                    "headers": {
+                        "x-argus": "env-argus",
+                        "x-gorgon": "8404env",
+                        "x-ladon": "env-ladon",
+                        "x-khronos": "1700000000",
+                        **tg_hdrs,
+                        **dg_hdrs,
+                    },
+                },
+                "request_id": "req-env",
+            }
+        elif self.path == "/v1/mobile/upload-sign":
+            kind = body.get("kind")
+            if kind == "tos4":
+                assert "payload_sha256" in body
+                payload = {
+                    "success": True,
+                    "data": {"ok": True, "authorization": "TOS;4.0;cloud", "headers": {"Authorization": "TOS;4.0;cloud"}},
+                    "request_id": "req-6",
+                }
+            else:
+                payload = {
+                    "success": True,
+                    "data": {"ok": True, "authorization": f"CLOUD-{kind}", "headers": {}},
+                    "request_id": "req-6",
+                }
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class RemoteMobileSignerTests(unittest.TestCase):
+    server: ThreadingHTTPServer
+    thread: threading.Thread
+    base_url: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _MockCloudHandler)
+        port = cls.server.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{port}/v1/mobile"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self) -> None:
+        _MockCloudHandler.seen_paths.clear()
+        _MockCloudHandler.seen_auths.clear()
+        _MockCloudHandler.fail_mode = False
+        _MockCloudHandler.expired_once_old_lease = ""
+        _MockCloudHandler.client_err_status = 0
+        _MockCloudHandler.error_envelope_no_data = False
+        REMOTE_MOBILE_SIGNER._public_key_cache.clear()
+        REMOTE_MOBILE_SIGNER._lease_cache = type(REMOTE_MOBILE_SIGNER._lease_cache)()
+
+    def test_all_mobile_signing_operations_route_to_cloud_with_lease_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lease_path = Path(tmp) / "lease.tok"
+            lease_path.write_text("TUPCL1.payload.sig_secret", encoding="utf-8")
+            env = {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_LEASE_FILE": str(lease_path),
+                "TIKTOK_REMOTE_SIGN_ONLY": "1",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                hdrs = sign_request("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", device_id="123")
+                self.assertEqual(hdrs["x-argus"], "cloud-argus")
+
+                fs = frame_sign("frame-payload", mode=0)
+                self.assertEqual(fs["signvalue"], "cloud-sv")
+
+                enc = unidbg_tt_encrypt(b"hello", compress=True)
+                self.assertEqual(enc, b"tc\x05\x10\x00\x00cloud")
+
+                tg = TicketGuardCoordinator(private_key_seed=b"1" * 32)
+                tg_hdrs = tg.build_ticket_guard_v3_headers("tk1", "/passport/token/beat/v2/", timestamp_sec=1700000000)
+                self.assertEqual(tg_hdrs["tt-ticket-guard-client-data"], "cloud_tg")
+                dg_hdrs = tg.build_device_guard_headers("dt1", "/service/2/dsign/", timestamp_sec=1700000000)
+                self.assertEqual(dg_hdrs["tt-device-guard-client-data"], "cloud_dg")
+
+                aws_auth = TikTokVideoUploadEngine.sign_aws4_auth(
+                    access_key_id="ak",
+                    secret_access_key="sk",
+                    region="us-east-1",
+                    date_iso="20261126T000000Z",
+                    date_short="20261126",
+                    signed_headers="host",
+                    canonical_req="GET",
+                )
+                self.assertEqual(aws_auth, "CLOUD-aws4")
+
+                tos_hdrs = TikTokVideoUploadEngine.sign_tos4_chunk_auth(
+                    access_key_id="ak",
+                    secret_access_key="sk",
+                    session_token="st",
+                    region="ap-singapore-1",
+                    host="tos.tiktokv.com",
+                    path="/obj/1",
+                    query_string="",
+                    chunk_data=b"video-bytes-stay-local",
+                )
+                self.assertEqual(tos_hdrs["Authorization"], "TOS;4.0;cloud")
+
+                self.assertTrue(all(a == "Bearer TUPCL1.payload.sig_secret" for a in _MockCloudHandler.seen_auths))
+
+    def test_fail_closed_and_token_redaction_when_revoked_or_unreachable(self) -> None:
+        _MockCloudHandler.fail_mode = True
+        env = {
+            "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+            "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.secret_lease_xyz.sig",
+            "TIKTOK_REMOTE_SIGN_ONLY": "1",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            with self.assertRaises(PermissionError):
+                sign_request("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", use_unidbg=False)
+        self.assertEqual(
+            redact_lease_tokens("Authorization: Bearer TUPCL1.abc.def failed"),
+            "Authorization: [REDACTED_LEASE] failed",
+        )
+
+    def test_hot_lease_rotation_on_401_no_data_envelope_and_http_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lease_path = Path(tmp) / "lease.tok"
+            lease_path.write_text("TUPCL1.old.sig", encoding="utf-8")
+            _MockCloudHandler.expired_once_old_lease = "TUPCL1.old.sig"
+
+            orig_read = REMOTE_MOBILE_SIGNER._read_lease_token
+            swapped = False
+
+            def fake_read(*, force_reload: bool = False) -> str:
+                nonlocal swapped
+                if force_reload and not swapped:
+                    swapped = True
+                    lease_path.write_text("TUPCL1.fresh.sig", encoding="utf-8")
+                return orig_read(force_reload=force_reload)
+
+            env = {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_LEASE_FILE": str(lease_path),
+                "TIKTOK_REMOTE_SIGN_ONLY": "1",
+            }
+            with patch.dict(os.environ, env, clear=False), patch.object(
+                REMOTE_MOBILE_SIGNER, "_read_lease_token", side_effect=fake_read
+            ):
+                hdrs = sign_request("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", device_id="123")
+                self.assertEqual(hdrs["x-argus"], "cloud-argus")
+            self.assertEqual(
+                _MockCloudHandler.seen_auths,
+                ["Bearer TUPCL1.old.sig", "Bearer TUPCL1.fresh.sig"],
+            )
+
+        _MockCloudHandler.seen_paths.clear()
+        _MockCloudHandler.expired_once_old_lease = ""
+        _MockCloudHandler.error_envelope_no_data = True
+        with patch.dict(
+            os.environ,
+            {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.tok.sig",
+            },
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError):
+                sign_request("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", device_id="123")
+
+        _MockCloudHandler.seen_paths.clear()
+        _MockCloudHandler.error_envelope_no_data = False
+        _MockCloudHandler.client_err_status = 400
+        with patch.dict(
+            os.environ,
+            {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_SIGN_FALLBACK_URLS": self.base_url,
+                "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.tok.sig",
+            },
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError):
+                sign_request("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", device_id="123")
+        self.assertEqual(len(_MockCloudHandler.seen_paths), 1)
+
+        with patch.dict(
+            os.environ,
+            {
+                "TIKTOK_CLOUD_SIGN_URL": "http://api.example.com/v1/mobile",
+                "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.tok.sig",
+                "TIKTOK_CLOUD_ALLOW_HTTP": "",
+            },
+            clear=False,
+        ):
+            with self.assertRaises(ValueError):
+                sign_request("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", device_id="123")
+
+    def test_ac_v3_01_and_02_one_rtt_sign_envelope_and_smart_tiering(self) -> None:
+        from src.device_register import DeviceRegistrationResult, generate_realistic_device
+        from src.remote_mobile_signer import resolve_cloud_sign_mode
+        from src.sdk import TikTokSDK
+
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_FAST_MODE": "auto"}, clear=False):
+            self.assertEqual(resolve_cloud_sign_mode("/aweme/v1/feed/", category="feed"), "fast")
+            self.assertEqual(resolve_cloud_sign_mode("/passport/user/login/", category="auth"), "native")
+            self.assertEqual(resolve_cloud_sign_mode("/aweme/v1/create/aweme/", category="post"), "native")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lease_path = Path(tmp) / "lease.tok"
+            lease_path.write_text("TUPCL1.env.sig", encoding="utf-8")
+            _MockCloudHandler.seen_paths.clear()
+            env = {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_LEASE_FILE": str(lease_path),
+                "TIKTOK_REMOTE_SIGN_ONLY": "1",
+                "TIKTOK_CLOUD_FAST_MODE": "auto",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                prof = generate_realistic_device(region="US", seed="ac-v3-01-test")
+                reg = DeviceRegistrationResult(
+                    device_id="71234567890",
+                    install_id="71234567891",
+                    cdid=prof.cdid,
+                    openudid=prof.openudid,
+                    new_user=False,
+                    server_time=1700000000,
+                    raw_response={},
+                )
+                sdk = TikTokSDK(profile=prof, registration=reg, use_unidbg=True)
+                try:
+                    sdk._device_token = "dt_tok"
+                    prepared = sdk.prepare_api_request(
+                        "POST",
+                        "/passport/token/beat/v2/",
+                        json_body={"ping": 1},
+                        encrypt=True,
+                        ticket_guard_spec={
+                            "ticket": "tk_1",
+                            "request_path": "/passport/token/beat/v2/",
+                            "timestamp_sec": 1700000000,
+                        },
+                    )
+                finally:
+                    if hasattr(sdk.client, "close"):
+                        sdk.client.close()
+
+            self.assertEqual(_MockCloudHandler.seen_paths, ["/v1/mobile/sign-envelope"])
+            self.assertEqual(prepared["headers"]["x-argus"], "env-argus")
+            self.assertEqual(prepared["headers"]["tt-ticket-guard-client-data"], "env_tg")
+            self.assertEqual(prepared["headers"]["tt-device-guard-client-data"], "env_dg")
+            self.assertEqual(prepared["body"], b"tc\x05\x10\x00\x00env_body")
+
+    def test_429_does_not_failover_and_redaction_covers_all_cloud_tokens(self) -> None:
+        _MockCloudHandler.seen_paths.clear()
+        _MockCloudHandler.client_err_status = 429
+        with patch.dict(
+            os.environ,
+            {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_SIGN_FALLBACK_URLS": "http://127.0.0.1:9/unused",
+                "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.tok.sig",
+            },
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError):
+                sign_request("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", device_id="123")
+        self.assertEqual(len(_MockCloudHandler.seen_paths), 1)
+
+        msg = redact_lease_tokens(
+            "http://usr:p@ss@1.2.3.4:8080 TUPB1.aa.bb TUPR1.cc.dd tuprt_secret123 tup_live_key999"
+        )
+        for secret in ("p@ss", "usr", "TUPB1.aa.bb", "TUPR1.cc.dd", "tuprt_secret123", "tup_live_key999"):
+            self.assertNotIn(secret, msg)
+        self.assertIn("http://***:***@1.2.3.4:8080", msg)
+
+
+if __name__ == "__main__":
+    unittest.main()

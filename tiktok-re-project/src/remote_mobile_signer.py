@@ -1,0 +1,556 @@
+"""Fail-closed Remote Cloud Mobile Signing Client for `D:\\TictokCloudServer`."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import ssl
+import threading
+from typing import Any
+from urllib.parse import urlparse
+
+_TOKEN_REDACT_RE = re.compile(
+    r"(Bearer\s+)[A-Za-z0-9._-]+|TUPCL1\.[A-Za-z0-9._-]+|TUPB1\.[A-Za-z0-9._-]+|TUPR1\.[A-Za-z0-9._-]+|tuprt_[A-Za-z0-9_-]+|tup_live_[A-Za-z0-9_-]+",
+    re.IGNORECASE,
+)
+_PROXY_CRED_RE = re.compile(r"(https?|socks5h?|socks4)://[^/\s]+@", re.IGNORECASE)
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+def redact_lease_tokens(text: str) -> str:
+    redacted = _PROXY_CRED_RE.sub(r"\1://***:***@", str(text or ""))
+    return _TOKEN_REDACT_RE.sub("[REDACTED_LEASE]", redacted)
+
+
+def is_cloud_mobile_signing_enabled() -> bool:
+    return bool(
+        os.environ.get("TIKTOK_CLOUD_SIGN_URL", "").strip()
+        or os.environ.get("TIKTOK_REMOTE_SIGN_ONLY", "").strip().lower() in ("1", "true", "yes")
+    )
+
+
+def is_remote_sign_only() -> bool:
+    return os.environ.get("TIKTOK_REMOTE_SIGN_ONLY", "").strip().lower() in ("1", "true", "yes")
+
+
+def resolve_cloud_mobile_endpoints() -> list[str]:
+    candidates: list[str] = []
+    primary = os.environ.get("TIKTOK_CLOUD_SIGN_URL", "").strip()
+    if primary:
+        candidates.append(primary)
+    extra = os.environ.get("TIKTOK_CLOUD_SIGN_FALLBACK_URLS", "")
+    for item in extra.split(","):
+        u = item.strip()
+        if u:
+            candidates.append(u)
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        norm = raw.rstrip("/")
+        if norm.endswith("/sign"):
+            norm = norm[: -len("/sign")]
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+@dataclass
+class _CachedLease:
+    path: str = ""
+    mtime_ns: int = -1
+    token: str = ""
+
+
+class _CloudAuthRejectedError(PermissionError):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class _NonRetryableClientError(RuntimeError):
+    pass
+
+
+def _is_loopback_host(host: str) -> bool:
+    norm = host.strip().lower().strip("[]")
+    return norm in ("localhost", "127.0.0.1", "::1")
+
+
+_CLOUD_FAST_SAFE_CATEGORIES = frozenset({
+    "feed",
+    "stats",
+    "creator_stats",
+    "heartbeat",
+    "discovery",
+    "analytics",
+})
+
+_CLOUD_FAST_SAFE_PREFIXES = (
+    "/aweme/v1/feed",
+    "/aweme/v2/feed",
+    "/aweme/v1/user/profile",
+    "/aweme/v1/aweme/post",
+    "/tiktok/v1/creator/",
+)
+
+_CLOUD_NATIVE_SENSITIVE_MARKERS = (
+    "passport",
+    "login",
+    "register",
+    "device_register",
+    "commit",
+    "publish",
+    "create",
+    "frame",
+    "security",
+    "verify",
+    "captcha",
+    "wallet",
+    "payout",
+    "2fa",
+    "two_step",
+)
+
+
+def resolve_cloud_sign_mode(path: str, category: str = "", default_mode: str = "native") -> str:
+    mode_cfg = os.environ.get("TIKTOK_CLOUD_FAST_MODE", "").strip().lower()
+    if mode_cfg != "auto":
+        return default_mode
+    norm_path = (path or "").strip().lower()
+    norm_cat = (category or "").strip().lower()
+    if any(marker in norm_path for marker in _CLOUD_NATIVE_SENSITIVE_MARKERS):
+        return "native"
+    if norm_cat in _CLOUD_FAST_SAFE_CATEGORIES:
+        return "fast"
+    if any(norm_path.startswith(prefix) for prefix in _CLOUD_FAST_SAFE_PREFIXES):
+        return "fast"
+    return "native"
+
+
+def _allow_plain_http() -> bool:
+    return os.environ.get("TIKTOK_CLOUD_ALLOW_HTTP", "").strip().lower() in ("1", "true", "yes")
+
+
+class RemoteMobileSignerClient:
+    def __init__(self, max_pool_size: int = 16) -> None:
+        self._max_pool_size = max_pool_size
+        self._pools: dict[tuple[str, str, int], queue.LifoQueue[http.client.HTTPConnection]] = {}
+        self._lock = threading.Lock()
+        self._lease_cache = _CachedLease()
+        self._ssl_ctx = ssl.create_default_context()
+        self._public_key_cache: dict[str, str] = {}
+
+    def _read_lease_token(self, *, force_reload: bool = False) -> str:
+        lease_file = os.environ.get("TIKTOK_CLOUD_LEASE_FILE", "").strip()
+        if lease_file:
+            p = Path(lease_file)
+            try:
+                st = p.stat()
+                if not force_reload:
+                    with self._lock:
+                        if self._lease_cache.path == lease_file and self._lease_cache.mtime_ns == st.st_mtime_ns:
+                            return self._lease_cache.token
+                tok = p.read_text(encoding="utf-8").strip()
+                with self._lock:
+                    self._lease_cache = _CachedLease(path=lease_file, mtime_ns=st.st_mtime_ns, token=tok)
+                return tok
+            except OSError as exc:
+                raise RuntimeError(f"Cannot read TIKTOK_CLOUD_LEASE_FILE: {exc}") from exc
+        env_tok = os.environ.get("TIKTOK_CLOUD_LEASE_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        raise RuntimeError("Missing cloud session lease (set TIKTOK_CLOUD_LEASE_FILE or TIKTOK_CLOUD_LEASE_TOKEN)")
+
+    def _get_queue(self, scheme: str, host: str, port: int) -> queue.LifoQueue[http.client.HTTPConnection]:
+        key = (scheme, host, port)
+        with self._lock:
+            q = self._pools.get(key)
+            if q is None:
+                q = queue.LifoQueue(maxsize=self._max_pool_size)
+                self._pools[key] = q
+            return q
+
+    def _make_conn(self, scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _post_one(
+        self,
+        base_url: str,
+        subpath: str,
+        payload: dict[str, Any],
+        lease: str,
+        timeout: float,
+    ) -> dict[str, Any]:
+        parsed = urlparse(base_url)
+        scheme = (parsed.scheme or "https").lower()
+        if scheme not in ("https", "http"):
+            raise ValueError(f"Unsupported cloud mobile signer scheme: {base_url}")
+        host = parsed.hostname or ""
+        if not host:
+            raise ValueError(f"Invalid cloud mobile signer base URL: {base_url}")
+        if scheme == "http" and not _is_loopback_host(host) and not _allow_plain_http():
+            raise ValueError(
+                f"Refusing plaintext http:// cloud mobile signer for non-loopback host {host}; set https:// or TIKTOK_CLOUD_ALLOW_HTTP=1 for dev"
+            )
+        port = parsed.port or (443 if scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        eff_sub = subpath if subpath.startswith("/") else f"/{subpath}"
+        full_path = f"{base_path}{eff_sub}"
+        body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        host_hdr = host if ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)) else f"{host}:{port}"
+        headers = {
+            "Host": host_hdr,
+            "Connection": "keep-alive",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body_bytes)),
+            "Authorization": f"Bearer {lease}",
+            "User-Agent": "TUP-Client/1.0",
+        }
+        q = self._get_queue(scheme, host, port)
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            conn: http.client.HTTPConnection | None = None
+            from_pool = False
+            try:
+                conn = q.get_nowait()
+                conn.timeout = timeout
+                if getattr(conn, "sock", None) is not None:
+                    conn.sock.settimeout(timeout)
+                from_pool = True
+            except Exception:
+                conn = self._make_conn(scheme, host, port, timeout)
+
+            try:
+                conn.request("POST", full_path, body=body_bytes, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    conn.close()
+                    raise _NonRetryableClientError("Cloud signing response exceeded 2 MiB limit")
+                status = resp.status
+                if resp.will_close:
+                    conn.close()
+                else:
+                    try:
+                        q.put_nowait(conn)
+                    except Exception:
+                        conn.close()
+                if status in (401, 403):
+                    msg = redact_lease_tokens(raw.decode("utf-8", errors="replace"))
+                    raise _CloudAuthRejectedError(status, f"Cloud signing authorization rejected ({status}): {msg}")
+                if status in (400, 422, 429):
+                    msg = redact_lease_tokens(raw.decode("utf-8", errors="replace"))
+                    raise _NonRetryableClientError(f"Cloud signing client error HTTP {status} on {base_url}{eff_sub}: {msg}")
+                if status >= 400:
+                    msg = redact_lease_tokens(raw.decode("utf-8", errors="replace"))
+                    raise RuntimeError(f"Cloud signing HTTP {status} on {base_url}{eff_sub}: {msg}")
+                parsed_json = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed_json, dict) and "success" in parsed_json:
+                    if not parsed_json.get("success"):
+                        err_obj = parsed_json.get("error") or {}
+                        raise _NonRetryableClientError(redact_lease_tokens(str(err_obj)))
+                    data = parsed_json.get("data")
+                    if isinstance(data, dict):
+                        return data
+                    raise RuntimeError("Cloud signing server returned success envelope without object data")
+                if isinstance(parsed_json, dict):
+                    return parsed_json
+                raise RuntimeError("Cloud signing server returned non-object JSON")
+            except (PermissionError, _NonRetryableClientError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                if not from_pool or attempt == 1:
+                    break
+        raise RuntimeError(redact_lease_tokens(f"Cloud signing request to {base_url}{eff_sub} failed: {last_exc}"))
+
+    def _post_across_endpoints(
+        self,
+        endpoints: list[str],
+        subpath: str,
+        payload: dict[str, Any],
+        lease: str,
+        timeout: float,
+    ) -> dict[str, Any]:
+        last_err: Exception | None = None
+        for base_url in endpoints:
+            try:
+                return self._post_one(base_url, subpath, payload, lease, timeout)
+            except (PermissionError, _NonRetryableClientError, ValueError):
+                raise
+            except Exception as exc:
+                last_err = exc
+        assert last_err is not None
+        raise last_err
+
+    def request_mobile(
+        self,
+        subpath: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        endpoints = resolve_cloud_mobile_endpoints()
+        if not endpoints:
+            raise RuntimeError("TIKTOK_CLOUD_SIGN_URL is not configured")
+        lease = self._read_lease_token()
+        try:
+            return self._post_across_endpoints(endpoints, subpath, payload, lease, timeout)
+        except _CloudAuthRejectedError as exc:
+            if exc.status == 401 and os.environ.get("TIKTOK_CLOUD_LEASE_FILE", "").strip():
+                refreshed = self._read_lease_token(force_reload=True)
+                if refreshed and refreshed != lease:
+                    return self._post_across_endpoints(endpoints, subpath, payload, refreshed, timeout)
+            raise
+
+    def sign_http(
+        self,
+        *,
+        url: str,
+        cookies: str = "",
+        device_id: str = "",
+        iid: str = "",
+        data: str = "",
+        stub: str = "",
+        data_b64: str = "",
+        user_agent: str = "",
+        timestamp: int | str | None = None,
+        aid: int | None = None,
+        device_profile: dict[str, Any] | None = None,
+        mode: str = "native",
+        timeout: float = 15.0,
+    ) -> dict[str, str]:
+        payload: dict[str, Any] = {
+            "mode": mode,
+            "url": url,
+            "params": urlparse(url).query,
+            "cookie": cookies,
+            "device_id": device_id,
+            "iid": iid,
+            "data": data,
+        }
+        if stub:
+            payload["stub"] = stub.upper()
+        if data_b64:
+            payload["data_b64"] = data_b64
+        if user_agent:
+            payload["user_agent"] = user_agent
+        if timestamp is not None:
+            payload["timestamp"] = int(timestamp)
+        if aid is not None:
+            payload["aid"] = int(aid)
+        if device_profile is not None:
+            payload["device_profile"] = device_profile
+        res = self.request_mobile("/sign", payload, timeout=timeout)
+        inner = res.get("result")
+        if not res.get("ok") or not isinstance(inner, dict):
+            raise RuntimeError(redact_lease_tokens(f"Cloud /sign invalid payload: {res}"))
+        return {str(k).lower(): str(v) for k, v in inner.items()}
+
+    def frame_sign(
+        self,
+        data: str,
+        mode: int = 0,
+        *,
+        device_id: str = "",
+        iid: str = "",
+        timeout: float = 10.0,
+    ) -> dict[str, str]:
+        payload: dict[str, Any] = {"data": data, "mode": mode}
+        if device_id:
+            payload["device_id"] = device_id
+        if iid:
+            payload["iid"] = iid
+        res = self.request_mobile("/frame-sign", payload, timeout=timeout)
+        inner = res.get("result")
+        if not res.get("ok") or not isinstance(inner, dict):
+            raise RuntimeError(redact_lease_tokens(f"Cloud /frame-sign invalid payload: {res}"))
+        return {str(k).lower(): str(v) for k, v in inner.items()}
+
+    def ttencrypt(
+        self,
+        data: bytes,
+        *,
+        gzip: bool = True,
+        mode: str = "native",
+        timeout: float = 10.0,
+    ) -> bytes:
+        payload = {
+            "mode": mode,
+            "data_b64": base64.b64encode(data).decode("ascii"),
+            "gzip": bool(gzip),
+        }
+        res = self.request_mobile("/ttencrypt", payload, timeout=timeout)
+        enc_b64 = res.get("encrypted_b64")
+        if not res.get("ok") or not enc_b64:
+            raise RuntimeError(redact_lease_tokens(f"Cloud /ttencrypt invalid payload: {res}"))
+        return base64.b64decode(str(enc_b64))
+
+    def get_ticket_guard_public_key_b64(self, seed: bytes, *, timeout: float = 10.0) -> str:
+        seed_hex = seed.hex()
+        cache_key = hashlib.sha256(seed).hexdigest()
+        with self._lock:
+            cached = self._public_key_cache.get(cache_key)
+        if cached:
+            return cached
+        res = self.request_mobile(
+            "/ticket-guard",
+            {
+                "private_key_seed_hex": seed_hex,
+                "public_key_only": True,
+            },
+            timeout=timeout,
+        )
+        pk = str(res.get("public_key_b64") or "")
+        if not pk:
+            raise RuntimeError("Cloud /ticket-guard returned empty public_key_b64")
+        with self._lock:
+            self._public_key_cache[cache_key] = pk
+        return pk
+
+    def sign_ticket_guard(
+        self,
+        *,
+        seed: bytes,
+        ticket: str,
+        request_path: str,
+        timestamp_sec: int,
+        ts_sign: str = "",
+        iteration_version: str = "0",
+        timeout: float = 10.0,
+    ) -> dict[str, str]:
+        res = self.request_mobile(
+            "/ticket-guard",
+            {
+                "ticket": ticket,
+                "request_path": request_path,
+                "timestamp_sec": int(timestamp_sec),
+                "ts_sign": ts_sign,
+                "iteration_version": iteration_version,
+                "private_key_seed_hex": seed.hex(),
+                "public_key_only": False,
+            },
+            timeout=timeout,
+        )
+        hdrs = res.get("headers")
+        if not res.get("ok") or not isinstance(hdrs, dict):
+            raise RuntimeError("Cloud /ticket-guard returned invalid headers")
+        return {str(k): str(v) for k, v in hdrs.items()}
+
+    def sign_device_guard(
+        self,
+        *,
+        seed: bytes,
+        device_token: str,
+        request_path: str,
+        timestamp_sec: int,
+        dtoken_sign: str = "",
+        iteration_version: str = "0",
+        timeout: float = 10.0,
+    ) -> dict[str, str]:
+        res = self.request_mobile(
+            "/device-guard",
+            {
+                "device_token": device_token,
+                "request_path": request_path,
+                "timestamp_sec": int(timestamp_sec),
+                "dtoken_sign": dtoken_sign,
+                "iteration_version": iteration_version,
+                "private_key_seed_hex": seed.hex(),
+                "public_key_only": False,
+            },
+            timeout=timeout,
+        )
+        hdrs = res.get("headers")
+        if not res.get("ok") or not isinstance(hdrs, dict):
+            raise RuntimeError("Cloud /device-guard returned invalid headers")
+        return {str(k): str(v) for k, v in hdrs.items()}
+
+    def sign_upload(self, payload: dict[str, Any], *, timeout: float = 10.0) -> dict[str, Any]:
+        res = self.request_mobile("/upload-sign", payload, timeout=timeout)
+        if not res.get("ok"):
+            raise RuntimeError("Cloud /upload-sign failed")
+        return res
+
+    def sign_envelope(
+        self,
+        *,
+        url: str,
+        cookies: str = "",
+        device_id: str = "",
+        iid: str = "",
+        data: str = "",
+        data_b64: str = "",
+        stub: str = "",
+        user_agent: str = "",
+        timestamp: int | str | None = None,
+        aid: int | None = None,
+        device_profile: dict[str, Any] | None = None,
+        encrypt_body: bool = False,
+        gzip: bool = True,
+        mode: str = "native",
+        ticket_guard: dict[str, Any] | None = None,
+        device_guard: dict[str, Any] | None = None,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        sign_payload: dict[str, Any] = {
+            "mode": mode,
+            "url": url,
+            "params": urlparse(url).query,
+            "cookie": cookies,
+            "device_id": device_id,
+            "iid": iid,
+            "data": data,
+        }
+        if stub:
+            sign_payload["stub"] = stub.upper()
+        if data_b64:
+            sign_payload["data_b64"] = data_b64
+        if user_agent:
+            sign_payload["user_agent"] = user_agent
+        if timestamp is not None:
+            sign_payload["timestamp"] = int(timestamp)
+        if aid is not None:
+            sign_payload["aid"] = int(aid)
+        if device_profile is not None:
+            sign_payload["device_profile"] = device_profile
+
+        req_payload: dict[str, Any] = {
+            "mode": mode,
+            "encrypt_body": bool(encrypt_body),
+            "gzip": bool(gzip),
+            "sign": sign_payload,
+        }
+        if ticket_guard is not None:
+            req_payload["ticket_guard"] = ticket_guard
+        if device_guard is not None:
+            req_payload["device_guard"] = device_guard
+
+        res = self.request_mobile("/sign-envelope", req_payload, timeout=timeout)
+        hdrs = res.get("headers")
+        if not res.get("ok") or not isinstance(hdrs, dict):
+            raise RuntimeError(redact_lease_tokens(f"Cloud /sign-envelope invalid payload: {res}"))
+        return {
+            "encrypted_b64": str(res.get("encrypted_b64") or ""),
+            "stub": str(res.get("stub") or ""),
+            "headers": {str(k).lower(): str(v) for k, v in hdrs.items()},
+        }
+
+
+REMOTE_MOBILE_SIGNER = RemoteMobileSignerClient()
