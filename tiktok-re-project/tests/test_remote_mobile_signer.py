@@ -469,6 +469,137 @@ class RemoteMobileSignerTests(unittest.TestCase):
         self.assertTrue(str(env_body["ticket_guard"]["device_id"]).startswith("seed_"))
         self.assertTrue(str(env_body["device_guard"]["device_id"]).startswith("seed_"))
 
+    def test_cloud_thin_overrides_export_all_required_symbols_and_refuse_local_signing(self) -> None:
+        import ast
+        import importlib.util
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[1]
+        src_dir = repo_root / "src"
+
+        def _imported_names(mod_suffix: str) -> set[str]:
+            names: set[str] = set()
+            for py_path in sorted(src_dir.glob("*.py")):
+                tree = ast.parse(py_path.read_text(encoding="utf-8"))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module == mod_suffix:
+                        for alias in node.names:
+                            if alias.name != "*":
+                                names.add(alias.name)
+            return names
+
+        def _load_shadow(mod_name: str, rel_file: str):
+            spec = importlib.util.spec_from_file_location(mod_name, repo_root / rel_file)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            mod.__package__ = "src"
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        try:
+            mod_s = _load_shadow("src._test_signer_cloud", "cloud_thin_overrides/signer_cloud.py")
+            mod_t = _load_shadow("src._test_ttencrypt_cloud", "cloud_thin_overrides/ttencrypt_cloud.py")
+        finally:
+            sys.modules.pop("src._test_signer_cloud", None)
+            sys.modules.pop("src._test_ttencrypt_cloud", None)
+
+        missing_s = sorted(n for n in _imported_names("signer") if not hasattr(mod_s, n))
+        missing_t = sorted(n for n in _imported_names("ttencrypt") if not hasattr(mod_t, n))
+        self.assertEqual(missing_s, [])
+        self.assertEqual(missing_t, [])
+
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_SIGN_URL": "", "TIKTOK_REMOTE_SIGN_ONLY": ""}, clear=False):
+            for fn in (
+                lambda: mod_s.gorgon_sign("a=1"),
+                lambda: mod_s.ladon_sign(1700000000),
+                lambda: mod_s.argus_sign("a=1"),
+                lambda: mod_s.PurePythonSigner().sign("https://example.com"),
+                lambda: mod_s.sign_request("https://example.com"),
+                lambda: mod_s.unidbg_sign("https://example.com"),
+                lambda: mod_s.frame_sign("hello"),
+                lambda: mod_t.tt_encrypt(b"hello"),
+                lambda: mod_t.tt_decrypt(b"tc\x05\x00" + b"0" * 32),
+                lambda: mod_t.maybe_encrypt_body(b"hello", encrypt=True),
+            ):
+                with self.assertRaises(PermissionError):
+                    fn()
+
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_SIGN_URL": "", "TIKTOK_REMOTE_SIGN_ONLY": "1"}, clear=False):
+            for fn in (
+                lambda: mod_s.gorgon_sign("a=1"),
+                lambda: mod_s.PurePythonSigner().sign("https://example.com"),
+                lambda: mod_t.tt_decrypt(b"tc\x05\x00" + b"0" * 32),
+            ):
+                with self.assertRaises(PermissionError):
+                    fn()
+            for fn in (
+                lambda: mod_s.sign_request("https://example.com"),
+                lambda: mod_t.maybe_encrypt_body(b"hello", encrypt=True),
+            ):
+                with self.assertRaises((PermissionError, RuntimeError)):
+                    fn()
+
+        with patch.dict(
+            os.environ,
+            {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.tok.sig",
+                "TIKTOK_REMOTE_SIGN_ONLY": "1",
+            },
+            clear=False,
+        ):
+            _MockCloudHandler.seen_paths.clear()
+            s_hdrs = mod_s.sign_request("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", device_id="1")
+            u_hdrs = mod_s.unidbg_sign("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", device_id="1")
+            f_hdrs = mod_s.frame_sign("frame-data", mode=1)
+            enc_raw, is_enc = mod_t.maybe_encrypt_body(b"hello=world", encrypt=True)
+            enc2 = mod_t.tt_encrypt(b"hello=world", compress=True)
+            self.assertEqual(s_hdrs["x-argus"], "cloud-argus")
+            self.assertEqual(u_hdrs["x-argus"], "cloud-argus")
+            self.assertEqual(f_hdrs["signinfo"], "cloud-si")
+            self.assertTrue(is_enc)
+            self.assertTrue(enc_raw.startswith(b"tc\x05\x10\x00\x00"))
+            self.assertEqual(enc2, enc_raw)
+
+    def test_remote_sign_only_blocks_local_ticket_guard_upload_and_order_hmac(self) -> None:
+        from src.feature_suites import ShopCheckoutOrderSpec, ShopOrderSkuItem, TikTokShopEcommerceSuite
+
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_SIGN_URL": "", "TIKTOK_REMOTE_SIGN_ONLY": "1"}, clear=False):
+            tg = TicketGuardCoordinator(private_key_seed=b"1" * 32)
+            self.assertIsNone(tg._ec_priv)
+            with self.assertRaises((PermissionError, RuntimeError)):
+                tg.export_public_key_x962_b64()
+            with self.assertRaises((PermissionError, RuntimeError)):
+                tg.build_ticket_guard_v3_headers("tk", "/aweme/v1/feed/")
+            with self.assertRaises((PermissionError, RuntimeError)):
+                tg.build_device_guard_headers("dt", "/service/2/dsign/")
+            with self.assertRaises((PermissionError, RuntimeError)):
+                TikTokVideoUploadEngine.sign_aws4_auth(
+                    access_key_id="ak",
+                    secret_access_key="sk",
+                    region="us-east-1",
+                    date_iso="20261206T000000Z",
+                    date_short="20261206",
+                    signed_headers="host",
+                    canonical_req="GET\n/\n\nhost:example\n\nhost\ne3b0",
+                )
+            order = ShopCheckoutOrderSpec(
+                buyer_id="b1",
+                items=[ShopOrderSkuItem(product_id="p1", sku_id="sku1", quantity=1, price_cents=100)],
+                total_amount_cents=100,
+                currency="USD",
+            )
+            with self.assertRaises((PermissionError, RuntimeError)):
+                TikTokShopEcommerceSuite.compute_order_hmac_signature(order, 1700000000)
+
+            with patch.dict("sys.modules", {"src._local_crypto_fallback": None}):
+                with patch.dict(os.environ, {"TIKTOK_CLOUD_SIGN_URL": "", "TIKTOK_REMOTE_SIGN_ONLY": ""}, clear=False):
+                    with self.assertRaises(PermissionError):
+                        tg.ree_sign("canonical")
+                    with self.assertRaises(PermissionError):
+                        TikTokShopEcommerceSuite.compute_order_hmac_signature(order, 1700000000)
+
 
 if __name__ == "__main__":
     unittest.main()

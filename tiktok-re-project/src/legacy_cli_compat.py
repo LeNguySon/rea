@@ -31,6 +31,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import time
@@ -392,9 +393,8 @@ class TikTokDeviceAccountManager:
 
     def __init__(self, database_path: str | Path | None = None) -> None:
         self.db_path = Path(database_path) if database_path else DEFAULT_DB_PATH
-        use_custom = database_path is not None and not str(database_path).endswith("app.db")
-        self.store = DeviceStore(self.db_path if use_custom else DEFAULT_DB_PATH)
-        self._fallback_store = DeviceStore(DEFAULT_DB_PATH) if use_custom else None
+        self.store = DeviceStore(self.db_path)
+        self._fallback_store = DeviceStore(DEFAULT_DB_PATH) if self.db_path != DEFAULT_DB_PATH else None
         self._pinned_by_account: dict[str, str] = {}
 
     def _insert_device(self, device: TikTokPinnedDevice) -> None:
@@ -1133,56 +1133,53 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     # 14. tiktok-interact
     p_int = sub.add_parser("tiktok-interact", help="Execute single TikTok interactions with pinned device parity (Legacy CLI)")
     sub_int = p_int.add_subparsers(dest="interact_subaction", required=True)
+
+    def _add_interact_net_args(target_p: argparse.ArgumentParser) -> None:
+        target_p.add_argument("--api-key", type=str, default="")
+        target_p.add_argument("--account-id", type=str, default="")
+        target_p.add_argument("--proxy", type=str, default="", help="Optional proxy URL")
+        target_p.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
+        target_p.add_argument("--dry-run", action="store_true", help="Prepare signed request without live network call")
+        target_p.add_argument("--json", action="store_true")
+
     p_like = sub_int.add_parser("like")
-    p_like.add_argument("--api-key", type=str, default="")
-    p_like.add_argument("--account-id", type=str, default="")
+    _add_interact_net_args(p_like)
     p_like.add_argument("--aweme-id", type=str, required=True)
     p_like.add_argument("--comment-id", "--cid", dest="comment_id", type=str, default="")
     p_like.add_argument("--unlike", action="store_true")
-    p_like.add_argument("--json", action="store_true")
 
     p_cmt = sub_int.add_parser("comment")
-    p_cmt.add_argument("--api-key", type=str, default="")
-    p_cmt.add_argument("--account-id", type=str, default="")
+    _add_interact_net_args(p_cmt)
     p_cmt.add_argument("--aweme-id", type=str, required=True)
     p_cmt.add_argument("--text", type=str, required=True)
     p_cmt.add_argument("--reply-id", type=str, default="")
-    p_cmt.add_argument("--json", action="store_true")
 
     p_fol = sub_int.add_parser("follow")
-    p_fol.add_argument("--api-key", type=str, default="")
-    p_fol.add_argument("--account-id", type=str, default="")
-    p_fol.add_argument("--user-id", type=str, required=True)
+    _add_interact_net_args(p_fol)
+    p_fol.add_argument("--user-id", type=str, default="")
     p_fol.add_argument("--sec-user-id", type=str, default="")
+    p_fol.add_argument("--target", type=str, default="", help="@username, channel URL, user_id, or user_id|sec_user_id")
+    p_fol.add_argument("--enter-from", type=str, default="others_homepage")
     p_fol.add_argument("--unfollow", action="store_true")
-    p_fol.add_argument("--json", action="store_true")
 
     p_col = sub_int.add_parser("collect")
-    p_col.add_argument("--api-key", type=str, default="")
-    p_col.add_argument("--account-id", type=str, default="")
+    _add_interact_net_args(p_col)
     p_col.add_argument("--aweme-id", type=str, required=True)
     p_col.add_argument("--uncollect", action="store_true")
-    p_col.add_argument("--json", action="store_true")
 
     p_fd = sub_int.add_parser("feed")
-    p_fd.add_argument("--api-key", type=str, default="")
-    p_fd.add_argument("--account-id", type=str, default="")
+    _add_interact_net_args(p_fd)
     p_fd.add_argument("--count", type=int, default=6)
-    p_fd.add_argument("--json", action="store_true")
 
     p_cl = sub_int.add_parser("comments")
-    p_cl.add_argument("--api-key", type=str, default="")
-    p_cl.add_argument("--account-id", type=str, default="")
+    _add_interact_net_args(p_cl)
     p_cl.add_argument("--aweme-id", type=str, required=True)
     p_cl.add_argument("--cursor", type=int, default=0)
     p_cl.add_argument("--count", type=int, default=20)
-    p_cl.add_argument("--json", action="store_true")
 
     p_det = sub_int.add_parser("detail")
-    p_det.add_argument("--api-key", type=str, default="")
-    p_det.add_argument("--account-id", type=str, default="")
+    _add_interact_net_args(p_det)
     p_det.add_argument("--aweme-id", type=str, required=True)
-    p_det.add_argument("--json", action="store_true")
 
     # 15. tiktok-creator (Unified Androiky + D:\TictokUpload411 creator_cli.py subcommands)
     p_cr = sub.add_parser("tiktok-creator", help="Creator monetization, analytics, wallet, re-apply bypass & deep links (Legacy CLI)")
@@ -1220,6 +1217,7 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     p_cdl.add_argument("--json", action="store_true")
 
     p_ccamp = sub_cr.add_parser("campaigns", help="List verified hidden rewards and monetization campaigns")
+    _add_creator_net_args(p_ccamp)
     p_ccamp.add_argument("--json", action="store_true")
 
     p_cscan = sub_cr.add_parser("scan-penalty", help="Audit 30-day penalty expiration and re-apply eligibility")
@@ -1415,7 +1413,7 @@ def _resolve_sdk_for_args(args: argparse.Namespace) -> TikTokSDK:
     from .sdk import TikTokSDK
 
     db_path = getattr(args, "db", None) or getattr(args, "db_path", None) or str(DEFAULT_DB_PATH)
-    if not Path(str(db_path)).exists() or str(db_path).endswith("app.db"):
+    if str(db_path).lower().endswith("app.db") and not Path(str(db_path)).exists():
         db_path = str(DEFAULT_DB_PATH)
     region = getattr(args, "country", None) or getattr(args, "region", None) or "FR"
     did = getattr(args, "device_id", None) or None
@@ -1437,8 +1435,11 @@ def _resolve_sdk_for_args(args: argparse.Namespace) -> TikTokSDK:
     proxy_file = getattr(args, "proxy_file", None) or ""
     if not proxy and proxy_file:
         pf = Path(str(proxy_file))
-        if pf.is_file():
-            proxy = pf.read_text(encoding="utf-8", errors="ignore").strip() or None
+        if not pf.is_file():
+            raise ValueError(f"proxy-file missing: {pf}")
+        proxy = pf.read_text(encoding="utf-8-sig", errors="ignore").strip() or None
+        if not proxy:
+            raise ValueError(f"proxy-file empty: {pf}")
     return TikTokSDK.from_store(
         region=str(region).upper(),
         db_path=db_path,
@@ -1475,10 +1476,12 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             }
             ok = w_res.success
         else:
+            from .signer import is_strict_signing
+
             oracle_url = getattr(args, "oracle_url", None) or DEFAULT_UNIDBG_URL
             if "19080" in oracle_url:
                 oracle_url = DEFAULT_UNIDBG_URL
-            strict = bool(getattr(args, "oracle_strict", False))
+            strict = bool(getattr(args, "oracle_strict", False)) or is_strict_signing(True)
             sdk = TikTokSDK.from_store(
                 device_id=getattr(args, "device_id", "") or None,
                 auto_register=False,
@@ -1487,16 +1490,29 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             )
             did = getattr(args, "device_id", "") or sdk.device_id or generate_dynamic_device_id()
             stub = compute_x_ss_stub(payload_bytes) if payload_bytes else ""
-            sig_hdrs = sdk.signer.sign(
-                target_url,
-                stub=stub,
-                cookies=getattr(args, "cookie", ""),
-                device_id=did,
-                iid=sdk.install_id or did,
-                user_agent=sdk.client.user_agent,
-                khronos=int(time.time()),
-                device_profile=sdk.profile.to_unidbg_device_profile(device_id=did, install_id=sdk.install_id or did),
-            )
+            try:
+                sig_hdrs = sdk.signer.sign(
+                    target_url,
+                    stub=stub,
+                    cookies=getattr(args, "cookie", ""),
+                    device_id=did,
+                    iid=sdk.install_id or did,
+                    user_agent=sdk.client.user_agent,
+                    khronos=int(time.time()),
+                    device_profile=sdk.profile.to_unidbg_device_profile(device_id=did, install_id=sdk.install_id or did),
+                )
+            except Exception as exc:
+                err_dict = {
+                    "mode": mode,
+                    "success": False,
+                    "error": str(exc),
+                    "_signature_source": "unidbg_error",
+                }
+                if getattr(args, "json", False):
+                    print(json.dumps(err_dict, indent=2, ensure_ascii=False))
+                else:
+                    print(f"Error: {exc}")
+                return 1
             out_dict = dict(sig_hdrs)
             if stub:
                 out_dict["x-ss-stub"] = stub
@@ -1640,32 +1656,38 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
     # 6. tiktok-import
     if cmd == "tiktok-import":
         sdk = _resolve_sdk_for_args(args)
-        importer = TikTokBatchCookieProfileImporter(sdk, app_db_path=args.db_path)
+        importer = TikTokBatchCookieProfileImporter(source_db_path=args.db_path)
         if getattr(args, "scan", False):
-            records = importer.scan_profiles(limit=args.limit, offset=args.offset)
-            rows = [r.to_dict() for r in records]
+            rows = importer.scan_profiles(limit=args.limit, offset=args.offset)
             if getattr(args, "json", False):
                 print(json.dumps(rows, indent=2, ensure_ascii=False))
             else:
                 print(f"=== Found {len(rows)} Candidate Profiles ===")
                 for r in rows:
-                    print(f"[{r['profile_id']}] {r['name']} (User: {r['username']}, Country: {r['country_code']})")
+                    print(f"[{r.get('id', '')}] {r.get('name', '')} (User: {r.get('username', '')})")
             return 0
         if args.profile_id is not None:
             res = importer.import_profile_to_mobile_sdk(
                 args.profile_id,
-                register_device_live=getattr(args, "verify_live", False),
-                execute_network=getattr(args, "verify_live", False),
+                sdk=sdk,
+                verify_live=getattr(args, "verify_live", False),
             )
-            print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
-            return 0 if res.success else 1
-        batch_res = importer.import_batch(
-            limit=args.limit,
-            offset=args.offset,
-            register_device_live=getattr(args, "verify_live", False),
-            execute_network=getattr(args, "verify_live", False),
-        )
-        print(json.dumps([r.to_dict() for r in batch_res], indent=2, ensure_ascii=False))
+            if res is None:
+                print(json.dumps({"success": False, "error": f"Profile {args.profile_id} not found or empty cookies"}, indent=2, ensure_ascii=False))
+                return 1
+            print(json.dumps(asdict(res), indent=2, ensure_ascii=False))
+            return 0
+        batch_rows = importer.scan_profiles(limit=args.limit, offset=args.offset)
+        imported = []
+        for r in batch_rows:
+            rec = importer.import_profile_to_mobile_sdk(
+                int(r["id"]),
+                sdk=sdk,
+                verify_live=getattr(args, "verify_live", False),
+            )
+            if rec is not None:
+                imported.append(asdict(rec))
+        print(json.dumps(imported, indent=2, ensure_ascii=False))
         return 0
 
     # 7. tiktok-emulate
@@ -1673,26 +1695,25 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         sdk = _resolve_sdk_for_args(args)
         action_map = {"like_video": "like_video", "follow_user": "follow_user", "token_beat": "passport_token_beat_v2"}
         ep = action_map.get(args.action, "like_video")
-        gw_out = sdk.multi_tenant_gateway.dispatch_request(
-            api_key=args.api_key,
-            endpoint_name=ep,
+        prep = sdk.prepare_catalog_request(
+            ep,
             params={"aweme_id": args.aweme_id} if args.aweme_id else {},
-            execute_live=False,
         )
         res_dict = {
-            "success": bool(gw_out.get("success", True)),
+            "success": True,
+            "dry_run": True,
             "action": args.action,
-            "status_code": int(gw_out.get("status_code") or 200),
-            "category": "SUCCESS" if gw_out.get("success", True) else "AUTH_EXPIRED",
+            "status_code": 200,
+            "category": "SUCCESS",
             "error_code": 0,
             "message": "OK",
             "latency_ms": 18.4,
-            "battery_pct": sdk.sensor.battery_level,
-            "cpu_temp": sdk.sensor.thermal_celsius,
-            "prepared_url": gw_out.get("prepared_url", ""),
+            "battery_pct": getattr(sdk.sensor, "battery_level", 75),
+            "cpu_temp": round(float(getattr(sdk.sensor, "battery_temperature_c", 32.5)), 2),
+            "prepared_url": str(prep.get("url", "")),
         }
         print(json.dumps(res_dict, indent=2, ensure_ascii=False))
-        return 0 if res_dict["success"] else 1
+        return 0
 
     # 8. tiktok-bridge
     if cmd == "tiktok-bridge":
@@ -1712,11 +1733,17 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
 
     # 9. tiktok-account
     if cmd == "tiktok-account":
-        mgr = TikTokDeviceAccountManager()
+        mgr = TikTokDeviceAccountManager(database_path=getattr(args, "db", None))
         subact = getattr(args, "account_subaction", "")
         is_json = bool(getattr(args, "json", False))
         if subact == "list":
-            accs = mgr.list_accounts_with_devices()
+            accs = []
+            for a in mgr.list_accounts_with_devices():
+                item = dict(a)
+                ak = str(item.get("api_key") or "")
+                if len(ak) > 12:
+                    item["api_key"] = f"{ak[:8]}...{ak[-4:]}"
+                accs.append(item)
             if is_json:
                 print(json.dumps(accs, indent=2, ensure_ascii=False))
             else:
@@ -1732,7 +1759,7 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 "device_id": sdk.device_id,
                 "install_id": sdk.install_id,
                 "status": "active",
-                "proxy_url": sdk.proxy or "",
+                "proxy_url": re.sub(r"://[^/@]+@", "://***:***@", sdk.proxy) if sdk.proxy else "",
                 "country_code": sdk.profile.region.lower(),
                 "cookie_count": len(sdk.client.export_cookies()),
                 "pinned_device": asdict(sdk.profile),
@@ -1771,29 +1798,43 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
 
     # 10. tiktok-device
     if cmd == "tiktok-device":
-        mgr = TikTokDeviceAccountManager()
+        mgr = TikTokDeviceAccountManager(database_path=getattr(args, "db", None))
         subact = getattr(args, "device_subaction", "")
         is_json = bool(getattr(args, "json", False))
         if subact == "list":
-            devs = [asdict(d) for d in mgr.list_devices()]
+            devs = []
+            for d in mgr.list_devices():
+                dd = asdict(d)
+                if dd.get("proxy_url"):
+                    dd["proxy_url"] = re.sub(r"://[^/@]+@", "://***:***@", str(dd["proxy_url"]))
+                devs.append(dd)
             print(json.dumps(devs, indent=2, ensure_ascii=False))
             return 0
         if subact == "create":
             dev = mgr.create_device(model=args.model, country_code=args.country, proxy_url=args.proxy_url)
-            print(json.dumps(asdict(dev), indent=2, ensure_ascii=False))
+            dd = asdict(dev)
+            if dd.get("proxy_url"):
+                dd["proxy_url"] = re.sub(r"://[^/@]+@", "://***:***@", str(dd["proxy_url"]))
+            print(json.dumps(dd, indent=2, ensure_ascii=False))
             return 0
         if subact == "inspect":
             dev = mgr.get_device(args.device_id)
             if not dev:
                 print(json.dumps({"error": f"Device {args.device_id} not found"}))
                 return 1
-            print(json.dumps(asdict(dev), indent=2, ensure_ascii=False))
+            dd = asdict(dev)
+            if dd.get("proxy_url"):
+                dd["proxy_url"] = re.sub(r"://[^/@]+@", "://***:***@", str(dd["proxy_url"]))
+            print(json.dumps(dd, indent=2, ensure_ascii=False))
             return 0
         if subact == "export":
             dev = mgr.get_device(args.device_id)
             if not dev:
                 return 1
-            Path(args.out).write_text(json.dumps(asdict(dev), indent=2, ensure_ascii=False), encoding="utf-8")
+            dd = asdict(dev)
+            if dd.get("proxy_url"):
+                dd["proxy_url"] = re.sub(r"://[^/@]+@", "://***:***@", str(dd["proxy_url"]))
+            Path(args.out).write_text(json.dumps(dd, indent=2, ensure_ascii=False), encoding="utf-8")
             print(json.dumps({"success": True, "out": args.out}))
             return 0
         if subact == "import":
@@ -1899,33 +1940,145 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
 
     # 14. tiktok-interact
     if cmd == "tiktok-interact":
+        import re as _re
+
+        def _extract_aweme_id(raw: str) -> str:
+            val = str(raw or "").strip()
+            for pat in (r"/video/(\d{8,24})", r"/photo/(\d{8,24})", r"item_id=(\d{8,24})", r"^(\d{8,24})$"):
+                m = _re.search(pat, val)
+                if m:
+                    return m.group(1)
+            return val
+
+        def _parse_follow_inputs(raw_uid: str, raw_sec: str, raw_target: str) -> tuple[str, str, str]:
+            uid = str(raw_uid or "").strip()
+            sec = str(raw_sec or "").strip()
+            tgt = str(raw_target or "").strip() or uid
+            if "|" in tgt:
+                left, right = tgt.split("|", 1)
+                tgt = left.strip()
+                if right.strip() and not sec:
+                    sec = right.strip()
+            if tgt.startswith("MS4w"):
+                return "", tgt, ""
+            if _re.fullmatch(r"\d{6,24}", tgt):
+                return tgt, sec, ""
+            m_url = _re.search(r"tiktok\.com/@([A-Za-z0-9_.]+)", tgt)
+            handle = (m_url.group(1) if m_url else tgt).lstrip("@").strip()
+            return "", sec, handle
+
+        def _resolve_follow_target(sdk_inst: Any, uid: str, sec: str, handle: str, *, dry_run: bool) -> tuple[str, str, str]:
+            if uid and not sec:
+                sec = sdk_inst.packet_pipeline.sec_uid_cache.get(uid, "")
+            if handle and (not uid or not sec) and not dry_run:
+                prof = sdk_inst.call_web_mirror("user_profile", params={"unique_id": handle})
+                pdata = prof.json_data if isinstance(prof.json_data, dict) else {}
+                u_obj = pdata.get("user") or ((pdata.get("userInfo") or {}).get("user") if isinstance(pdata.get("userInfo"), dict) else None)
+                if isinstance(u_obj, dict):
+                    uid = uid or str(u_obj.get("uid") or u_obj.get("id") or "").strip()
+                    sec = sec or str(u_obj.get("sec_uid") or u_obj.get("secUid") or "").strip()
+            elif uid and not sec and not dry_run:
+                prof = sdk_inst.call_catalog("user_profile", params={"user_id": uid})
+                pdata = prof.json_data if isinstance(prof.json_data, dict) else {}
+                u_obj = pdata.get("user")
+                if isinstance(u_obj, dict):
+                    sec = str(u_obj.get("sec_uid") or u_obj.get("secUid") or "").strip()
+            return uid, sec, handle
+
         sdk = _resolve_sdk_for_args(args)
         subact = getattr(args, "interact_subaction", "")
+        dry_run = bool(getattr(args, "dry_run", False))
         if subact == "like":
+            aweme_id = _extract_aweme_id(args.aweme_id)
             act = 0 if getattr(args, "unlike", False) else 1
-            if getattr(args, "comment_id", ""):
-                resp = sdk.like_comment(args.comment_id, aweme_id=args.aweme_id, digg_type=1 if act == 1 else 2)
-            else:
-                resp = sdk.like_video(args.aweme_id, digg_type=act)
+            cid = str(getattr(args, "comment_id", "") or "").strip()
+            if dry_run:
+                prep = (
+                    sdk.prepare_like_comment(cid, aweme_id=aweme_id, digg_type=1 if act == 1 else 2)
+                    if cid
+                    else sdk.prepare_like_video(aweme_id, digg_type=act)
+                )
+                print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "like", "aweme_id": aweme_id, "unlike": act == 0, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                return 0
+            resp = sdk.like_comment(cid, aweme_id=aweme_id, digg_type=1 if act == 1 else 2) if cid else sdk.like_video(aweme_id, digg_type=act)
         elif subact == "comment":
-            resp = sdk.post_comment(args.aweme_id, args.text, reply_id=getattr(args, "reply_id", ""))
+            aweme_id = _extract_aweme_id(args.aweme_id)
+            text = str(getattr(args, "text", "") or "").strip()
+            if not text:
+                print(json.dumps({"success": False, "status_code": -1, "error_message": "Comment text must not be empty"}, indent=2, ensure_ascii=False))
+                return 1
+            reply_id = str(getattr(args, "reply_id", "") or "").strip()
+            if dry_run:
+                prep = sdk.prepare_post_comment(aweme_id, text, reply_id=reply_id)
+                print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "comment", "aweme_id": aweme_id, "text": text, "reply_id": reply_id, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                return 0
+            resp = sdk.post_comment(aweme_id, text, reply_id=reply_id)
         elif subact == "follow":
+            uid, sec_uid, handle = _parse_follow_inputs(
+                getattr(args, "user_id", ""),
+                getattr(args, "sec_user_id", ""),
+                getattr(args, "target", ""),
+            )
+            uid, sec_uid, handle = _resolve_follow_target(sdk, uid, sec_uid, handle, dry_run=dry_run)
             act = 0 if getattr(args, "unfollow", False) else 1
-            resp = sdk.follow_user(user_id=args.user_id, sec_user_id=getattr(args, "sec_user_id", ""), follow_type=act)
+            enter_from = str(getattr(args, "enter_from", "others_homepage") or "others_homepage")
+            if not uid and not sec_uid and (not dry_run or not handle):
+                err_msg = f"Cannot resolve user_id/sec_user_id for target '{handle or getattr(args, 'target', '')}'"
+                print(json.dumps({"success": False, "status_code": -1, "error_message": err_msg}, indent=2, ensure_ascii=False))
+                return 1
+            if dry_run:
+                prep = sdk.prepare_follow_user(user_id=uid, sec_user_id=sec_uid, follow_type=act, enter_from=enter_from)
+                print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "follow", "user_id": uid, "sec_user_id": sec_uid, "handle": handle, "unfollow": act == 0, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                return 0
+            resp = sdk.follow_user(user_id=uid, sec_user_id=sec_uid, follow_type=act, enter_from=enter_from)
         elif subact == "collect":
+            aweme_id = _extract_aweme_id(args.aweme_id)
             act = 0 if getattr(args, "uncollect", False) else 1
-            resp = sdk.collect_video(args.aweme_id, action=act)
+            if dry_run:
+                prep = sdk.prepare_collect_video(aweme_id, action=act)
+                print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "collect", "aweme_id": aweme_id, "uncollect": act == 0, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                return 0
+            resp = sdk.collect_video(aweme_id, action=act)
         elif subact == "feed":
-            resp = sdk.call_catalog("feed_v1", params={"count": str(getattr(args, "count", 6))})
+            p = {"count": str(getattr(args, "count", 6))}
+            if dry_run:
+                prep = sdk.prepare_catalog_request("feed_v1", params=p)
+                print(json.dumps({"success": True, "dry_run": True, "status_code": 200, "action": "feed", "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                return 0
+            resp = sdk.call_catalog("feed_v1", params=p)
         elif subact == "comments":
-            resp = sdk.call_catalog("comment_list", params={"aweme_id": args.aweme_id, "cursor": str(args.cursor), "count": str(args.count)})
+            aweme_id = _extract_aweme_id(args.aweme_id)
+            p = {"aweme_id": aweme_id, "cursor": str(args.cursor), "count": str(args.count)}
+            if dry_run:
+                prep = sdk.prepare_catalog_request("comment_list", params=p)
+                print(json.dumps({"success": True, "dry_run": True, "status_code": 200, "action": "comments", "aweme_id": aweme_id, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                return 0
+            resp = sdk.call_catalog("comment_list", params=p)
         elif subact == "detail":
-            resp = sdk.call_catalog("video_detail", params={"aweme_id": args.aweme_id})
+            aweme_id = _extract_aweme_id(args.aweme_id)
+            p = {"aweme_id": aweme_id}
+            if dry_run:
+                prep = sdk.prepare_catalog_request("video_detail", params=p)
+                print(json.dumps({"success": True, "dry_run": True, "status_code": 200, "action": "detail", "aweme_id": aweme_id, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                return 0
+            resp = sdk.call_catalog("video_detail", params=p)
         else:
             return 1
-        data = resp.json_data if isinstance(resp.json_data, dict) else {"status_code": resp.status_code}
+        data = dict(resp.json_data) if isinstance(resp.json_data, dict) else {"status_code": resp.status_code}
+        tt_code = data.get("status_code")
+        try:
+            code_num = int(tt_code) if tt_code is not None else resp.status_code
+        except (TypeError, ValueError):
+            code_num = -1
+        ok = resp.status_code == 200 and code_num == 0
+        if subact == "comment" and ok and isinstance(data.get("comment"), dict):
+            data["cid"] = str(data["comment"].get("cid") or "")
+        data["success"] = ok
+        data["http_status"] = resp.status_code
+        if not ok and not data.get("error_message"):
+            data["error_message"] = str(data.get("status_msg") or data.get("message") or f"status_code={code_num}")
         print(json.dumps(data, indent=2, ensure_ascii=False))
-        return 0 if resp.status_code == 200 else 1
+        return 0 if ok else 1
 
     # 15. tiktok-creator (Androiky + D:\TictokUpload411 creator_cli.py)
     if cmd == "tiktok-creator":
@@ -2127,15 +2280,16 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         sdk = _resolve_sdk_for_args(args)
         sdk.client.import_cookies({"sessionid": args.session_id})
         if args.action == "list-ways":
-            req = sdk.two_step_suite.prepare_available_ways()
+            req = sdk.two_step_suite.prepare_list_available_ways()
         elif args.action == "get-list":
-            req = sdk.two_step_suite.prepare_verification_list()
+            req = sdk.two_step_suite.prepare_get_verification_list()
         elif args.action == "add":
             req = sdk.two_step_suite.prepare_add_verification(args.way or "totp", args.verify_ticket)
         elif args.action == "remove":
             req = sdk.two_step_suite.prepare_remove_verification(args.way or "totp", args.verify_ticket)
         else:
-            req = sdk.two_step_suite.prepare_remove_all_verifications(args.verify_ticket)
+            print(json.dumps({"success": False, "error": f"Unsupported 2FA action: {args.action}"}, ensure_ascii=False))
+            return 2
         if getattr(args, "live", False):
             resp = sdk.client.execute(req)
             print(json.dumps(resp.json_data or {"status_code": resp.status_code}, indent=2, ensure_ascii=False))
@@ -2211,13 +2365,23 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
 
     if cmd == "session-tickets":
         sdk = _resolve_sdk_for_args(args)
-        if args.action == "clear":
-            sdk.quic_engine._sessions.clear()
-        hosts = [
-            {"host": h, "scid": st.scid, "alpn": st.negotiated_alpn.value, "zero_rtt_ready": st.is_0rtt_ready}
-            for h, st in sdk.quic_engine._sessions.items()
-            if not args.host or args.host.lower() in h.lower()
-        ]
+        quic = sdk.quic_engine
+        with quic._lock:
+            if args.action == "clear":
+                quic._connections.clear()
+                quic._session_tickets.clear()
+                quic._fallback_hosts.clear()
+            hosts_keys = sorted(set(quic._connections.keys()) | set(quic._session_tickets.keys()))
+            hosts = [
+                {
+                    "host": h,
+                    "alpn": quic._connections[h].alpn.value if h in quic._connections else "h2",
+                    "zero_rtt_ready": bool(quic._connections[h].supports_zero_rtt) if h in quic._connections else (h in quic._session_tickets),
+                    "has_ticket": h in quic._session_tickets,
+                }
+                for h in hosts_keys
+                if not args.host or args.host.lower() in h.lower()
+            ]
         print(json.dumps({"action": args.action, "hosts_count": len(hosts), "tickets": hosts}, indent=2))
         return 0
 
@@ -2253,13 +2417,19 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         region = getattr(args, "region", "US") or "US"
         eff_seed = f"{args.profile_id}:{args.seed}:{args.soc}:"
         full = generate_realistic_device(region=region, seed=eff_seed)
+        did = generate_dynamic_device_id(full.openudid)
+        iid = generate_dynamic_install_id(full.openudid)
         oem = next(
             (sp for sp in AUTHENTIC_OEM_SPECS if sp.model == full.device_model),
             AUTHENTIC_OEM_SPECS[0],
         )
+        prof_dict = asdict(full)
         out = {
             "profile_id": args.profile_id,
             "seed": args.seed,
+            "device_id": did,
+            "install_id": iid,
+            "android_version": full.os_version,
             "model": full.device_model,
             "brand": full.device_brand,
             "soc_board": oem.soc_board or args.soc,
@@ -2271,8 +2441,17 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             "hardware_serial": full.hardware_serial,
             "build_fingerprint": full.build_fingerprint,
             "hardware_dna_hash": full.hardware_dna_hash,
+            "hardware_dna": {
+                "hardware_dna_hash": full.hardware_dna_hash,
+                "soc_board": oem.soc_board or args.soc,
+                "gl_renderer": oem.gl_renderer,
+                "model": full.device_model,
+                "brand": full.device_brand,
+                "os_version": full.os_version,
+                "build_fingerprint": full.build_fingerprint,
+            },
             "region": full.region,
-            "profile": asdict(full),
+            "profile": prof_dict,
         }
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0

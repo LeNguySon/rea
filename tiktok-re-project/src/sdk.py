@@ -10,11 +10,14 @@ Combines:
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import asdict
 import json
 import logging
 from pathlib import Path
+import re
 import secrets
+import threading
 import time
 import urllib.parse
 from urllib.parse import urlencode
@@ -304,6 +307,7 @@ from .signer import (
     frame_sign,
     generate_s_v_web_id,
     generate_web_ttwid,
+    resolve_unidbg_url,
 )
 from .ttencrypt import (
     TTCompressType,
@@ -368,9 +372,9 @@ class TikTokSDK:
         store: DeviceStore | None = None,
         proxy: str | None = None,
         api_host: str = DEFAULT_API_HOST,
-        log_host: str = DEFAULT_LOG_HOST,
+        log_host: str | None = None,
         use_unidbg: bool = True,
-        sign_server: str = DEFAULT_UNIDBG_URL,
+        sign_server: str | None = None,
         fallback_python: bool = True,
         cookies: dict[str, str] | None = None,
         ecdsa_private_key_hex: str = "",
@@ -381,9 +385,10 @@ class TikTokSDK:
         self.store = store
         self.proxy = proxy
         self.api_host = api_host.rstrip("/")
-        self.log_host = log_host.rstrip("/")
+        self.log_host = log_host.rstrip("/") if log_host else None
         self.use_unidbg = use_unidbg
-        self.sign_server = sign_server
+        resolved_sign_server = resolve_unidbg_url(sign_server)
+        self.sign_server = resolved_sign_server
         self.fallback_python = fallback_python
 
         did = registration.device_id if registration else ""
@@ -396,7 +401,7 @@ class TikTokSDK:
             impersonate=imp_target,
             impersonate_os=imp_os,
             proxy=proxy,
-            sign_server=sign_server,
+            sign_server=resolved_sign_server,
             use_unidbg=use_unidbg,
             fallback_python=fallback_python,
         )
@@ -407,10 +412,10 @@ class TikTokSDK:
             client=self.client,
             log_host=self.log_host,
             use_unidbg=use_unidbg,
-            sign_server=sign_server,
+            sign_server=resolved_sign_server,
             fallback_python=fallback_python,
         )
-        self.signer = UnidbgSigner(sign_server=sign_server, fallback_python=fallback_python) if use_unidbg else PurePythonSigner()
+        self.signer = UnidbgSigner(sign_server=resolved_sign_server, fallback_python=fallback_python) if use_unidbg else PurePythonSigner()
         self.encryptor = UnidbgEncryptor(
             endpoint=self.client.ttencrypt_url,
             fallback_python=fallback_python,
@@ -449,6 +454,7 @@ class TikTokSDK:
         self.applog_precondition = AppLogPreconditionBuilder()
         self._ttreq_seq_id = persisted_state.ttreq_seq_id if persisted_state else 0
         self._ttreq_prev_url = persisted_state.ttreq_prev_url if persisted_state else ""
+        self._cookie_lock = threading.RLock()
         self.cookie_jar = TikTokPersistentCookieJar(
             seq_id=self._ttreq_seq_id,
             prev_url=self._ttreq_prev_url,
@@ -457,11 +463,10 @@ class TikTokSDK:
             self.cookie_jar.import_dict(cookies)
         self.quic_engine = self.client.quic_engine
         self.httpdns = TikTokHttpDnsResolver()
-        self.transport = self.client.transport
         self.curl_cffi_transport = CurlCffiCronetTransport(
             proxy_url=self.proxy,
             quic_engine=self.quic_engine,
-            fallback_transport=self.transport,
+            fallback_transport=self.client.transport,
         )
         self.resilient_runner = ResilientExecutionRunner(waf_breaker=self.waf_breaker)
         self.daemon_supervisor = UnidbgDaemonSupervisor(sign_server_url=self.sign_server)
@@ -520,7 +525,7 @@ class TikTokSDK:
         self.payout_wallet_suite = TikTokPayoutWalletAndPipoSuite(self)
         self.studio_analytics_suite = TikTokStudioAnalyticsAndShadowbanSuite(self)
         self.video_upload_orchestrator = TikTokVideoUploadOrchestrator(self)
-        self.multi_tenant_gateway = TikTokMultiTenantGateway(self)
+        self.multi_tenant_gateway = TikTokMultiTenantGateway(self.store)
         self.farm_manager = TikTokAccountFarmManager(self, store=self.store)
         self.nurture_engine = TikTokAccountNurtureEngine(
             db_path=self.store.db_path if self.store is not None else ":memory:",
@@ -544,7 +549,7 @@ class TikTokSDK:
         encrypt_register: bool = True,
         proxy: str | None = None,
         use_unidbg: bool = True,
-        sign_server: str = DEFAULT_UNIDBG_URL,
+        sign_server: str | None = None,
         fallback_python: bool = True,
         seed: str | None = None,
     ) -> TikTokSDK:
@@ -592,6 +597,14 @@ class TikTokSDK:
     def install_id(self) -> str:
         return self.client.iid
 
+    @property
+    def transport(self) -> Any:
+        return self.client.transport
+
+    @transport.setter
+    def transport(self, val: Any) -> None:
+        self.client.transport = val
+
     def __enter__(self) -> TikTokSDK:
         return self
 
@@ -636,9 +649,11 @@ class TikTokSDK:
     def _harvest_response_security_keys(self, resp: ApiResponse) -> dict[str, str]:
         """Extract post-registration & runtime security tokens from HTTP response headers/cookies/JSON."""
         low_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
-        self.cookie_jar.extract_from_headers(resp.url, resp.headers)
-        cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
-        self.cookie_jar.import_dict(cookies)
+        with self._cookie_lock:
+            self.cookie_jar.extract_from_headers(resp.url, resp.headers)
+            cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+            self.cookie_jar.import_dict(cookies)
+            self.client.import_cookies(cookies)
         data = resp.json_data if isinstance(resp.json_data, dict) else {}
         inner = data.get("data") if isinstance(data.get("data"), dict) else {}
 
@@ -928,9 +943,9 @@ class TikTokSDK:
     @property
     def effective_log_host(self) -> str:
         """Resolve regional log gateway (`log16-normal-no1a.tiktokv.eu` for EU Clover `no1a`/EMEA, `api16-normal-useast5.tiktokv.us` for US TDS, `log-va.tiktokv.com` for APAC/Global) to prevent `HTTP 403 tt_block=2022` cross-perimeter blocks."""
-        if self.log_host != DEFAULT_LOG_HOST.rstrip("/"):
+        if self.log_host and self.log_host != DEFAULT_LOG_HOST.rstrip("/"):
             return self.log_host
-        cookies = self.client.export_cookies()
+        cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
         idc = self._store_idc or cookies.get("store-idc", "")
         return resolve_regional_host(region=self.profile.region, store_idc=idc, host_type="log")
 
@@ -1094,7 +1109,7 @@ class TikTokSDK:
         is_logged_in = 1 if (cookies.get("sessionid") or self._x_tt_token) else 0
         hdrs: dict[str, str] = {
             "accept": "application/json",
-            "accept-encoding": "gzip",
+            "accept-encoding": "gzip, deflate",
             "passport-sdk-version": "6030790",
             "rpc-persist-pyxis-policy-v-tnc": "1",
             "sdk-version": "2",
@@ -1103,12 +1118,13 @@ class TikTokSDK:
             "x-bd-kmsv": self._bd_kmsv,
             "x-metasec-event-source": "native",
             "x-metasec-pns-event-id": f"pns_v1_{uuid.uuid4().hex}",
+            "x-ss-dp": str(self.client.aid),
             "x-ss-req-ticket": str(req_ticket_ms),
             "x-tt-dm-status": f"login={is_logged_in};ct=1;rt={1 if has_did else 7}",
-            "x-tt-pba-enable": "1, 1",
+            "x-tt-pba-enable": "1",
             "x-tt-request-tag": f"t=0;n={0 if has_did else 1}",
             "x-tt-store-region": (self._store_country or self.profile.region).lower(),
-            "x-tt-store-region-src": "did",
+            "x-tt-store-region-src": "uid" if is_logged_in else "did",
             "x-tt-trace-id": generate_tiktok_trace_id(device_id=self.device_id, aid=self.client.aid),
             "x-vc-bdturing-sdk-version": "2.3.8.i18n",
             **format_cronet_network_headers(rtt_ms=self.sensor.rtt_ms, access=self.profile.access or "wifi"),
@@ -1146,6 +1162,8 @@ class TikTokSDK:
         include_common_params: bool = True,
         ts: int | None = None,
         anchor: TemporalAnchor | None = None,
+        ticket_guard_spec: dict[str, Any] | None = None,
+        sign_mode_hint: str | None = None,
     ) -> dict[str, Any]:
         """Build, optionally ttEncrypt (via libEncryptor.so) or TTRequestCompressManager-compress,
         and MetaSec-sign ANY TikTok APK endpoint with Δt=0ms."""
@@ -1155,9 +1173,55 @@ class TikTokSDK:
         base = (host or self.effective_api_host).rstrip("/")
         norm_path = path if path.startswith("/") else f"/{path}"
 
+        body_bytes = b""
+        content_type: str | None = None
+        content_encoding: str | None = None
+        if raw_body is not None:
+            body_bytes = raw_body
+            content_type = "application/octet-stream"
+        elif json_body is not None:
+            body_bytes = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
+            content_type = "application/json; charset=utf-8"
+        elif form is not None:
+            body_bytes = urlencode(form).encode("utf-8")
+            content_type = "application/x-www-form-urlencoded; charset=UTF-8"
+
+        from .remote_mobile_signer import (
+            REMOTE_MOBILE_SIGNER,
+            is_cloud_mobile_signing_enabled,
+            resolve_cloud_sign_mode,
+        )
+
+        use_cloud = is_cloud_mobile_signing_enabled()
+        eff_cloud_mode = sign_mode_hint or resolve_cloud_sign_mode(norm_path)
+        use_cloud_envelope = bool(
+            use_cloud
+            and (encrypt or ticket_guard_spec is not None or bool(self._device_token))
+            and (compress_type is None or encrypt)
+        )
+
+        if use_cloud_envelope:
+            encrypted = bool(encrypt and body_bytes)
+            final_body = body_bytes
+        else:
+            final_body, encrypted = maybe_encrypt_body(
+                body_bytes,
+                encrypt=encrypt,
+                use_unidbg=self.use_unidbg,
+                ttencrypt_url=self.client.ttencrypt_url,
+                fallback_python=self.fallback_python,
+            )
+        if encrypted:
+            content_type = "application/octet-stream;tt-data=a"
+        elif compress_type is not None and final_body:
+            final_body, content_encoding = TTRequestCompressManager.compress_body(
+                final_body,
+                compress_type=compress_type,
+            )
+
         query_items: list[tuple[str, str]] = []
         trailing_sig_items: list[tuple[str, str]] = []
-        if encrypt:
+        if encrypted:
             query_items.append(("tt_data", "a"))
         if params:
             raw_pairs = list(params.items()) if isinstance(params, dict) else list(params)
@@ -1176,74 +1240,107 @@ class TikTokSDK:
 
         url = self.client.build_url(f"{base}{norm_path}", query_items)
 
-        body_bytes = b""
-        content_type: str | None = None
-        content_encoding: str | None = None
-        if raw_body is not None:
-            body_bytes = raw_body
-            content_type = "application/octet-stream"
-        elif json_body is not None:
-            body_bytes = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
-            content_type = "application/json; charset=utf-8"
-        elif form is not None:
-            body_bytes = urlencode(form).encode("utf-8")
-            content_type = "application/x-www-form-urlencoded; charset=UTF-8"
-
-        final_body, encrypted = maybe_encrypt_body(
-            body_bytes,
-            encrypt=encrypt,
-            use_unidbg=self.use_unidbg,
-            ttencrypt_url=self.client.ttencrypt_url,
-            fallback_python=self.fallback_python,
-        )
-        if encrypted:
-            content_type = "application/octet-stream;tt-data=a"
-        elif compress_type is not None and final_body:
-            final_body, content_encoding = TTRequestCompressManager.compress_body(
-                final_body,
-                compress_type=compress_type,
-            )
-
-        stub = compute_x_ss_stub(final_body) if final_body else ""
-        cookies_dict = {**self.cookie_jar.export_dict(), **self.client.export_cookies()}
-        if extra_headers and extra_headers.get("x-internal-strip-web-session") == "1":
-            extra_headers = {k: v for k, v in extra_headers.items() if k != "x-internal-strip-web-session"}
-            for s_key in ("sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss", "multi_sids", "sid_ucp_v1", "ssid_ucp_v1"):
-                cookies_dict.pop(s_key, None)
-        if self._store_idc:
-            cookies_dict.setdefault("store-idc", self._store_idc)
-        if self._store_country:
-            cookies_dict.setdefault("store-country-code", self._store_country)
-        self._ttreq_seq_id += 1
-        cookies_dict.setdefault("ttreq", calculate_ttreq_token(self._ttreq_seq_id, now_ms, self._ttreq_prev_url))
-        self._ttreq_prev_url = url
-        self.cookie_jar._seq_id = self._ttreq_seq_id
-        self.cookie_jar._prev_url = url
+        stub = "" if (use_cloud_envelope and encrypted) else (compute_x_ss_stub(final_body) if final_body else "")
+        with self._cookie_lock:
+            cookies_dict = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+            if extra_headers and extra_headers.get("x-internal-strip-web-session") == "1":
+                extra_headers = {k: v for k, v in extra_headers.items() if k != "x-internal-strip-web-session"}
+                for s_key in ("sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss", "multi_sids", "sid_ucp_v1", "ssid_ucp_v1"):
+                    cookies_dict.pop(s_key, None)
+            if self._store_idc:
+                cookies_dict.setdefault("store-idc", self._store_idc)
+            if self._store_country:
+                cookies_dict.setdefault("store-country-code", self._store_country)
+            self._ttreq_seq_id += 1
+            cookies_dict.setdefault("ttreq", calculate_ttreq_token(self._ttreq_seq_id, now_ms, self._ttreq_prev_url))
+            self._ttreq_prev_url = url
+            self.cookie_jar._seq_id = self._ttreq_seq_id
+            self.cookie_jar._prev_url = url
         cookie_hdr = "; ".join(f"{k}={v}" for k, v in cookies_dict.items())
         unidbg_profile = self.profile.to_unidbg_device_profile(
             device_id=self.device_id,
             install_id=self.install_id,
         )
-        sig_headers = self.signer.sign(
-            url,
-            stub=stub,
-            cookies=cookie_hdr,
-            device_id=self.device_id,
-            iid=self.install_id,
-            user_agent=self.client.user_agent,
-            khronos=now_s,
-            device_profile=unidbg_profile,
-        )
 
         headers = self.apk_headers(req_ticket_ms=now_ms, has_did=bool(self.device_id and self.install_id))
-        if self._device_token:
-            headers.update(
-                self.ticket_guard.build_device_guard_headers(
-                    device_token=self._device_token,
-                    request_path=norm_path,
-                    timestamp_sec=now_s,
-                )
+        if use_cloud_envelope:
+            seed_hex = self.ticket_guard._seed.hex()
+            tg_arg: dict[str, Any] | None = None
+            if ticket_guard_spec is not None:
+                tg_arg = {
+                    "ticket": str(ticket_guard_spec.get("ticket") or ""),
+                    "request_path": str(ticket_guard_spec.get("request_path") or norm_path),
+                    "timestamp_sec": int(ticket_guard_spec.get("timestamp_sec") or now_s),
+                    "private_key_seed_hex": seed_hex,
+                }
+            dg_arg: dict[str, Any] | None = None
+            if self._device_token:
+                dg_arg = {
+                    "device_token": self._device_token,
+                    "request_path": norm_path,
+                    "timestamp_sec": now_s,
+                    "private_key_seed_hex": seed_hex,
+                }
+            env_res = REMOTE_MOBILE_SIGNER.sign_envelope(
+                url=url,
+                cookies=cookie_hdr,
+                device_id=self.device_id,
+                iid=self.install_id,
+                data_b64=base64.b64encode(final_body).decode("ascii") if (encrypted and final_body) else "",
+                stub=stub,
+                user_agent=self.client.user_agent,
+                timestamp=now_s,
+                device_profile=unidbg_profile,
+                encrypt_body=encrypted,
+                gzip=True,
+                mode=eff_cloud_mode,
+                ticket_guard=tg_arg,
+                device_guard=dg_arg,
             )
+            if encrypted and env_res["encrypted_b64"]:
+                final_body = base64.b64decode(env_res["encrypted_b64"])
+            if env_res["stub"]:
+                stub = env_res["stub"]
+            sig_headers = env_res["headers"]
+        elif use_cloud:
+            sig_headers = REMOTE_MOBILE_SIGNER.sign_http(
+                url=url,
+                cookies=cookie_hdr,
+                device_id=self.device_id,
+                iid=self.install_id,
+                stub=stub,
+                user_agent=self.client.user_agent,
+                timestamp=now_s,
+                device_profile=unidbg_profile,
+                mode=eff_cloud_mode,
+            )
+            if self._device_token:
+                headers.update(
+                    self.ticket_guard.build_device_guard_headers(
+                        device_token=self._device_token,
+                        request_path=norm_path,
+                        timestamp_sec=now_s,
+                    )
+                )
+        else:
+            sig_headers = self.signer.sign(
+                url,
+                stub=stub,
+                cookies=cookie_hdr,
+                device_id=self.device_id,
+                iid=self.install_id,
+                user_agent=self.client.user_agent,
+                khronos=now_s,
+                device_profile=unidbg_profile,
+            )
+            if self._device_token:
+                headers.update(
+                    self.ticket_guard.build_device_guard_headers(
+                        device_token=self._device_token,
+                        request_path=norm_path,
+                        timestamp_sec=now_s,
+                    )
+                )
         if content_type:
             headers["content-type"] = content_type
         if content_encoding:
@@ -1298,7 +1395,12 @@ class TikTokSDK:
         resp = self.client.execute(req)
         self._harvest_response_security_keys(resp)
         if self.store is not None and self.device_id:
-            self.store.touch(self.device_id, cookies=self.client.export_cookies())
+            with self._cookie_lock:
+                merged_cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+            self.store.touch(
+                self.device_id,
+                cookies=merged_cookies,
+            )
             if self.risk_monitor is not None:
                 self.risk_monitor.check_response(resp, self.device_id, endpoint=path)
             if path in ("/aweme/v2/feed/", "/aweme/v1/feed/") and resp.ok and isinstance(resp.json_data, dict):
@@ -1491,10 +1593,11 @@ class TikTokSDK:
                 self.device_id,
                 norm_proxy,
                 expected_region=self.profile.region,
+                allow_shared=True,
                 sync_hardware=True,
                 network_mode=network_mode,
-                carrier_hint=carrier_hint,
-                probe_live=probe_live,
+                carrier_hint=carrier_hint or self.profile.carrier,
+                probe_live=False,
             )
         return net_prof
 
@@ -1530,7 +1633,9 @@ class TikTokSDK:
             "trust_score": persisted.trust_score if persisted else 0,
             "warmup_stage": persisted.warmup_stage if persisted else 0,
             "risk_flags": persisted.risk_flags if persisted else [],
-            "proxy": persisted.proxy if persisted else self.proxy,
+            "proxy": re.sub(r"://[^/@]+@", "://***:***@", persisted.proxy if persisted else self.proxy)
+            if (persisted.proxy if persisted else self.proxy)
+            else None,
             "api_call_count": persisted.api_call_count if persisted else 0,
             "coherence_violations": violations,
             "collected_security_keys": self.collected_keys_snapshot(),
@@ -2103,14 +2208,16 @@ class TikTokSDK:
         allow_react: bool = True,
         cover_tsp: float = 0.5,
         music_id: str = "",
+        aigc_label_type: int = 0,
         schedule_time: int = 0,
         sanitize_container: bool = True,
         reencode_audio: bool = False,
+        unique_dna: bool = False,
         use_studio_web_publish: bool = False,
         run_content_precheck: bool = False,
         emit_applog_precondition: bool = True,
         upload_binary_only: bool = False,
-        slice_size: int = DEFAULT_VIDEO_SLICE_SIZE,
+        slice_size: int = 0,
         video_bytes: bytes = b"",
         progress_callback: Any = None,
         dry_run: bool = False,
@@ -2128,9 +2235,11 @@ class TikTokSDK:
             allow_react=allow_react,
             cover_tsp=cover_tsp,
             music_id=music_id,
+            aigc_label_type=aigc_label_type,
             schedule_time=schedule_time,
             sanitize_container=sanitize_container,
             reencode_audio=reencode_audio,
+            unique_dna=unique_dna,
             use_studio_web_publish=use_studio_web_publish,
             run_content_precheck=run_content_precheck,
             emit_applog_precondition=emit_applog_precondition,
@@ -2321,6 +2430,199 @@ class TikTokSDK:
             "hidden_lynx_roma_campaigns": [asdict(c) for c in VERIFIED_HIDDEN_CAMPAIGNS],
         }
 
+    def update_user_profile(
+        self,
+        *,
+        nickname: str | None = None,
+        signature: str | None = None,
+        avatar_path: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Update mobile TikTok profile fields (avatar, nickname, bio) via native Android API."""
+        import mimetypes
+        import uuid as _uuid
+
+        clean_nick = nickname.strip() if isinstance(nickname, str) and nickname.strip() else None
+        clean_bio = signature if isinstance(signature, str) else None
+        clean_avatar = avatar_path.strip() if isinstance(avatar_path, str) and avatar_path.strip() else None
+
+        if clean_avatar and not Path(clean_avatar).is_file():
+            return {
+                "success": False,
+                "status_code": -2,
+                "message": f"Avatar file not found: {clean_avatar}",
+                "captcha_required": False,
+                "rate_limited": False,
+                "nickname": "",
+                "bio": "",
+                "avatar_url": "",
+                "unique_id": "",
+            }
+
+        if clean_nick is None and clean_bio is None and clean_avatar is None:
+            return {
+                "success": False,
+                "status_code": -3,
+                "message": "No profile fields specified (nickname/bio/avatar)",
+                "captcha_required": False,
+                "rate_limited": False,
+                "nickname": "",
+                "bio": "",
+                "avatar_url": "",
+                "unique_id": "",
+            }
+
+        if dry_run:
+            commit_payload: dict[str, str] = {"page_from": "0"}
+            if clean_nick is not None:
+                commit_payload["nickname"] = clean_nick
+            if clean_bio is not None:
+                commit_payload["signature"] = clean_bio
+            if clean_avatar is not None:
+                commit_payload["avatar_uri"] = "dry_run_avatar_uri"
+            self.prepare_catalog_request("commit_user", payload=commit_payload)
+            return {
+                "success": True,
+                "status_code": 0,
+                "message": "dry_run",
+                "captcha_required": False,
+                "rate_limited": False,
+                "nickname": clean_nick or "",
+                "bio": clean_bio or "",
+                "avatar_url": "",
+                "unique_id": "",
+            }
+
+        cookies_now = self.client.export_cookies()
+        if not (cookies_now.get("sessionid") or cookies_now.get("sessionid_ss")):
+            return {
+                "success": False,
+                "status_code": -7,
+                "message": "DeviceStore session missing sessionid cookie for update-profile",
+                "captcha_required": False,
+                "rate_limited": False,
+                "nickname": "",
+                "bio": "",
+                "avatar_url": "",
+                "unique_id": "",
+            }
+
+        def _extract_json(resp: Any) -> dict[str, Any] | None:
+            if resp is None:
+                return None
+            if hasattr(resp, "json_data"):
+                jd = getattr(resp, "json_data", None)
+                if isinstance(jd, dict):
+                    return jd
+            if isinstance(resp, dict):
+                jd = resp.get("json_data") or resp.get("json")
+                if isinstance(jd, dict):
+                    return jd
+            return None
+
+        avatar_uri = ""
+        uploaded_avatar_url = ""
+        if clean_avatar:
+            av_file = Path(clean_avatar)
+            raw_bytes = av_file.read_bytes()
+            mime_type = mimetypes.guess_type(av_file.name)[0] or "image/jpeg"
+            boundary = f"----TikTokBoundary{_uuid.uuid4().hex}"
+            safe_filename = f"head_{int(time.time())}{av_file.suffix or '.jpg'}"
+            body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="{safe_filename}"\r\n'
+                f"Content-Type: {mime_type}\r\n\r\n"
+            ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            img_req = self.prepare_catalog_request(
+                "upload_image",
+                raw_body=body,
+                extra_headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+            )
+            img_resp = self.client.execute(img_req)
+            if hasattr(self, "_harvest_response_security_keys"):
+                try:
+                    self._harvest_response_security_keys(img_resp)
+                except Exception:
+                    pass
+            img_ch = self.challenge_suite.inspect_response(img_resp)
+            img_json = _extract_json(img_resp)
+            if img_ch.is_challenge or not isinstance(img_json, dict) or int(img_json.get("status_code", -1)) != 0:
+                sc = int(img_json.get("status_code", -4)) if isinstance(img_json, dict) else -4
+                msg = str((img_json or {}).get("status_msg") or "upload_image failed")
+                return {
+                    "success": False,
+                    "status_code": sc,
+                    "message": msg,
+                    "captcha_required": bool(img_ch.is_challenge or sc in (100005, 1105, 10000)),
+                    "rate_limited": sc in (100004, 2154, 102006),
+                    "nickname": "",
+                    "bio": "",
+                    "avatar_url": "",
+                    "unique_id": "",
+                }
+            data_obj = img_json.get("data") if isinstance(img_json.get("data"), dict) else {}
+            avatar_uri = str(data_obj.get("uri") or img_json.get("uri") or "").strip()
+            url_list = data_obj.get("url_list") if isinstance(data_obj.get("url_list"), list) else []
+            uploaded_avatar_url = str(url_list[0]) if url_list else ""
+            if not avatar_uri:
+                return {
+                    "success": False,
+                    "status_code": -5,
+                    "message": "upload_image succeeded without avatar_uri",
+                    "captcha_required": False,
+                    "rate_limited": False,
+                    "nickname": "",
+                    "bio": "",
+                    "avatar_url": "",
+                    "unique_id": "",
+                }
+
+        commit_payload = {"page_from": "0"}
+        if clean_nick is not None:
+            commit_payload["nickname"] = clean_nick
+        if clean_bio is not None:
+            commit_payload["signature"] = clean_bio
+        if avatar_uri:
+            commit_payload["avatar_uri"] = avatar_uri
+
+        commit_req = self.prepare_catalog_request("commit_user", payload=commit_payload)
+        commit_resp = self.client.execute(commit_req)
+        if hasattr(self, "_harvest_response_security_keys"):
+            try:
+                self._harvest_response_security_keys(commit_resp)
+            except Exception:
+                pass
+        commit_ch = self.challenge_suite.inspect_response(commit_resp)
+        c_json = _extract_json(commit_resp)
+        if not isinstance(c_json, dict):
+            return {
+                "success": False,
+                "status_code": -6,
+                "message": "Invalid JSON from /aweme/v1/commit/user/",
+                "captcha_required": bool(commit_ch.is_challenge),
+                "rate_limited": False,
+                "nickname": "",
+                "bio": "",
+                "avatar_url": "",
+                "unique_id": "",
+            }
+        sc = int(c_json.get("status_code", -1))
+        user_obj = c_json.get("user") if isinstance(c_json.get("user"), dict) else {}
+        av_larger = user_obj.get("avatar_larger") if isinstance(user_obj.get("avatar_larger"), dict) else {}
+        av_urls = av_larger.get("url_list") if isinstance(av_larger.get("url_list"), list) else []
+        final_av = str(av_urls[0]) if av_urls else uploaded_avatar_url
+        return {
+            "success": (not commit_ch.is_challenge) and sc == 0,
+            "status_code": sc,
+            "message": str(c_json.get("status_msg") or ("ok" if sc == 0 else "commit_user failed")),
+            "captcha_required": bool(commit_ch.is_challenge or sc in (100005, 1105, 10000)),
+            "rate_limited": sc in (100004, 2154, 102006),
+            "nickname": str(user_obj.get("nickname") or (clean_nick or "")),
+            "bio": str(user_obj.get("signature") if "signature" in user_obj else (clean_bio or "")),
+            "avatar_url": final_av,
+            "unique_id": str(user_obj.get("unique_id") or ""),
+        }
+
     def prepare_catalog_request(
         self,
         name_or_path: str,
@@ -2337,7 +2639,8 @@ class TikTokSDK:
         executing the Polymorphic Feature Packet Enrichment Pipeline (`X.C1MU` / `InterfaceC32412CnX`)
         at Stage 1.5 before body compression/encryption, `X-SS-STUB`, and MetaSec signing."""
         spec: ApiEndpointSpec = get_api_spec(name_or_path)
-        cookies = self.client.export_cookies()
+        with self._cookie_lock:
+            cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
         store_idc = self._store_idc or cookies.get("store-idc", "")
         resolved_host = host or self.waf_breaker.select_host(
             resolve_regional_host(region=self.profile.region, store_idc=store_idc, host_type=spec.host_type)
@@ -2354,17 +2657,28 @@ class TikTokSDK:
         if payload:
             merged_payload.update(payload)
 
+        from .remote_mobile_signer import is_cloud_mobile_signing_enabled, resolve_cloud_sign_mode
+
         hdrs: dict[str, str] = dict(extra_headers or {})
         anchor = TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
+        is_web = spec.host_type in ("web", "webcast_web")
+        ticket_guard_spec: dict[str, Any] | None = None
         if spec.requires_ticket_guard:
             ticket = cookies.get("sessionid") or self._x_tt_token or self.device_id or "anon_ticket"
-            hdrs.update(
-                self.ticket_guard.build_ticket_guard_v3_headers(
-                    ticket=ticket,
-                    request_path=spec.path,
-                    timestamp_sec=anchor.epoch_sec,
+            if is_cloud_mobile_signing_enabled() and not is_web:
+                ticket_guard_spec = {
+                    "ticket": ticket,
+                    "request_path": spec.path,
+                    "timestamp_sec": anchor.epoch_sec,
+                }
+            else:
+                hdrs.update(
+                    self.ticket_guard.build_ticket_guard_v3_headers(
+                        ticket=ticket,
+                        request_path=spec.path,
+                        timestamp_sec=anchor.epoch_sec,
+                    )
                 )
-            )
         csrf = cookies.get("passport_csrf_token") or cookies.get("passport_csrf_token_default")
         if csrf:
             hdrs.setdefault("x-tt-passport-csrf-token", csrf)
@@ -2381,6 +2695,19 @@ class TikTokSDK:
             else:
                 form_arg = dict(merged_payload)
 
+        if spec.host_type in ("web", "webcast_web"):
+            return self._prepare_web_catalog_request(
+                spec=spec,
+                resolved_host=resolved_host,
+                params=merged_params,
+                json_body=merged_payload if spec.method.upper() == "POST" and raw_body is None and is_json_ct else None,
+                form_body=merged_payload if spec.method.upper() == "POST" and raw_body is None and not is_json_ct else None,
+                raw_body=raw_body,
+                extra_headers=hdrs,
+                cookies=cookies,
+                anchor=anchor,
+            )
+
         # Stage 1.5: Polymorphic Feature Packet Enrichment (X.C1MU<C35329DtU> / InterfaceC32412CnX)
         pkt_ctx = MutablePacketContext(
             method=spec.method.upper(),
@@ -2396,6 +2723,7 @@ class TikTokSDK:
             headers=hdrs,
             form_body=form_arg,
             json_body=json_arg,
+            sdk=self,
         )
         self.packet_pipeline.enrich(pkt_ctx)
 
@@ -2414,9 +2742,110 @@ class TikTokSDK:
             extra_headers=pkt_ctx.headers,
             ts=ts,
             anchor=anchor,
+            ticket_guard_spec=ticket_guard_spec,
+            sign_mode_hint=resolve_cloud_sign_mode(spec.path, spec.category),
         )
         prepared["applied_enrichers"] = tuple(pkt_ctx.applied_enrichers)
         return prepared
+
+    def _prepare_web_catalog_request(
+        self,
+        *,
+        spec: ApiEndpointSpec,
+        resolved_host: str,
+        params: dict[str, str],
+        json_body: dict[str, Any] | None,
+        form_body: dict[str, Any] | None,
+        raw_body: bytes | None,
+        extra_headers: dict[str, str],
+        cookies: dict[str, str],
+        anchor: TemporalAnchor,
+    ) -> dict[str, Any]:
+        """Build a pure Windows Desktop Chrome 146 request for all `web` and `webcast_web` catalog endpoints
+        without Android APK headers, mobile MetaSec signatures, or mobile cookie_jar bleed."""
+        base = resolved_host.rstrip("/")
+        norm_path = spec.path if spec.path.startswith("/") else f"/{spec.path}"
+        q_items: list[tuple[str, str]] = list(params.items())
+        ms_tok = cookies.get("msToken") or ""
+        if ms_tok and "msToken" not in params:
+            q_items.append(("msToken", ms_tok))
+        url = self.client.build_url(f"{base}{norm_path}", q_items)
+
+        body_bytes = b""
+        content_type: str | None = None
+        if raw_body is not None:
+            body_bytes = raw_body
+            content_type = "application/octet-stream"
+        elif json_body is not None:
+            body_bytes = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
+            content_type = "application/json; charset=UTF-8"
+        elif form_body:
+            body_bytes = urlencode(form_body).encode("utf-8")
+            content_type = "application/x-www-form-urlencoded; charset=UTF-8"
+
+        web_excluded = frozenset({
+            "cmpl_token", "d_ticket", "install_id", "multi_sids", "odin_tt",
+            "ttreq", "store-idc", "store-country-code", "store-country-sign",
+        })
+        web_cookies = {
+            k: v
+            for k, v in cookies.items()
+            if k and v is not None and k not in web_excluded
+        }
+        cookie_hdr = "; ".join(f"{k}={v}" for k, v in web_cookies.items())
+        referer = (
+            "https://www.tiktok.com/tiktokstudio/upload?lang=en"
+            if spec.name in ("studio_web_video_upload_auth", "studio_web_project_post_v1")
+            else "https://www.tiktok.com/tiktokstudio/content"
+        )
+        web_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+        web_headers: dict[str, str] = {
+            "accept": "application/json, text/plain, */*",
+            "accept-language": "en-US,en;q=0.9",
+            "origin": "https://www.tiktok.com",
+            "referer": referer,
+            "sec-ch-ua": '"Not;A=Brand";v="99", "Google Chrome";v="146", "Chromium";v="146"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-site" if spec.host_type == "webcast_web" else "same-origin",
+            "user-agent": web_ua,
+        }
+        if content_type:
+            web_headers["content-type"] = content_type
+        if cookie_hdr:
+            web_headers["cookie"] = cookie_hdr
+        csrf = cookies.get("passport_csrf_token") or cookies.get("passport_csrf_token_default")
+        if csrf:
+            web_headers["x-secsdk-csrf-token"] = csrf
+        for k, v in extra_headers.items():
+            kl = k.lower()
+            if not kl.startswith(("x-argus", "x-ladon", "x-gorgon", "x-khronos", "x-tt-", "x-ss-", "x-bd-", "x-metasec", "x-vc-", "tt-ticket", "passport-sdk", "sdk-version", "rpc-persist", "dur_from_cold_start", "tt-cold-start", "x-net-info")):
+                web_headers[kl] = v
+
+        web_sig = self.web_signer.sign(
+            url,
+            payload=body_bytes if body_bytes else None,
+            user_agent=web_ua,
+            timestamp=anchor.epoch_sec,
+            existing_ms_token=ms_tok,
+            existing_ttwid=cookies.get("ttwid", ""),
+            existing_s_v_web_id=cookies.get("s_v_web_id", ""),
+        )
+        if web_sig.headers.get("x-secsdk-csrf-token"):
+            web_headers.setdefault("x-secsdk-csrf-token", web_sig.headers["x-secsdk-csrf-token"])
+
+        return {
+            "method": spec.method.upper(),
+            "url": web_sig.signed_url,
+            "headers": web_headers,
+            "body": body_bytes,
+            "body_encrypted": False,
+            "use_web_transport": True,
+            "temporal_anchor_ms": anchor.epoch_ms,
+            "applied_enrichers": ("web_chrome_146_windows", "web_bogus_sign"),
+        }
 
     def call_catalog(
         self,
@@ -2450,9 +2879,22 @@ class TikTokSDK:
         # On public read endpoints (!spec.requires_auth), a web-only sessionid (aid=1459) without a mobile x-tt-token (aid=1233)
         # triggers an empty-200 gate on /aweme/v1/aweme/post/, /aweme/v1/aweme/detail/, /aweme/v2/comment/list/, /aweme/v1/discover/search/;
         # stripping the web session cookies on retry switches the request to pure mobile device-authenticated mode.
+        non_idempotent_endpoints = frozenset({
+            "create_aweme",
+            "studio_web_project_post_v1",
+            "comment_publish",
+            "dm_send",
+        })
+        is_non_idempotent = (
+            spec.name in non_idempotent_endpoints
+            or str(name_or_path or "").strip().lower() in non_idempotent_endpoints
+            or "/aweme/v1/create/aweme" in str(spec.path or "")
+            or "/tiktok/web/project/post/v1" in str(spec.path or "")
+        )
         retry_attempt = 0
         while (
-            retry_attempt < 2
+            not is_non_idempotent
+            and retry_attempt < 2
             and resp.status_code == 200
             and not resp.body
             and (
@@ -2525,7 +2967,12 @@ class TikTokSDK:
                 resp = web_resp
 
         if self.store is not None and self.device_id:
-            self.store.touch(self.device_id, cookies=self.client.export_cookies())
+            with self._cookie_lock:
+                merged_cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+            self.store.touch(
+                self.device_id,
+                cookies=merged_cookies,
+            )
             if self.risk_monitor is not None:
                 self.risk_monitor.check_response(resp, self.device_id, endpoint=spec.path)
         return resp
@@ -2695,7 +3142,12 @@ class TikTokSDK:
         )
         self._harvest_response_security_keys(resp)
         if self.store is not None and self.device_id:
-            self.store.touch(self.device_id, cookies=self.client.export_cookies())
+            with self._cookie_lock:
+                merged_cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+            self.store.touch(
+                self.device_id,
+                cookies=merged_cookies,
+            )
             if self.risk_monitor is not None:
                 self.risk_monitor.check_response(resp, self.device_id, endpoint=spec.path)
         return resp
@@ -2727,7 +3179,12 @@ class TikTokSDK:
         )
 
     def frame_sign(self, data: str, mode: int = 0) -> dict[str, str]:
-        return frame_sign(data, mode=mode, sign_server=self.sign_server)
+        return frame_sign(
+            data,
+            mode=mode,
+            sign_server=self.sign_server,
+            fallback_python=self.fallback_python,
+        )
 
     def tt_encrypt(self, data: bytes, compress: bool = True) -> bytes:
         return self.encryptor.encrypt(data, compress=compress)
@@ -2799,10 +3256,12 @@ class TikTokSDK:
     ) -> TokenBeatResult:
         """Execute `/passport/token/beat/v2/` (or `/passport/token/beat/`) with `TicketGuard v3`
         to renew mobile `X-Tt-Token` and validate session liveness."""
+        with self._cookie_lock:
+            default_cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
         norm = (
             raw_cookies
             if isinstance(raw_cookies, NormalizedSessionCookies)
-            else self.normalize_browser_cookies(raw_cookies if raw_cookies is not None else self.client.export_cookies())
+            else self.normalize_browser_cookies(raw_cookies if raw_cookies is not None else default_cookies)
         )
         return self.token_beat_manager.execute_token_beat(norm, host=host, use_v2=use_v2)
 
@@ -2904,13 +3363,14 @@ def resolve_secret_cli_arg(inline_value: str | None, file_path: str | None) -> s
     return stripped or None
 
 
-def main() -> int:
+def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="TikTok v36.5.4 Industrial SDK CLI")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite DeviceStore")
     parser.add_argument("--region", default="US")
     parser.add_argument("--device-id", default=None, help="Reuse specific device_id from DeviceStore")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser("worker-daemon", help="Keep-alive JSONL worker daemon for zero-cold-start CLI execution")
     sub.add_parser("health", help="Check Unidbg SignServer & libEncryptor health")
     sub.add_parser("doctor", help="Run 100-point 7-subsystem production readiness & cryptographic parity self-test")
     sub.add_parser("devices", help="List persisted registered devices in DeviceStore")
@@ -2921,7 +3381,9 @@ def main() -> int:
     sub.add_parser("audit-network", help="Run 13-check DEX Bytecode & OSS NetworkPacketAuditEngine (AOSP GZIP / TTRequestCompressManager / Cronet / Frontier 0xFEED)")
     sub.add_parser("audit-unidbg", help="Run 10-check OSS UnidbgNativeSandboxAuditEngine (Dr-TSNG/NativeDetector / Android-Emulator-Hunter / Kanxue Anti-Unidbg / AFL++ CoW)")
     sub.add_parser("audit-all", help="Run all 5 certification suites (50 checks / 500 points: Hardware + Sensors + Network + Unidbg Sandbox + Doctor)")
-    sub.add_parser("bootstrap", help="Run 4-step post-registration trust warming & security key collection")
+    p_boot = sub.add_parser("bootstrap", help="Run 4-step post-registration trust warming & security key collection")
+    p_boot.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_boot.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
 
     p_apis = sub.add_parser("apis", help="List all 185+ TikTok API endpoints (Androiky + v36.5.4 DEX bytecode)")
     p_apis.add_argument("--category", default=None, help="Filter by category (device/passport/feed/search/interaction/upload/messaging/music/notification/live/shop/creator)")
@@ -2938,13 +3400,16 @@ def main() -> int:
     p_age.add_argument("--days", type=int, default=60, help="Device installation age in days (default: 60)")
 
     p_reg = sub.add_parser("register", help="Load or register a device and persist it to DeviceStore")
-    p_reg.add_argument("--encrypt", action="store_true", help="Use native libEncryptor (tt_data=a)")
+    p_reg.add_argument("--encrypt", action="store_true", default=True, help="Use native libEncryptor (tt_data=a)")
+    p_reg.add_argument("--no-encrypt", dest="encrypt", action="store_false", help="Disable libEncryptor (testing only)")
     p_reg.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
     p_reg.add_argument("--fresh", action="store_true", help="Force registering a brand new device")
     p_reg.add_argument("--bootstrap", action="store_true", help="Run 4-step post-registration trust bootstrap")
+    p_reg.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
 
     p_reinstall = sub.add_parser("reinstall", help="Simulate pm clear on saved device and re-register IID")
     p_reinstall.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_reinstall.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
 
     p_call = sub.add_parser("call", help="Call any TikTok API endpoint path")
     p_call.add_argument("method", choices=("GET", "POST"))
@@ -2954,6 +3419,10 @@ def main() -> int:
     p_call.add_argument("--dry-run", action="store_true")
     p_call.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
     p_call.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+
+    p_beat = sub.add_parser("token-beat", help="Validate mobile session heartbeat via /passport/token/beat/v2/ with TicketGuard v3")
+    p_beat.add_argument("--dry-run", action="store_true")
+    p_beat.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
 
     p_cbridge = sub.add_parser("import-browser-cookie", help="Convert browser cookies (Header/JSON/Netscape/32-hex) into a pinned Mobile Device Session in DeviceStore")
     p_cbridge.add_argument("--cookie", default="", help="Raw browser cookie string, JSON array, or 32-hex sessionid")
@@ -2973,8 +3442,8 @@ def main() -> int:
     p_funnel.add_argument("--comment", default="", help="Optional comment text")
     p_funnel.add_argument("--collect", action="store_true")
     p_funnel.add_argument("--live", action="store_true", help="Execute over live network instead of dry-run bundle preparation")
-
     p_funnel.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL (overrides the persisted device proxy for this run)")
+
     p_login = sub.add_parser("login-account", help="Login TikTok account with 'user|pass|2fa' (TOTP) or 'user|pass|hotmail' (Auto-OTP via D:\\otpHotmail)")
     p_login.add_argument("--credential", default="", help="Account line: 'user|pass|2fa_secret' or 'user|pass|hotmail_email|mail_pass|refresh_token|client_id'")
     p_login.add_argument("--credential-file", default=None, help="Path to text file containing credential line(s)")
@@ -2999,11 +3468,30 @@ def main() -> int:
     p_upload.add_argument("--schedule-time", type=int, default=0, help="Unix timestamp for scheduled post (0=immediate)")
     p_upload.add_argument("--no-sanitize", action="store_true", help="Disable Zero-Trace FFmpeg container remuxing")
     p_upload.add_argument("--reencode-audio", action="store_true", help="Apply +0.3% audio pitch/tempo micro-shift via FFmpeg")
+    p_upload.add_argument("--unique-dna", action="store_true", help="Apply Level-2 Unique DNA video+audio re-encoding")
+    p_upload.add_argument("--allow-comment", dest="allow_comment", action="store_true", default=True, help="Allow comments (default)")
+    p_upload.add_argument("--no-comment", dest="allow_comment", action="store_false", help="Disable comments")
+    p_upload.add_argument("--allow-duet", dest="allow_duet", action="store_true", default=True, help="Allow duet (default)")
+    p_upload.add_argument("--no-duet", dest="allow_duet", action="store_false", help="Disable duet")
+    p_upload.add_argument("--allow-stitch", dest="allow_stitch", action="store_true", default=True, help="Allow stitch (default)")
+    p_upload.add_argument("--no-stitch", dest="allow_stitch", action="store_false", help="Disable stitch")
+    p_upload.add_argument("--cover-tsp", type=float, default=0.5, help="Cover frame timestamp in seconds")
+    p_upload.add_argument("--aigc-label", type=int, default=0, help="AIGC disclosure label type (0=none)")
     p_upload.add_argument("--studio-web", action="store_true", help="Publish via TikTok Studio Web /tiktok/web/project/post/v1/")
     p_upload.add_argument("--binary-only", action="store_true", help="Execute Stages 1-4 (STS2 -> ApplyUploadInner -> TOS -> CommitUploadInner) without feed publish")
+    p_upload.add_argument("--cookie-file", default=None, help="Path to DACL ephemeral file with raw cookies for single-process session elevation before upload")
+    p_upload.add_argument("--country", default=None, help="Optional country ISO hint when elevating cookies via --cookie-file")
+    p_upload.add_argument("--slice-size", type=int, default=0, help="TOS slice size in bytes (0 = adaptive >= 2 MiB)")
     p_upload.add_argument("--proxy", default=None, help="Optional proxy URL")
     p_upload.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
     p_upload.add_argument("--live", action="store_true", help="Execute over live TikTok VOD/TOS servers instead of dry-run")
+
+    p_prof = sub.add_parser("update-profile", help="Update mobile account nickname, bio, and avatar via /aweme/v1/upload/image/ + /aweme/v1/commit/user/")
+    p_prof.add_argument("--nickname", default=None, help="New display nickname")
+    p_prof.add_argument("--bio", default=None, help="New profile signature/bio")
+    p_prof.add_argument("--avatar", default=None, help="Path to local avatar image file")
+    p_prof.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_prof.add_argument("--live", action="store_true", help="Execute over live TikTok mobile API instead of dry-run")
 
     p_totp = sub.add_parser("generate-totp", help="Compute an RFC 6238 6-digit TOTP code from a Base32 2FA secret")
     p_totp.add_argument("--secret", default=None, help="Base32 TOTP 2FA secret (prefer --secret-file)")
@@ -3016,11 +3504,166 @@ def main() -> int:
     p_hotmail.add_argument("--password-file", default=None, help="Path to DACL ephemeral file containing the mailbox password")
     p_hotmail.add_argument("--refresh-token-file", default=None, help="Path to DACL ephemeral file containing the OAuth2 refresh token")
     p_hotmail.add_argument("--client-id", default="", help="OAuth2 application client id")
+    p_hotmail.add_argument("--proxy", default=None, help="Optional proxy URL (prefer --proxy-file)")
+    p_hotmail.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing the account proxy URL")
     p_hotmail.add_argument("--timeout", type=float, default=20.0, help="Seconds to wait for a fresh OTP email")
 
     register_legacy_cli_subparsers(sub)
+    return parser
 
-    args = parser.parse_args()
+
+def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
+    import contextlib
+    import io
+    import os
+    import sys
+
+    real_stdout = sys.stdout
+    real_stdout.write(json.dumps({"ready": True}) + "\n")
+    real_stdout.flush()
+
+    while True:
+        raw_line = sys.stdin.readline()
+        if not raw_line:
+            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        cap_out = io.StringIO()
+        cap_err = io.StringIO()
+        exit_code = 1
+        saved_env: dict[str, str | None] = {}
+        try:
+            req = json.loads(line)
+            job_args = req.get("args") if isinstance(req, dict) else None
+            if not isinstance(job_args, list):
+                raise ValueError("worker-daemon expected JSON object with 'args' list")
+            job_env = req.get("env") if isinstance(req, dict) else None
+            if isinstance(job_env, dict):
+                for ek, ev in job_env.items():
+                    if isinstance(ek, str) and ev is not None:
+                        saved_env[ek] = os.environ.get(ek)
+                        os.environ[ek] = str(ev)
+            str_args = [str(a) for a in job_args]
+            with contextlib.redirect_stdout(cap_out), contextlib.redirect_stderr(cap_err):
+                parsed = parser.parse_args(str_args)
+                if parsed.cmd == "worker-daemon":
+                    raise ValueError("nested worker-daemon call rejected")
+                exit_code = int(_dispatch_cli_args(parsed))
+        except SystemExit as exc:
+            code = exc.code
+            exit_code = code if isinstance(code, int) else (0 if code is None else 1)
+            if code is not None and not isinstance(code, int):
+                cap_err.write(str(code) + "\n")
+        except Exception as exc:
+            cap_err.write(f"{type(exc).__name__}: {exc}\n")
+            exit_code = 1
+        finally:
+            for ek, prev_v in saved_env.items():
+                if prev_v is None:
+                    os.environ.pop(ek, None)
+                else:
+                    os.environ[ek] = prev_v
+        if exit_code != 0 and not cap_out.getvalue().strip():
+            err_msg = cap_err.getvalue().strip() or f"CLI exited with code {exit_code}"
+            cap_out.write(
+                json.dumps(
+                    {
+                        "success": False,
+                        "is_ambiguous": False,
+                        "error_message": err_msg,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        resp = {
+            "exit_code": exit_code,
+            "stdout": cap_out.getvalue(),
+            "stderr": cap_err.getvalue(),
+        }
+        real_stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        real_stdout.flush()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+    if args.cmd == "worker-daemon":
+        return _run_worker_daemon(parser)
+    try:
+        return _dispatch_cli_args(args)
+    except Exception as exc:
+        print(
+            json.dumps(
+                {
+                    "success": False,
+                    "is_ambiguous": False,
+                    "error_message": f"{args.cmd} failed: {exc}",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 1
+
+
+def run_cli_entrypoint(argv: list[str] | None = None) -> int:
+    try:
+        return main(argv)
+    except SystemExit as exc:
+        code = exc.code
+        exit_code = code if isinstance(code, int) else (0 if code is None else 1)
+        if exit_code == 0:
+            return 0
+        err_msg = str(code) if code and not isinstance(code, int) else f"CLI exited with code {exit_code}"
+        print(
+            json.dumps(
+                {
+                    "success": False,
+                    "is_ambiguous": False,
+                    "error_message": err_msg,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return exit_code
+
+
+def _redact_trust_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    out = dict(raw)
+    if out.get("proxy"):
+        out["proxy"] = re.sub(r"://[^/@]+@", "://***:***@", str(out["proxy"]))
+    keys = out.get("collected_security_keys")
+    if isinstance(keys, dict):
+        masked_keys = dict(keys)
+        for secret_k in (
+            "device_token",
+            "x_tt_token",
+            "cmpl_token",
+            "ssid",
+            "passport_csrf_token",
+            "bdturing_verify_ticket",
+        ):
+            val = masked_keys.get(secret_k)
+            if isinstance(val, str) and val:
+                masked_keys[secret_k] = f"{val[:4]}***" if len(val) > 8 else "***"
+        out["collected_security_keys"] = masked_keys
+    return out
+
+
+def _redact_request_headers(headers: dict[str, Any]) -> dict[str, Any]:
+    masked: dict[str, Any] = {}
+    for hk, hv in headers.items():
+        low = str(hk).lower()
+        if low in ("cookie", "x-tt-token", "authorization", "x-tt-passport-csrf-token", "x-vc-bdturing-verify-ticket"):
+            masked[hk] = "***"
+        else:
+            masked[hk] = hv
+    return masked
+
+
+def _dispatch_cli_args(args: argparse.Namespace) -> int:
     if args.cmd == "generate-totp":
         secret = resolve_secret_cli_arg(args.secret, args.secret_file)
         if not secret:
@@ -3034,6 +3677,7 @@ def main() -> int:
         email = (args.email or "").strip()
         password = resolve_secret_cli_arg(args.password, args.password_file) or ""
         refresh_token = resolve_secret_cli_arg(None, args.refresh_token_file) or ""
+        proxy_url = resolve_secret_cli_arg(args.proxy, args.proxy_file)
         client_id = (args.client_id or "").strip()
         if not email:
             raise SystemExit("Provide --email")
@@ -3046,7 +3690,10 @@ def main() -> int:
             hotmail_refresh_token=refresh_token,
             hotmail_client_id=client_id,
         )
-        result = HotmailOtpAutoFetcher().poll_tiktok_otp(cred, timeout_sec=max(1.0, float(args.timeout)))
+        result = HotmailOtpAutoFetcher(proxy_url=proxy_url).poll_tiktok_otp(
+            cred,
+            timeout_sec=max(1.0, float(args.timeout)),
+        )
         print(json.dumps({"email": email, "code": result.otp_code, "found": result.success}, ensure_ascii=False))
         return 0
     if args.cmd in LEGACY_CLI_COMMANDS:
@@ -3072,7 +3719,7 @@ def main() -> int:
                 "use_count": d.use_count,
                 "trust_score": d.trust_score,
                 "warmup_stage": d.warmup_stage,
-                "proxy": d.proxy,
+                "proxy": re.sub(r"://[^/@]+@", "://***:***@", d.proxy) if d.proxy else "",
                 "risk_flags": d.risk_flags,
             }
             for d in store.list_devices()
@@ -3081,7 +3728,7 @@ def main() -> int:
         return 0
     if args.cmd == "trust":
         sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
-        print(json.dumps(sdk.trust_status(), indent=2, ensure_ascii=False))
+        print(json.dumps(_redact_trust_payload(sdk.trust_status()), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "hardware-dna":
         sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
@@ -3108,7 +3755,16 @@ def main() -> int:
         print(json.dumps(sdk.audit_all(), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "bootstrap":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=True)
+        boot_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
+        sdk = TikTokSDK.from_store(
+            region=args.region,
+            db_path=args.db,
+            device_id=args.device_id,
+            auto_register=True,
+            encrypt_register=True,
+            proxy=boot_proxy,
+            seed=getattr(args, "seed", None),
+        )
         print(json.dumps(sdk.bootstrap_initial_trust(), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "apis":
@@ -3147,15 +3803,19 @@ def main() -> int:
         rec = pm.bind(
             target_did,
             proxy_url_resolved,
+            allow_shared=True,
             network_mode=args.network_mode,
             carrier_hint=args.carrier,
             probe_live=args.probe_live,
         )
         updated_dev = store.get(target_did)
+        rec_dict = asdict(rec)
+        if isinstance(rec_dict.get("proxy_url"), str) and rec_dict["proxy_url"]:
+            rec_dict["proxy_url"] = re.sub(r"://[^/@]+@", "://***:***@", rec_dict["proxy_url"])
         print(
             json.dumps(
                 {
-                    "proxy_record": asdict(rec),
+                    "proxy_record": rec_dict,
                     "synced_sim_radio": {
                         "device_id": target_did,
                         "region": updated_dev.profile.region if updated_dev else rec.region,
@@ -3199,10 +3859,16 @@ def main() -> int:
         )
         return 0
     if args.cmd == "register":
+        reg_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
         if args.fresh:
             sdk = TikTokSDK(
-                profile=generate_realistic_device(region=args.region, seed=getattr(args, "seed", None)),
+                profile=generate_realistic_device(
+                    region=args.region,
+                    proxy_url=reg_proxy,
+                    seed=getattr(args, "seed", None),
+                ),
                 store=DeviceStore(args.db),
+                proxy=reg_proxy,
             )
             res = sdk.register(
                 activate=True,
@@ -3216,6 +3882,7 @@ def main() -> int:
                 db_path=args.db,
                 device_id=args.device_id,
                 encrypt_register=args.encrypt,
+                proxy=reg_proxy,
                 seed=getattr(args, "seed", None),
             )
             if args.bootstrap:
@@ -3236,10 +3903,12 @@ def main() -> int:
         )
         return 0
     if args.cmd == "reinstall":
+        reinstall_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
         sdk = TikTokSDK.from_store(
             region=args.region,
             db_path=args.db,
             device_id=args.device_id,
+            proxy=reinstall_proxy,
             seed=getattr(args, "seed", None),
         )
         res = sdk.reinstall_clear()
@@ -3251,17 +3920,105 @@ def main() -> int:
             region=args.region,
             db_path=args.db,
             device_id=args.device_id,
+            auto_register=False,
             proxy=call_proxy,
             seed=getattr(args, "seed", None),
         )
         if args.dry_run:
             req = sdk.prepare_api_request(args.method, args.path, encrypt=args.encrypt, host=args.host)
-            out = {k: (v.hex()[:64] if isinstance(v, bytes) else v) for k, v in req.items()}
+            out: dict[str, Any] = {
+                "dry_run": True,
+                "status_code": 200,
+                "ok": True,
+            }
+            for k, v in req.items():
+                if k == "headers" and isinstance(v, dict):
+                    out[k] = _redact_request_headers(v)
+                elif isinstance(v, bytes):
+                    out[k] = v.hex()[:64]
+                else:
+                    out[k] = v
             print(json.dumps(out, indent=2, ensure_ascii=False))
         else:
             resp = sdk.call(args.method, args.path, encrypt=args.encrypt, host=args.host)
             print(json.dumps({"status_code": resp.status_code, "ok": resp.ok, "json": resp.json_data or resp.body[:300].decode("utf-8", "replace")}, indent=2, ensure_ascii=False))
         return 0
+    if args.cmd == "token-beat":
+        beat_proxy = resolve_secret_cli_arg(None, args.proxy_file)
+        sdk = TikTokSDK.from_store(
+            region=args.region,
+            db_path=args.db,
+            device_id=args.device_id,
+            auto_register=False,
+            proxy=beat_proxy,
+        )
+        with sdk._cookie_lock:
+            raw_cookies = {**sdk.client.export_cookies(), **sdk.cookie_jar.export_dict()}
+        norm = sdk.normalize_browser_cookies(raw_cookies)
+        if args.dry_run:
+            prep = sdk.token_beat_manager.prepare_token_beat_v2_request(norm)
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "status_code": 200,
+                        "ok": True,
+                        "session_alive": True,
+                        "error_code": 0,
+                        "message": "dry_run",
+                        "user_id": norm.numeric_user_id or norm.uid_tt or "",
+                        "x_tt_token_present": bool(sdk._x_tt_token),
+                        "method": prep.get("method", "GET"),
+                        "url": prep.get("url", ""),
+                        "headers": _redact_request_headers(prep.get("headers") or {}),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        beat_res = sdk.token_beat_manager.execute_token_beat(norm)
+        raw = beat_res.raw_data if isinstance(beat_res.raw_data, dict) else {}
+        inner = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+        err_code = int(inner.get("error_code") or raw.get("error_code") or raw.get("status_code") or 0)
+        msg = str(raw.get("message") or beat_res.error_message or ("success" if beat_res.success else "error"))
+        session_alive = bool(beat_res.success and msg.strip().lower() == "success" and err_code == 0)
+        if sdk.store is not None and sdk.device_id:
+            with sdk._cookie_lock:
+                merged_cookies = {**sdk.client.export_cookies(), **sdk.cookie_jar.export_dict()}
+            if beat_res.harvested_cookies:
+                merged_cookies.update(beat_res.harvested_cookies)
+            sdk.store.update_security_keys(
+                sdk.device_id,
+                x_tt_token=beat_res.x_tt_token or None,
+                store_idc=beat_res.store_idc or None,
+                store_country=beat_res.store_country or None,
+                cookies=merged_cookies,
+            )
+        http_status = int(raw.get("_http_status") or (200 if (beat_res.success or raw) else 0))
+        is_captcha = err_code in (1105, 1110, 10006) or "captcha" in msg.lower()
+        reversion_verdict = "PASS" if session_alive else "FAIL"
+        print(
+            json.dumps(
+                {
+                    "status_code": http_status,
+                    "ok": session_alive,
+                    "dry_run": False,
+                    "alive": session_alive,
+                    "session_alive": session_alive,
+                    "error_code": err_code,
+                    "cookie_reversion_check": reversion_verdict,
+                    "message": msg,
+                    "user_id": beat_res.user_id,
+                    "x_tt_token_present": bool(beat_res.x_tt_token or sdk._x_tt_token),
+                    "cluster_used": beat_res.cluster_used,
+                    "is_captcha_required": is_captcha,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0 if session_alive else 1
     if args.cmd == "import-browser-cookie":
         raw_cookie = args.cookie
         if args.cookie_file:
@@ -3293,7 +4050,16 @@ def main() -> int:
         return 0 if res.success else 1
     if args.cmd == "tenants":
         store = DeviceStore(args.db)
-        print(json.dumps(store.list_tenants(), indent=2, ensure_ascii=False))
+        rows = []
+        for t in store.list_tenants():
+            row = dict(t)
+            if row.get("proxy"):
+                row["proxy"] = re.sub(r"://[^/@]+@", "://***:***@", str(row["proxy"]))
+            ak = str(row.get("api_key") or "")
+            if len(ak) > 12:
+                row["api_key"] = f"{ak[:8]}...{ak[-4:]}"
+            rows.append(row)
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "funnel":
         sdk = TikTokSDK.from_store(
@@ -3342,7 +4108,7 @@ def main() -> int:
             db_path=args.db,
             device_id=args.device_id,
             auto_register=args.live,
-            encrypt_register=False,
+            encrypt_register=True,
             proxy=login_proxy,
             seed=getattr(args, "seed", None),
         )
@@ -3383,37 +4149,167 @@ def main() -> int:
         print(json.dumps(safe_plan, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "upload-video":
-        upload_proxy = args.proxy
-        if not upload_proxy and args.proxy_file:
-            pf = Path(args.proxy_file)
-            if pf.is_file():
-                upload_proxy = pf.read_text(encoding="utf-8").strip() or None
+        upload_proxy = resolve_secret_cli_arg(None, args.proxy_file) if args.proxy_file else args.proxy
+        sdk_region = (args.country or args.region).upper() if args.country else args.region
         sdk = TikTokSDK.from_store(
-            region=args.region,
+            region=sdk_region,
             db_path=args.db,
             device_id=args.device_id,
             auto_register=False,
             proxy=upload_proxy,
         )
-        tag_list = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else []
-        if args.live:
-            sdk.ensure_session_trust_ready(dwell_sec=1.0, send_applog=True)
-        res = sdk.upload_video(
-            video_path=args.video,
-            caption=args.caption,
-            tags=tag_list,
-            privacy=VideoPrivacy(args.privacy),
-            schedule_time=args.schedule_time,
-            sanitize_container=not args.no_sanitize,
-            reencode_audio=args.reencode_audio,
-            use_studio_web_publish=args.studio_web,
-            upload_binary_only=args.binary_only,
-            dry_run=not args.live,
-        )
-        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
-        return 0 if res.success else 1
+        cookie_elevated = False
+        try:
+            if args.live and args.cookie_file:
+                raw_cookie = resolve_secret_cli_arg(None, args.cookie_file)
+                if raw_cookie:
+                    if args.studio_web:
+                        web_cookies: dict[str, str] = {}
+                        trimmed_cookie = raw_cookie.strip()
+                        if trimmed_cookie.startswith("["):
+                            try:
+                                parsed_list = json.loads(trimmed_cookie)
+                                if isinstance(parsed_list, list):
+                                    for item in parsed_list:
+                                        if isinstance(item, dict) and item.get("name"):
+                                            web_cookies[str(item["name"]).strip()] = str(item.get("value", "")).strip()
+                            except json.JSONDecodeError:
+                                pass
+                        elif trimmed_cookie.startswith("{"):
+                            try:
+                                parsed_obj = json.loads(trimmed_cookie)
+                                if isinstance(parsed_obj, dict):
+                                    for k, v in parsed_obj.items():
+                                        if k and v is not None:
+                                            web_cookies[str(k).strip()] = str(v).strip()
+                            except json.JSONDecodeError:
+                                pass
+                        norm = sdk.normalize_browser_cookies(raw_cookie)
+                        norm_map = getattr(norm, "mobile_cookies", None) or {}
+                        if isinstance(norm_map, dict):
+                            web_cookies.update({str(k): str(v) for k, v in norm_map.items() if k and v})
+                        if not (web_cookies.get("sessionid") or web_cookies.get("sessionid_ss")):
+                            err_out = {
+                                "success": False,
+                                "is_ambiguous": False,
+                                "cookie_elevated": False,
+                                "error_message": "Browser cookie missing 'sessionid' for Studio Web upload",
+                            }
+                            print(json.dumps(err_out, indent=2, ensure_ascii=False))
+                            return 1
+                        sdk.client.import_cookies(web_cookies)
+                    else:
+                        if sdk.device_id:
+                            sdk.ensure_session_trust_ready(dwell_sec=0.0, send_applog=False)
+                        imp_res = sdk.convert_browser_cookies_to_mobile_session(
+                            raw_cookie,
+                            proxy_url=upload_proxy,
+                            country_code=args.country or args.region,
+                            register_device_live=args.live,
+                            execute_network=True,
+                            send_dsign=True,
+                        )
+                        cookie_elevated = bool(imp_res.is_mobile_ready)
+                        if not imp_res.success:
+                            err_out = {
+                                "success": False,
+                                "is_ambiguous": False,
+                                "cookie_elevated": False,
+                                "error_message": f"Cookie elevation failed: {imp_res.message or getattr(imp_res, 'status', 'elevation_failed')}",
+                            }
+                            print(json.dumps(err_out, indent=2, ensure_ascii=False))
+                            return 1
+            import re as _re
+
+            tag_list = (
+                [t.strip().lstrip("#") for t in _re.split(r"[,\s]+", args.tags) if t.strip().lstrip("#")]
+                if args.tags
+                else []
+            )
+            if args.live and not args.studio_web:
+                sdk.ensure_session_trust_ready(dwell_sec=0.0, send_applog=False)
+            res = sdk.upload_video(
+                video_path=args.video,
+                caption=args.caption,
+                tags=tag_list,
+                privacy=VideoPrivacy(args.privacy),
+                allow_comment=bool(getattr(args, "allow_comment", True)),
+                allow_duet=bool(getattr(args, "allow_duet", True)),
+                allow_stitch=bool(getattr(args, "allow_stitch", True)),
+                cover_tsp=float(getattr(args, "cover_tsp", 0.5)),
+                aigc_label_type=int(getattr(args, "aigc_label", 0)),
+                schedule_time=args.schedule_time,
+                sanitize_container=not args.no_sanitize,
+                reencode_audio=args.reencode_audio,
+                unique_dna=bool(getattr(args, "unique_dna", False)),
+                use_studio_web_publish=args.studio_web,
+                upload_binary_only=args.binary_only,
+                slice_size=max(0, int(args.slice_size)),
+                dry_run=not args.live,
+            )
+            out_payload = res.to_dict()
+            out_payload["cookie_elevated"] = bool(cookie_elevated or out_payload.get("cookie_elevated"))
+            snap = sdk.collected_keys_snapshot()
+            out_payload.setdefault("device_id", str(sdk.device_id or ""))
+            out_payload.setdefault("install_id", str(sdk.install_id or ""))
+            out_payload.setdefault("session_id", str(sdk.client.export_cookies().get("sessionid") or ""))
+            out_payload.setdefault("x_tt_token", str(snap.get("x_tt_token") or ""))
+            out_payload.setdefault("cmpl_token", str(snap.get("cmpl_token") or ""))
+            out_payload.setdefault("store_idc", str(snap.get("store_idc") or ""))
+            print(json.dumps(out_payload, indent=2, ensure_ascii=False))
+            return 0 if res.success else 1
+        except Exception as exc:
+            err_out = {
+                "success": False,
+                "is_ambiguous": False,
+                "cookie_elevated": cookie_elevated,
+                "error_message": f"upload-video failed: {exc}",
+            }
+            print(json.dumps(err_out, indent=2, ensure_ascii=False))
+            return 1
+    if args.cmd == "update-profile":
+        try:
+            prof_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
+            sdk = TikTokSDK.from_store(
+                region=args.region,
+                db_path=args.db,
+                device_id=args.device_id,
+                auto_register=False,
+                proxy=prof_proxy,
+            )
+            if args.live:
+                sdk.ensure_session_trust_ready(dwell_sec=0.0, send_applog=False)
+            out_payload = sdk.update_user_profile(
+                nickname=args.nickname,
+                signature=args.bio,
+                avatar_path=args.avatar,
+                dry_run=not args.live,
+            )
+            snap = sdk.collected_keys_snapshot()
+            out_payload.setdefault("device_id", str(sdk.device_id or ""))
+            out_payload.setdefault("install_id", str(sdk.install_id or ""))
+            out_payload.setdefault("session_id", str(sdk.client.export_cookies().get("sessionid") or ""))
+            out_payload.setdefault("x_tt_token", str(snap.get("x_tt_token") or ""))
+            out_payload.setdefault("cmpl_token", str(snap.get("cmpl_token") or ""))
+            out_payload.setdefault("store_idc", str(snap.get("store_idc") or ""))
+            print(json.dumps(out_payload, indent=2, ensure_ascii=False))
+            return 0 if out_payload.get("success") else 1
+        except Exception as exc:
+            err_out = {
+                "success": False,
+                "status_code": -99,
+                "message": f"update-profile failed: {exc}",
+                "captcha_required": False,
+                "rate_limited": False,
+                "nickname": "",
+                "bio": "",
+                "avatar_url": "",
+                "unique_id": "",
+            }
+            print(json.dumps(err_out, indent=2, ensure_ascii=False))
+            return 1
     return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_cli_entrypoint())
