@@ -21,6 +21,7 @@ from src.ttencrypt import unidbg_tt_encrypt
 class _MockCloudHandler(BaseHTTPRequestHandler):
     seen_paths: list[str] = []
     seen_auths: list[str] = []
+    seen_bodies: list[dict[str, object]] = []
     fail_mode: bool = False
     expired_once_old_lease: str = ""
     client_err_status: int = 0
@@ -35,6 +36,7 @@ class _MockCloudHandler(BaseHTTPRequestHandler):
         auth_val = str(self.headers.get("Authorization", ""))
         type(self).seen_paths.append(self.path)
         type(self).seen_auths.append(auth_val)
+        type(self).seen_bodies.append(body)
 
         if type(self).expired_once_old_lease and auth_val == f"Bearer {type(self).expired_once_old_lease}":
             self.send_response(401)
@@ -202,6 +204,7 @@ class RemoteMobileSignerTests(unittest.TestCase):
     def setUp(self) -> None:
         _MockCloudHandler.seen_paths.clear()
         _MockCloudHandler.seen_auths.clear()
+        _MockCloudHandler.seen_bodies.clear()
         _MockCloudHandler.fail_mode = False
         _MockCloudHandler.expired_once_old_lease = ""
         _MockCloudHandler.client_err_status = 0
@@ -424,6 +427,47 @@ class RemoteMobileSignerTests(unittest.TestCase):
         for secret in ("p@ss", "usr", "TUPB1.aa.bb", "TUPR1.cc.dd", "tuprt_secret123", "tup_live_key999"):
             self.assertNotIn(secret, msg)
         self.assertIn("http://***:***@1.2.3.4:8080", msg)
+
+    def test_guard_calls_and_envelope_omit_wire_seed_by_default(self) -> None:
+        _MockCloudHandler.seen_paths.clear()
+        _MockCloudHandler.seen_bodies.clear()
+        env = {
+            "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+            "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.tok.sig",
+            "TIKTOK_CLOUD_ALLOW_WIRE_SEED": "",
+        }
+        seed = b"super-secret-guard-seed-00000001"
+        with patch.dict(os.environ, env, clear=False):
+            REMOTE_MOBILE_SIGNER.get_ticket_guard_public_key_b64(seed)
+            REMOTE_MOBILE_SIGNER.sign_ticket_guard(
+                seed=seed,
+                ticket="tk",
+                request_path="/aweme/v1/feed/",
+                timestamp_sec=1700000000,
+            )
+            REMOTE_MOBILE_SIGNER.sign_device_guard(
+                seed=seed,
+                device_token="dt",
+                request_path="/service/2/dsign/",
+                timestamp_sec=1700000000,
+            )
+            REMOTE_MOBILE_SIGNER.sign_envelope(
+                url="https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/",
+                device_id="dev1",
+                ticket_guard={"ticket": "tk", "request_path": "/a", "private_key_seed_hex": seed.hex()},
+                device_guard={"device_token": "dt", "request_path": "/b", "private_key_seed_hex": seed.hex()},
+            )
+
+        self.assertEqual(len(_MockCloudHandler.seen_bodies), 4)
+        for idx in (0, 1, 2):
+            body = _MockCloudHandler.seen_bodies[idx]
+            self.assertNotIn("private_key_seed_hex", body)
+            self.assertTrue(str(body.get("device_id", "")).startswith("seed_"))
+        env_body = _MockCloudHandler.seen_bodies[3]
+        self.assertNotIn("private_key_seed_hex", env_body["ticket_guard"])
+        self.assertNotIn("private_key_seed_hex", env_body["device_guard"])
+        self.assertTrue(str(env_body["ticket_guard"]["device_id"]).startswith("seed_"))
+        self.assertTrue(str(env_body["device_guard"]["device_id"]).startswith("seed_"))
 
 
 if __name__ == "__main__":

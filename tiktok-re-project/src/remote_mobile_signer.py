@@ -402,21 +402,37 @@ class RemoteMobileSignerClient:
             raise RuntimeError(redact_lease_tokens(f"Cloud /ttencrypt invalid payload: {res}"))
         return base64.b64decode(str(enc_b64))
 
+    @staticmethod
+    def _guard_device_handle(seed: bytes) -> str:
+        return "seed_" + hashlib.sha256(seed).hexdigest()[:32]
+
+    @classmethod
+    def _prepare_guard_dict(cls, spec: dict[str, Any]) -> dict[str, Any]:
+        out = dict(spec)
+        if os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1":
+            return out
+        raw_seed_hex = str(out.pop("private_key_seed_hex", "") or "").strip()
+        if not str(out.get("device_id") or "").strip() and raw_seed_hex:
+            try:
+                seed_bytes = bytes.fromhex(raw_seed_hex)
+            except ValueError:
+                seed_bytes = raw_seed_hex.encode("utf-8")
+            out["device_id"] = cls._guard_device_handle(seed_bytes)
+        return out
+
     def get_ticket_guard_public_key_b64(self, seed: bytes, *, timeout: float = 10.0) -> str:
-        seed_hex = seed.hex()
         cache_key = hashlib.sha256(seed).hexdigest()
         with self._lock:
             cached = self._public_key_cache.get(cache_key)
         if cached:
             return cached
-        res = self.request_mobile(
-            "/ticket-guard",
-            {
-                "private_key_seed_hex": seed_hex,
-                "public_key_only": True,
-            },
-            timeout=timeout,
-        )
+        payload: dict[str, Any] = {
+            "device_id": self._guard_device_handle(seed),
+            "public_key_only": True,
+        }
+        if os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1":
+            payload["private_key_seed_hex"] = seed.hex()
+        res = self.request_mobile("/ticket-guard", payload, timeout=timeout)
         pk = str(res.get("public_key_b64") or "")
         if not pk:
             raise RuntimeError("Cloud /ticket-guard returned empty public_key_b64")
@@ -435,19 +451,18 @@ class RemoteMobileSignerClient:
         iteration_version: str = "0",
         timeout: float = 10.0,
     ) -> dict[str, str]:
-        res = self.request_mobile(
-            "/ticket-guard",
-            {
-                "ticket": ticket,
-                "request_path": request_path,
-                "timestamp_sec": int(timestamp_sec),
-                "ts_sign": ts_sign,
-                "iteration_version": iteration_version,
-                "private_key_seed_hex": seed.hex(),
-                "public_key_only": False,
-            },
-            timeout=timeout,
-        )
+        payload: dict[str, Any] = {
+            "device_id": self._guard_device_handle(seed),
+            "ticket": ticket,
+            "request_path": request_path,
+            "timestamp_sec": int(timestamp_sec),
+            "ts_sign": ts_sign,
+            "iteration_version": iteration_version,
+            "public_key_only": False,
+        }
+        if os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1":
+            payload["private_key_seed_hex"] = seed.hex()
+        res = self.request_mobile("/ticket-guard", payload, timeout=timeout)
         hdrs = res.get("headers")
         if not res.get("ok") or not isinstance(hdrs, dict):
             raise RuntimeError("Cloud /ticket-guard returned invalid headers")
@@ -464,19 +479,18 @@ class RemoteMobileSignerClient:
         iteration_version: str = "0",
         timeout: float = 10.0,
     ) -> dict[str, str]:
-        res = self.request_mobile(
-            "/device-guard",
-            {
-                "device_token": device_token,
-                "request_path": request_path,
-                "timestamp_sec": int(timestamp_sec),
-                "dtoken_sign": dtoken_sign,
-                "iteration_version": iteration_version,
-                "private_key_seed_hex": seed.hex(),
-                "public_key_only": False,
-            },
-            timeout=timeout,
-        )
+        payload: dict[str, Any] = {
+            "device_id": self._guard_device_handle(seed),
+            "device_token": device_token,
+            "request_path": request_path,
+            "timestamp_sec": int(timestamp_sec),
+            "dtoken_sign": dtoken_sign,
+            "iteration_version": iteration_version,
+            "public_key_only": False,
+        }
+        if os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1":
+            payload["private_key_seed_hex"] = seed.hex()
+        res = self.request_mobile("/device-guard", payload, timeout=timeout)
         hdrs = res.get("headers")
         if not res.get("ok") or not isinstance(hdrs, dict):
             raise RuntimeError("Cloud /device-guard returned invalid headers")
@@ -538,9 +552,9 @@ class RemoteMobileSignerClient:
             "sign": sign_payload,
         }
         if ticket_guard is not None:
-            req_payload["ticket_guard"] = ticket_guard
+            req_payload["ticket_guard"] = self._prepare_guard_dict(ticket_guard)
         if device_guard is not None:
-            req_payload["device_guard"] = device_guard
+            req_payload["device_guard"] = self._prepare_guard_dict(device_guard)
 
         res = self.request_mobile("/sign-envelope", req_payload, timeout=timeout)
         hdrs = res.get("headers")
