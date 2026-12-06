@@ -714,6 +714,31 @@ class RemoteMobileSignerTests(unittest.TestCase):
         self.assertIn("+0.3% audio", help_txt)
         self.assertNotIn("'option_strings'", help_txt)
 
+    def test_audit_unidbg_sandbox_delegates_to_cloud_when_enabled(self) -> None:
+        from src.sdk import TikTokSDK
+
+        long_argus = "A" * 520
+        with patch.dict(
+            os.environ,
+            {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.tok.sig",
+                "TIKTOK_REMOTE_SIGN_ONLY": "1",
+            },
+            clear=False,
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                sdk = TikTokSDK.from_store(db_path=str(Path(tmp) / "dev.sqlite"), auto_register=False)
+                with patch.object(
+                    REMOTE_MOBILE_SIGNER,
+                    "sign_http",
+                    return_value={"x-argus": long_argus, "x-gorgon": "8404cloud", "x-ladon": "l", "x-khronos": "1"},
+                ):
+                    rep = sdk.audit_unidbg_sandbox()
+                    self.assertEqual(rep.score, 100)
+                    self.assertEqual(rep.passed_checks, 10)
+                    self.assertEqual(rep.grade, "A+ (CLOUD_REMOTE_SIGNER_DELEGATED)")
+
 
 if __name__ == "__main__":
     unittest.main()
