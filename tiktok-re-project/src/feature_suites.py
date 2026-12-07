@@ -8436,8 +8436,7 @@ class TikTokVideoUploadOrchestrator:
                 "Host": info["upload_host"],
                 "Authorization": info["auth"],
                 "Content-Type": "application/octet-stream",
-                "Content-CRC32": crc_hex,
-                "Content-Disposition": 'attachment; filename="undefined"',
+                "X-Upload-Content-CRC32": crc_hex,
                 "Cookie": "",
             },
             body=poster_bytes,
@@ -8791,11 +8790,8 @@ class TikTokVideoUploadOrchestrator:
                 direct_headers: dict[str, str] = {
                     "Host": upload_host,
                     "Authorization": store_auth,
-                    "Content-CRC32": chunk0.crc32_hex,
-                    "X-Tos-Crc32": chunk0.crc32_hex,
                     "X-Upload-Content-CRC32": chunk0.crc32_hex,
                     "Content-Type": "application/octet-stream",
-                    "Content-Disposition": f'attachment; filename="{vid}.mp4"',
                     "Cookie": "",
                 }
                 tos_resp = self._dispatch_raw_request(
@@ -8890,20 +8886,16 @@ class TikTokVideoUploadOrchestrator:
                 )
 
                 def _upload_one_part(chunk: Any, transport_override: Any = None) -> tuple[int, str, ApiResponse]:
-                    end_byte = chunk.offset + len(chunk.data) - 1
                     part_headers: dict[str, str] = self._mobile_vod_headers({
                         "Host": upload_host,
                         "Authorization": store_auth,
                         "Content-Type": "application/octet-stream",
-                        "Content-CRC32": chunk.crc32_hex,
-                        "X-Tos-Crc32": chunk.crc32_hex,
                         "X-Upload-Content-CRC32": chunk.crc32_hex,
-                        "Content-Range": f"bytes {chunk.offset}-{end_byte}/{total_bytes}",
                         "Cookie": "",
                     })
                     part_url = (
                         f"{base_tos_url}?uploadid={upload_id}&part_number={chunk.part_number}"
-                        f"&phase=transfer&part_offset={chunk.offset}&crc32={chunk.crc32_hex}"
+                        f"&phase=transfer&part_offset={chunk.offset}"
                     )
                     part_resp: ApiResponse | None = None
                     last_exc: Exception | None = None

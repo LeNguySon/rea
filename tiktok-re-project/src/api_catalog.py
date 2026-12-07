@@ -82,7 +82,10 @@ _EMEA_COUNTRIES: Final[frozenset[str]] = frozenset({
     "tr", "ru", "ua", "ch", "at", "be", "cz", "ro", "ie", "pt",
 })
 _US_ENCLAVE_REGIONS: Final[frozenset[str]] = frozenset({"us", "as", "vi", "mp", "pr", "gu"})
-_US_ENCLAVE_IDCS: Final[frozenset[str]] = frozenset({"useast5", "useast8", "maliva"})
+_US_ENCLAVE_IDCS: Final[frozenset[str]] = frozenset({
+    "useast5", "useast8", "us-eastred", "useastred", "useast1a", "useast2a", "useast2b", "maliva", "va",
+})
+_US_EAST2_IDCS: Final[frozenset[str]] = frozenset({"useast2a", "useast2b"})
 _EU_IDCS: Final[frozenset[str]] = frozenset({"no1a", "ie", "eu", "alieu"})
 _APAC_IDCS: Final[frozenset[str]] = frozenset({"alisg", "sg", "my", "my2"})
 
@@ -122,6 +125,8 @@ def resolve_regional_host(region: str = "US", store_idc: str = "", host_type: st
         return HOST_EU_CLOVER_NO1A
     if idc in _APAC_IDCS:
         return HOST_APAC_ALISG
+    if idc in _US_EAST2_IDCS:
+        return HOST_AMER_USEAST2A
     if idc in _US_ENCLAVE_IDCS:
         return HOST_AMER_USEAST1A
     if reg in _APAC_COUNTRIES:
@@ -2183,12 +2188,12 @@ class TikTokVideoUploadEngine:
         date_short = date_iso[:8]
         qs = (
             f"uploadid={eff_uid}&part_number={slice_chunk.part_number}"
-            f"&phase=transfer&part_offset={slice_chunk.offset}&crc32={slice_chunk.crc32_hex}"
+            f"&phase=transfer&part_offset={slice_chunk.offset}"
         )
         canon_req = (
             f"POST\n/upload/v1/{auth.tos_key}\n{qs}\n"
-            f"host:{upload_host}\nx-amz-date:{date_iso}\nx-tos-crc32:{slice_chunk.crc32_hex}\n\n"
-            f"host;x-amz-date;x-tos-crc32\nUNSIGNED-PAYLOAD"
+            f"host:{upload_host}\nx-amz-date:{date_iso}\nx-upload-content-crc32:{slice_chunk.crc32_hex}\n\n"
+            f"host;x-amz-date;x-upload-content-crc32\nUNSIGNED-PAYLOAD"
         )
         auth_hdr = self.sign_aws4_auth(
             access_key_id=auth.access_key_id,
@@ -2196,7 +2201,7 @@ class TikTokVideoUploadEngine:
             region=auth.region,
             date_iso=date_iso,
             date_short=date_short,
-            signed_headers="host;x-amz-date;x-tos-crc32",
+            signed_headers="host;x-amz-date;x-upload-content-crc32",
             canonical_req=canon_req,
             service="tos",
         )
@@ -2208,7 +2213,6 @@ class TikTokVideoUploadEngine:
                 "Authorization": auth_hdr,
                 "X-Amz-Security-Token": auth.session_token,
                 "x-amz-date": date_iso,
-                "X-Tos-Crc32": slice_chunk.crc32_hex,
                 "X-Upload-Content-CRC32": slice_chunk.crc32_hex,
                 "Content-Type": "application/octet-stream",
             },
@@ -2289,11 +2293,13 @@ class TikTokVideoUploadEngine:
             "video_height": str(spec.video_height),
             "video_bitrate": str(spec.video_bitrate),
             "video_fps": str(spec.video_fps),
-            "video_duration_ms": str(spec.video_duration_ms),
+            "file_fps": str(spec.video_fps),
             "duration": f"{spec.video_duration_ms / 1000.0:.3f}",
+            "is_long_video": "1" if spec.video_duration_ms >= 60000 else "0",
+            "is_hard_code": "1",
+            "content_reuse_permission": "1",
             "audio_codec": spec.audio_codec,
             "is_hash_tag": str(spec.is_hash_tag),
-            "new_post_flow": spec.new_post_flow,
             "post_mode": spec.post_mode,
         }
         if spec.video_codec:
