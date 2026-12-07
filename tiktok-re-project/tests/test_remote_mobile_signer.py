@@ -171,6 +171,29 @@ class _MockCloudHandler(BaseHTTPRequestHandler):
                 },
                 "request_id": "req-env",
             }
+        elif self.path == "/v1/mobile/batch":
+            items = body.get("items") or []
+            payload = {
+                "success": True,
+                "data": {
+                    "ok": True,
+                    "items": [
+                        {
+                            "ok": True,
+                            "success": True,
+                            "result": {
+                                "x-argus": f"batch-argus-{idx}",
+                                "x-gorgon": f"8404batch{idx}",
+                                "x-ladon": f"batch-ladon-{idx}",
+                                "x-khronos": "1700000000",
+                            },
+                            "engine": it.get("mode", "fast"),
+                        }
+                        for idx, it in enumerate(items)
+                    ],
+                },
+                "request_id": "req-batch",
+            }
         elif self.path == "/v1/mobile/upload-sign":
             kind = body.get("kind")
             if kind == "tos4":
@@ -955,6 +978,49 @@ class RemoteMobileSignerTests(unittest.TestCase):
         ):
             parsed_extra = parser.parse_args(extra_args)
             self.assertEqual(parsed_extra.seed, "s42")
+
+    def test_sign_batch_chunks_items_and_handles_empty(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _MockCloudHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        _MockCloudHandler.seen_paths = []
+        _MockCloudHandler.seen_bodies = []
+        _MockCloudHandler.fail_mode = False
+        _MockCloudHandler.client_err_status = 0
+        _MockCloudHandler.error_envelope_no_data = False
+        _MockCloudHandler.expired_once_old_lease = ""
+        try:
+            env_patch = {
+                "TIKTOK_CLOUD_SIGN_URL": f"http://127.0.0.1:{server.server_port}/v1/mobile",
+                "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.test.lease",
+                "TIKTOK_CLOUD_ALLOW_HTTP": "1",
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                self.assertEqual(REMOTE_MOBILE_SIGNER.sign_batch([]), [])
+                self.assertEqual(_MockCloudHandler.seen_paths, [])
+
+                three = [
+                    {"mode": "fast", "url": f"https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?i={i}"}
+                    for i in range(3)
+                ]
+                res3 = REMOTE_MOBILE_SIGNER.sign_batch(three)
+                self.assertEqual(len(res3), 3)
+                self.assertEqual(res3[0]["x-argus"], "batch-argus-0")
+                self.assertEqual(_MockCloudHandler.seen_paths, ["/v1/mobile/batch"])
+
+                _MockCloudHandler.seen_paths = []
+                twenty_five = [
+                    {"mode": "fast", "url": f"https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?i={i}"}
+                    for i in range(25)
+                ]
+                res25 = REMOTE_MOBILE_SIGNER.sign_batch(twenty_five)
+                self.assertEqual(len(res25), 25)
+                self.assertEqual(_MockCloudHandler.seen_paths, ["/v1/mobile/batch", "/v1/mobile/batch"])
+                self.assertEqual(len(_MockCloudHandler.seen_bodies[-2]["items"]), 20)
+                self.assertEqual(len(_MockCloudHandler.seen_bodies[-1]["items"]), 5)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

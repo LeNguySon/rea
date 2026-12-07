@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import socket
 import ssl
 import sys
 import threading
@@ -143,7 +144,7 @@ def _allow_plain_http() -> bool:
 
 
 class RemoteMobileSignerClient:
-    def __init__(self, max_pool_size: int = 16) -> None:
+    def __init__(self, max_pool_size: int = 32) -> None:
         self._max_pool_size = max_pool_size
         self._pools: dict[tuple[str, str, int], queue.LifoQueue[http.client.HTTPConnection]] = {}
         self._lock = threading.Lock()
@@ -236,6 +237,13 @@ class RemoteMobileSignerClient:
                 conn = self._make_conn(scheme, host, port, timeout)
 
             try:
+                if getattr(conn, "sock", None) is None:
+                    conn.connect()
+                if getattr(conn, "sock", None) is not None:
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
                 conn.request("POST", full_path, body=body_bytes, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
@@ -597,6 +605,31 @@ class RemoteMobileSignerClient:
             "stub": str(res.get("stub") or ""),
             "headers": {str(k).lower(): str(v) for k, v in hdrs.items()},
         }
+
+    def sign_batch(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        timeout: float = 20.0,
+    ) -> list[dict[str, str]]:
+        if not items:
+            return []
+        all_results: list[dict[str, str]] = []
+        chunk_size = 20
+        for start in range(0, len(items), chunk_size):
+            chunk = items[start : start + chunk_size]
+            res = self.request_mobile("/batch", {"items": chunk}, timeout=timeout)
+            raw_items = res.get("items")
+            if not res.get("ok") or not isinstance(raw_items, list) or len(raw_items) != len(chunk):
+                raise RuntimeError(redact_lease_tokens(f"Cloud /batch invalid payload: {res}"))
+            for item_resp in raw_items:
+                if not isinstance(item_resp, dict) or not item_resp.get("ok"):
+                    raise RuntimeError(redact_lease_tokens(f"Cloud /batch item failed: {item_resp}"))
+                inner = item_resp.get("result")
+                if not isinstance(inner, dict):
+                    raise RuntimeError("Cloud /batch item missing result dict")
+                all_results.append({str(k).lower(): str(v) for k, v in inner.items()})
+        return all_results
 
     def health(self, *, timeout: float = 5.0) -> dict[str, Any]:
         endpoints = resolve_cloud_mobile_endpoints()

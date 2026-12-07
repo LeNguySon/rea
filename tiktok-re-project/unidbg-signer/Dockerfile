@@ -9,6 +9,7 @@ WORKDIR /opt/metasec
 RUN groupadd --system metasec && useradd --system --gid metasec --home-dir /opt/metasec metasec
 COPY --from=build /src/target/tiktok-metasec-encryption.jar /opt/metasec/app.jar
 RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends unzip curl \
  && rm -rf /var/lib/apt/lists/* \
  && unzip -j -o /opt/metasec/app.jar "natives/linux_64/*.so" -d /usr/lib || true \
