@@ -1022,6 +1022,77 @@ class RemoteMobileSignerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_cloud_thin_override_signatures_and_frame_sign_forwarding(self) -> None:
+        import ast
+        import importlib.util
+        import sys
+        from unittest.mock import MagicMock
+
+        repo_root = Path(__file__).resolve().parents[1]
+
+        def _top_sigs(rel_path: str) -> dict[str, tuple[list[str], list[str]]]:
+            tree = ast.parse((repo_root / rel_path).read_text(encoding="utf-8"))
+            out: dict[str, tuple[list[str], list[str]]] = {}
+            for node in tree.body:
+                if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+                    if node.args.vararg is not None or node.args.kwarg is not None:
+                        continue
+                    out[node.name] = (
+                        [a.arg for a in node.args.args],
+                        [a.arg for a in node.args.kwonlyargs],
+                    )
+            return out
+
+        for src_rel, ovr_rel in (
+            ("src/signer.py", "cloud_thin_overrides/signer_cloud.py"),
+            ("src/ttencrypt.py", "cloud_thin_overrides/ttencrypt_cloud.py"),
+        ):
+            src_sigs = _top_sigs(src_rel)
+            ovr_sigs = _top_sigs(ovr_rel)
+            for fn_name, ovr_sig in ovr_sigs.items():
+                if fn_name in src_sigs:
+                    self.assertEqual(
+                        ovr_sig,
+                        src_sigs[fn_name],
+                        f"Signature drift for {fn_name} between {src_rel} and {ovr_rel}",
+                    )
+
+        spec = importlib.util.spec_from_file_location(
+            "src._test_signer_cloud_frame",
+            str(repo_root / "cloud_thin_overrides" / "signer_cloud.py"),
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["src._test_signer_cloud_frame"] = mod
+        try:
+            spec.loader.exec_module(mod)
+            fake_rms = MagicMock()
+            fake_rms.frame_sign.return_value = {"signinfo": "si", "signvalue": "sv"}
+            with patch.object(mod, "is_cloud_mobile_signing_enabled", return_value=True), patch.object(
+                mod, "REMOTE_MOBILE_SIGNER", fake_rms
+            ):
+                prof = {"device_type": "SM-S928B", "deviceId": "7412"}
+                res = mod.frame_sign(
+                    "payload-1",
+                    mode=2,
+                    device_id="7412",
+                    iid="9988",
+                    device_profile=prof,
+                    timeout=7.5,
+                )
+            self.assertEqual(res, {"signinfo": "si", "signvalue": "sv"})
+            fake_rms.frame_sign.assert_called_once_with(
+                "payload-1",
+                mode=2,
+                device_id="7412",
+                iid="9988",
+                device_profile=prof,
+                timeout=7.5,
+            )
+        finally:
+            sys.modules.pop("src._test_signer_cloud_frame", None)
+
 
 if __name__ == "__main__":
     unittest.main()

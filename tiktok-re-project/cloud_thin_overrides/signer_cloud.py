@@ -100,10 +100,20 @@ def frame_sign(
     sign_server: str | None = None,
     timeout: float = 10.0,
     *,
+    device_id: str = "",
+    iid: str = "",
+    device_profile: dict[str, Any] | None = None,
     fallback_python: bool = True,
 ) -> dict[str, str]:
     _require_cloud_mobile_signing()
-    return REMOTE_MOBILE_SIGNER.frame_sign(data, mode=mode, timeout=timeout)
+    return REMOTE_MOBILE_SIGNER.frame_sign(
+        data,
+        mode=mode,
+        device_id=device_id,
+        iid=iid,
+        device_profile=device_profile,
+        timeout=timeout,
+    )
 
 
 def sign_request(
