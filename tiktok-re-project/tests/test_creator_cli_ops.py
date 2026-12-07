@@ -1,0 +1,814 @@
+from __future__ import annotations
+
+import argparse
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from src.creator_cli_ops import (
+    build_full_creator_stats,
+    fetch_creator_notices,
+    fetch_remote_creator_videos,
+    fetch_violations_and_health,
+    submit_video_appeal_cli,
+)
+from src.legacy_cli_compat import dispatch_legacy_cli_command, register_legacy_cli_subparsers
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    register_legacy_cli_subparsers(sub)
+    return parser
+
+
+class _FakeClient:
+    def export_cookies(self) -> dict[str, str]:
+        return {"uid_tt": "100998877"}
+
+
+class _FakeSdk:
+    def __init__(self) -> None:
+        self.device_id = "7123456789012345678"
+        self.profile = SimpleNamespace(region="US")
+        self.client = _FakeClient()
+        self.studio_analytics_suite = SimpleNamespace(
+            fetch_studio_overview_insights=lambda **_kw: {
+                "follower_num_history": [{"value": 12450}],
+                "vv_history": [{"date": 1795651200, "value": 150000}],
+                "like_history": [{"value": 8400}],
+            },
+            fetch_studio_hash_count=lambda: {"total_videos": 42, "total_likes": 9900},
+            fetch_publish_settings=lambda: {"enable_auto_post_check": True},
+            fetch_studio_manage_items=lambda **_kw: {
+                "status_code": 200,
+                "views_month": 150000,
+                "items": [
+                    {
+                        "item_id": "739900112233",
+                        "desc": "Video test #fyp",
+                        "video": {"duration": 68000},
+                        "visibility_type": 0,
+                        "statistics": {
+                            "play_count": 21000,
+                            "digg_count": 1200,
+                            "comment_count": 35,
+                            "share_count": 12,
+                            "collect_count": 19,
+                        },
+                        "create_time": 1795600000,
+                        "finish_rate": 24.5,
+                        "status": 140,
+                    }
+                ],
+            },
+            fetch_video_deep_analytics=lambda aweme_id, **_kw: {
+                "aweme_id": aweme_id,
+                "search_terms": [{"keyword": "tutorial", "percentage": 42}],
+                "traffic_sources": {"for_you": 81.2, "search": 14.5},
+                "shadowban_eval": {"shadowban_status": "safe", "for_you_pct": 81.2},
+                "retention": {"finish_rate": 24.5},
+            },
+        )
+        self.payout_wallet_suite = SimpleNamespace(
+            fetch_payout_wallet_status=lambda **_kw: SimpleNamespace(
+                paypal_status="BOUND",
+                paypal_status_vi="Đã liên kết",
+                state_kyc="VERIFIED",
+                balance_currency="USD",
+                currency="USD",
+                minimum_pay=10.0,
+                balance=84.50,
+            )
+        )
+        self.advanced_video_manager = SimpleNamespace(
+            modify_visibility=lambda _id, _priv: SimpleNamespace(
+                status_code=200, json_data={"status_code": 0}
+            ),
+            delete_video=lambda _id: SimpleNamespace(
+                status_code=200, json_data={"status_code": 0}
+            ),
+            submit_audit_appeal=lambda _id, _text: SimpleNamespace(
+                status_code=200, json_data={"status_code": 0}
+            ),
+        )
+        self.creator_reapply_engine = SimpleNamespace(
+            query_appeal_status=lambda **_kw: SimpleNamespace(
+                ticket_id="tkt-1",
+                status="appeal_pending",
+                can_appeal=False,
+                reason="Under review",
+            )
+        )
+
+    def call_catalog(self, name: str, **_kw):
+        mapping = {
+            "user_profile_self": {
+                "user": {"follower_count": 12450, "total_favorited": 9900, "aweme_count": 42}
+            },
+            "creator_m10n_balance_details": {
+                "other_income_balance": {"units": 70, "nanos": 0},
+                "tt_shop_balance": {"units": 14, "nanos": 500000000},
+                "daily_estimated_income": [
+                    {"time": 1795651200, "money": {"units": 12, "nanos": 400000000}},
+                    {"time": 1795737600, "money": {"units": 9, "nanos": 100000000}},
+                ],
+                "qualified_views_count": 88000,
+                "avg_rpm_usd": 1.05,
+            },
+            "creator_m10n_reward_analytics": {"avg_rpm_usd": 1.05, "qualified_views_count": 88000},
+            "creator_m10n_all_programs": {
+                "active_m10n_programs": [
+                    {"m10n_project": 9, "name": "Creator Rewards Program", "requirements_met": 3, "total_requirements": 3}
+                ],
+                "eligible_to_apply_m10n_programs": [],
+                "ineligible_to_apply_m10n_programs": [],
+            },
+            "creator_monetization_reapply_eligibility": {
+                "is_cool_off_passed": True,
+                "remaining_cool_off_days": 0,
+                "followers_count": 12450,
+                "views_last_30d": 150000,
+                "active_strikes_count": 0,
+                "can_reapply": True,
+            },
+            "web_moderation_penalties": {"account_penalties": [], "posts_with_penalties": []},
+            "violation_list_v1": {
+                "violation_infos": [
+                    {
+                        "aweme_id": "739900112233",
+                        "violation_id": "v-01",
+                        "violation_type": "unoriginal_content",
+                        "reason_description": "Unoriginal clip",
+                        "disqualified_timestamp": 1795651200,
+                        "appeal_status": "NOT_SUBMITTED",
+                    }
+                ]
+            },
+            "creator_monetization_violation_detail": {
+                "aweme_id": "739900112233",
+                "violation_id": "v-01",
+                "matched_start_sec": 12.0,
+                "matched_end_sec": 28.0,
+                "similarity_score": 0.84,
+                "attempts_remaining": 1,
+                "can_appeal": True,
+            },
+            "notice_count": {"unread_all": 2, "unread_comment": 1, "unread_mention": 1},
+            "notice_multi": {
+                "notices": [
+                    {
+                        "nid": "n-1",
+                        "type": "policy",
+                        "title": "Thông báo vi phạm",
+                        "content": "Video #739900112233 bị loại khỏi Quỹ Thưởng",
+                        "aweme_id": "739900112233",
+                        "has_read": False,
+                        "create_time": 1795651200,
+                    }
+                ]
+            },
+            "creator_monetization_appeal": {"status_code": 0, "status_msg": "ok"},
+            "creator_monetization_appeal_status": {"appeal_status": "under_review", "ticket_id": "tkt-99"},
+        }
+        return SimpleNamespace(status_code=200, json_data=mapping.get(name, {}), error="")
+
+
+def test_creator_cli_ops_aggregates_stats_videos_violations_notices_and_appeal(tmp_path: Path) -> None:
+    sdk = _FakeSdk()
+    stats = build_full_creator_stats(sdk, account_id="100998877")  # type: ignore[arg-type]
+    assert stats["monetization"]["earned_cents"] == 2150
+    assert stats["monetization"]["balance_cents"] == 8450
+    assert stats["monetization"]["base_reward_cents"] == 7000
+    assert stats["monetization"]["extra_reward_cents"] == 1450
+    assert len(stats["monetization"]["daily_earnings"]) == 2
+    assert stats["monetization"]["rewards_status"] == "active"
+    assert stats["analytics"]["total_videos"] == 42
+    assert stats["analytics"]["total_views"] == 150000
+
+    parser = _build_parser()
+    parsed_stats = parser.parse_args(
+        ["tiktok-creator", "stats", "--proxy-url", "http://127.0.0.1:8080", "--country", "US", "--json"]
+    )
+    assert parsed_stats.proxy_url == "http://127.0.0.1:8080"
+    assert parsed_stats.country == "US"
+
+    videos = fetch_remote_creator_videos(sdk)  # type: ignore[arg-type]
+    assert videos["item_count"] == 1
+    assert videos["items"][0]["aweme_id"] == "739900112233"
+    assert videos["items"][0]["violation_status"] == "NOT_SUBMITTED"
+
+    viols = fetch_violations_and_health(sdk)  # type: ignore[arg-type]
+    assert viols["violation_count"] == 1
+    assert viols["violations"][0]["similarity_pct"] == 84.0
+
+    notices = fetch_creator_notices(sdk)  # type: ignore[arg-type]
+    assert notices["unread_all"] == 2
+    assert notices["notices"][0]["notice_id"] == "n-1"
+
+    appeal = submit_video_appeal_cli(sdk, aweme_id="739900112233", violation_id="v-01")  # type: ignore[arg-type]
+    assert appeal["ok"] is True
+
+    note_file = tmp_path / "appeal_note.txt"
+    note_file.write_text("Quay dung nguyen tac 100%", encoding="utf-8")
+    buf = io.StringIO()
+    with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk), redirect_stdout(buf):
+        rc = dispatch_legacy_cli_command(
+            parser.parse_args(
+                [
+                    "tiktok-creator",
+                    "appeal-video",
+                    "--aweme-id",
+                    "739900112233",
+                    "--violation-id",
+                    "v-01",
+                    "--note-file",
+                    str(note_file),
+                    "--json",
+                ]
+            )
+        )
+    assert rc == 0
+    assert json.loads(buf.getvalue())["status"] == "submitted"
+
+
+def test_parent_db_preserved_across_creator_subcommands_and_proxy_file_supported() -> None:
+    root = argparse.ArgumentParser()
+    root.add_argument("--db", default="default.db")
+    root.add_argument("--region", default="US")
+    root.add_argument("--device-id", default=None)
+    sub = root.add_subparsers(dest="cmd", required=True)
+    register_legacy_cli_subparsers(sub)
+
+    for tail in (
+        ["tiktok-creator", "stats", "--json"],
+        ["tiktok-creator", "scan-penalty", "--proxy-file", "p.txt", "--json"],
+        ["tiktok-creator", "strikes", "--proxy-file", "p.txt", "--json"],
+        ["tiktok-creator", "videos", "--proxy-file", "p.txt", "--country", "MX", "--json"],
+        ["tiktok-creator", "violations", "--proxy-file", "p.txt", "--json"],
+        ["tiktok-creator", "notices", "--proxy-file", "p.txt", "--json"],
+        ["tiktok-creator", "video-insights", "--aweme-id", "768", "--proxy-file", "p.txt", "--json"],
+        ["tiktok-creator", "diagnose", "--proxy-file", "p.txt", "--json"],
+        ["tiktok-creator", "reapply", "--yes", "--proxy-file", "p.txt", "--json"],
+    ):
+        args = root.parse_args(["--db", "C:/shards/shard_12.sqlite", "--region", "MX", "--device-id", "7494", *tail])
+        assert args.db == "C:/shards/shard_12.sqlite"
+
+
+def test_studio_views_month_and_top_level_string_video_metrics_are_extracted() -> None:
+    class _TopLevelStudioSdk:
+        device_id = "7494694962707960332"
+        profile = SimpleNamespace(region="MX", language="en")
+        client = _FakeClient()
+        payout_wallet_suite = SimpleNamespace(
+            fetch_payout_wallet_status=lambda include_pipo_details=False: SimpleNamespace(
+                paypal_status="UNBOUND",
+                paypal_status_vi="Chưa liên kết",
+                state_kyc="No",
+                balance_currency="GBP",
+                currency="GBP",
+                minimum_pay=10.0,
+                balance=0.0,
+            )
+        )
+        studio_analytics_suite = SimpleNamespace(
+            fetch_studio_overview_insights=lambda date_range="DATA_DATE_RANGE_30D", tz_offset=0: {
+                "views_month": 299104,
+                "retention_stats": {"total_new": 270736, "total_returning": 7344},
+            },
+            fetch_studio_hash_count=lambda: {"total_videos": 49, "total_likes": 85998},
+            fetch_publish_settings=lambda: {"status_code": 200},
+            fetch_studio_manage_items=lambda cursor=0, size=50: {
+                "status_code": 200,
+                "item_count": 2,
+                "views_month": 299104,
+                "items": [
+                    {
+                        "item_id": "7684853491164138774",
+                        "desc": "007-05",
+                        "duration": 106734,
+                        "play_count": "1484",
+                        "like_count": "15",
+                        "comment_count": "40",
+                        "share_count": "3",
+                        "favorite_count": "7",
+                        "visibility": 1,
+                        "status": 102,
+                        "in_review": False,
+                        "create_time": "1789269430",
+                    }
+                ],
+            },
+        )
+
+        @staticmethod
+        def call_catalog(name: str, *, params=None, payload=None):
+            mapping = {
+                "user_profile_self": {"user": {"follower_count": 6317}},
+                "creator_m10n_all_programs": {},
+            }
+            return SimpleNamespace(status_code=200, json_data=mapping.get(name, {}), error="")
+
+    sdk = _TopLevelStudioSdk()
+    stats = build_full_creator_stats(sdk, account_id="sandra.jones1169")  # type: ignore[arg-type]
+    assert stats["analytics"]["followers"] == 6317
+    assert stats["analytics"]["views_30d"] == 299104
+    assert stats["analytics"]["total_views"] == 299104
+    assert stats["monetization"]["eligibility"]["views_30d"] == 299104
+
+    videos = fetch_remote_creator_videos(sdk)  # type: ignore[arg-type]
+    item = videos["items"][0]
+    assert item["views"] == 1484
+    assert item["likes"] == 15
+    assert item["comments"] == 40
+    assert item["shares"] == 3
+    assert item["saves"] == 7
+    assert item["duration_sec"] == 106
+    assert item["privacy"] == "public"
+    assert item["crp_eligible"] is True
+
+
+def test_studio_web_user_origin_m10n_center_settings_and_camel_case_posts_with_penalties() -> None:
+    calls: list[tuple[str, dict[str, str] | None]] = []
+
+    class _GbViaMxSdk:
+        device_id = "7463176801845829569"
+        profile = SimpleNamespace(region="MX", language="es")
+        client = _FakeClient()
+        payout_wallet_suite = SimpleNamespace(
+            fetch_payout_wallet_status=lambda include_pipo_details=False: SimpleNamespace(
+                paypal_status="UNBOUND",
+                paypal_status_vi="Chưa liên kết",
+                state_kyc="No",
+                balance_currency="",
+                currency="USD",
+                minimum_pay=10.0,
+                balance=0.0,
+            )
+        )
+        studio_analytics_suite = SimpleNamespace(
+            fetch_studio_overview_insights=lambda date_range="DATA_DATE_RANGE_30D", tz_offset=0: {"views_month": 299104},
+            fetch_studio_hash_count=lambda: {"total_videos": 49, "total_likes": 86018},
+            fetch_publish_settings=lambda: {"status_code": 200},
+            fetch_studio_manage_items=lambda cursor=0, size=50: {
+                "status_code": 200,
+                "item_count": 1,
+                "views_month": 299104,
+                "has_more": True,
+                "next_cursor": 50,
+                "items": [
+                    {
+                        "item_id": "7708766743874899223",
+                        "desc": "613",
+                        "duration": 68000,
+                        "play_count": "202",
+                        "like_count": "3",
+                        "comment_count": "0",
+                        "share_count": "0",
+                        "favorite_count": "0",
+                        "visibility": 1,
+                        "status": 102,
+                        "in_review": False,
+                        "create_time": "1789269430",
+                    }
+                ],
+            },
+        )
+
+        @staticmethod
+        def call_catalog(name: str, *, params=None, payload=None):
+            calls.append((name, params))
+            mapping = {
+                "studio_web_user": {
+                    "statusCode": 0,
+                    "userBaseInfo": {
+                        "UserProfile": {
+                            "UserBase": {
+                                "Region": {"Region": "MX", "RegistrationCountry": "gb", "SystemRegion": "MX"},
+                                "NickName": "Sandra Jones",
+                                "Signature": "",
+                            }
+                        }
+                    },
+                },
+                "user_profile_self": {"user": {"follower_count": 6319, "total_favorited": 86018, "aweme_count": 49}},
+                "creator_m10n_reward_analytics": {
+                    "status_code": 0,
+                    "thirty_d_income": {"units": 42, "nanos": 500_000_000, "formatted_no_symbol": "42.50"},
+                    "rpm": {"units": 0, "nanos": 880_000_000},
+                    "selected_currency": {"code": "GBP"},
+                },
+                "creator_m10n_settings": {"status_code": 0, "date_reapply": "2026-12-20", "selected_currency": {"code": "GBP"}},
+                "creator_m10n_all_programs": {},
+                "web_moderation_penalties": {
+                    "BaseResp": {"StatusCode": 0, "StatusMessage": ""},
+                    "account_penalties": [],
+                    "posts_with_penalties": [
+                        {
+                            "itemId": "7708766743874899223",
+                            "post_metadata": {"create_time": "11/16/2026 01:52 PM", "title": "613"},
+                        },
+                        {
+                            "itemId": "7696319899324534038",
+                            "post_metadata": {"create_time": "10/14/2026 12:52 AM", "title": ""},
+                        },
+                    ],
+                },
+            }
+            return SimpleNamespace(status_code=200, json_data=mapping.get(name, {}), error="")
+
+    sdk = _GbViaMxSdk()
+    stats = build_full_creator_stats(sdk, account_id="sandra.jones1169")  # type: ignore[arg-type]
+    assert stats["analytics"]["account_country"] == "GB"
+    assert stats["monetization"]["account_country"] == "GB"
+    assert stats["monetization"]["earned_cents"] == 4250
+    assert stats["monetization"]["rpm_micros"] == 880_000
+    assert stats["monetization"]["currency"] == "GBP"
+    assert stats["monetization"]["eligibility"]["reapply_available_date"] == "2026-12-20"
+    assert any(n == "creator_m10n_all_programs" and (p or {}).get("region") == "GB" for n, p in calls)
+
+    health = fetch_violations_and_health(sdk, account_id="sandra.jones1169")  # type: ignore[arg-type]
+    assert health["violation_count"] == 2
+    assert [v["aweme_id"] for v in health["violations"]] == ["7708766743874899223", "7696319899324534038"]
+    assert health["violations"][0]["disqualified_ts"] > 0
+    assert "613" in health["violations"][0]["reason"]
+
+    videos = fetch_remote_creator_videos(sdk)  # type: ignore[arg-type]
+    assert videos["items"][0]["crp_eligible"] is False
+    assert videos["items"][0]["violation_status"] == "can_appeal"
+    assert videos["has_more"] is True
+    assert videos["next_cursor"] == 50
+
+
+def test_multilingual_fyf_daily_views_audience_intel_and_penalty_transparency_enrichment() -> None:
+    from src.feature_suites import (
+        evaluate_fyf_shadowban_from_traffic,
+        parse_studio_insights_overview,
+    )
+
+    parsed_ov = parse_studio_insights_overview(
+        {
+            "analytics_overview_views": {
+                "list": {
+                    "value": [
+                        {"message": {"timestamp": 1795219200}, "value": 22301},
+                        {"message": {"timestamp": 1795305600}, "value": 35218},
+                    ]
+                }
+            },
+            "analytics_overview_traffic_source": {
+                "list": [{"key": "Para ti", "value": "99.8"}, {"key": "Buscar", "value": "0.2"}]
+            },
+        }
+    )
+    assert parsed_ov["views_month"] == 57519
+    assert len(parsed_ov["vv_history"]) == 2
+    assert parsed_ov["vv_history"][0]["timestamp"] == 1795219200
+    assert parsed_ov["shadowban_status"] == "safe"
+    assert parsed_ov["for_you_pct"] == 99.8
+
+    vi_fyf = evaluate_fyf_shadowban_from_traffic({"dành cho bạn": 88.5, "khác": 11.5})
+    assert vi_fyf["shadowban_status"] == "safe"
+    assert vi_fyf["for_you_pct"] == 88.5
+
+    called_catalogs: list[str] = []
+    called_urls: list[str] = []
+
+    class _FullInsightClient(_FakeClient):
+        @staticmethod
+        def execute(req):
+            path = str(req.get("path") or req.get("url") or "")
+            called_urls.append(path)
+            if "gettransparencypagecontent" in path:
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "BaseResp": {"StatusCode": 0},
+                        "showAppealBtn": True,
+                        "appealDetails": [{"penaltyID": "pen-881", "penaltySource": 1}],
+                        "transparencyDetailPageContent": "Unoriginal or low-quality content flagged",
+                    },
+                )
+            if "getPenaltyDetails" in path:
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "status_code": 0,
+                        "appeal_status": 0,
+                        "penalties": [
+                            {
+                                "penalty_reason_info_list": [
+                                    {"title": "Originality Issue", "content": "Not eligible for For You feed"}
+                                ]
+                            }
+                        ],
+                    },
+                )
+            return SimpleNamespace(status_code=200, json_data={})
+
+    class _RichStudioSdk:
+        device_id = "7463176801845829569"
+        profile = SimpleNamespace(region="MX", language="es")
+        client = _FullInsightClient()
+        payout_wallet_suite = SimpleNamespace(
+            fetch_payout_wallet_status=lambda include_pipo_details=False: SimpleNamespace(
+                paypal_status="UNBOUND",
+                paypal_status_vi="Chưa liên kết",
+                state_kyc="No",
+                balance_currency="GBP",
+                currency="GBP",
+                minimum_pay=10.0,
+                balance=0.0,
+            )
+        )
+        studio_analytics_suite = SimpleNamespace(
+            fetch_studio_overview_insights=lambda date_range="DATA_DATE_RANGE_30D", tz_offset=0: (
+                {"views_month": 299104, "retention_stats": {"total_new": 270736, "total_returning": 7344, "returning_ratio": 2.6}}
+                if date_range == "DATA_DATE_RANGE_30D"
+                else {
+                    "views_month": 321405,
+                    "vv_history": [
+                        {"timestamp": 1795219200, "value": 22301},
+                        {"timestamp": 1795305600, "value": 35218},
+                    ],
+                    "optimal_hour": 17,
+                    "optimal_posting_hours": {"peak_hour": 17, "peak_window": "16:00 - 18:00", "peak_users": 72456},
+                    "traffic_sources": {"para ti": 99.8, "buscar": 0.2},
+                    "retention_stats": {"total_new": 270736, "total_returning": 7344, "returning_ratio": 2.6},
+                }
+            ),
+            fetch_studio_hash_count=lambda: {"total_videos": 49, "total_likes": 86068},
+            fetch_publish_settings=lambda: {"status_code": 200},
+            fetch_audience_intelligence=lambda tz_offset=0: {
+                "demographics": {
+                    "follower_countries": [
+                        {"country": "VE", "percentage": 11.1},
+                        {"country": "MX", "percentage": 10.4},
+                    ]
+                },
+                "optimal_hours": {"peak_hour": 17, "peak_window": "16:00 - 18:00", "peak_users": 72456},
+            },
+        )
+
+        @staticmethod
+        def prepare_api_request(method: str, path: str, *, host=None, params=None):
+            return {"method": method, "path": path, "host": host, "params": params}
+
+        @staticmethod
+        def call_catalog(name: str, *, params=None, payload=None):
+            called_catalogs.append(name)
+            mapping = {
+                "studio_web_user": {
+                    "statusCode": 0,
+                    "userBaseInfo": {"UserProfile": {"UserBase": {"Region": {"RegistrationCountry": "gb"}}}},
+                },
+                "user_profile_self": {"user": {"follower_count": 6322, "total_favorited": 86068, "aweme_count": 49}},
+                "creator_m10n_all_programs": {
+                    "ineligible_to_apply_m10n_programs": [
+                        {
+                            "name": "Creator Rewards Program",
+                            "m10n_project": 9,
+                            "requirements_met": 3,
+                            "total_requirements": 4,
+                            "access_restriction_info": {"is_access_restricted": False},
+                        }
+                    ]
+                },
+                "creator_m10n_settings": {"status_code": 0, "date_reapply": "2026-12-20"},
+                "web_moderation_penalties": {
+                    "BaseResp": {"StatusCode": 0},
+                    "account_penalties": [],
+                    "posts_with_penalties": [
+                        {"itemId": "7708766743874899223", "post_metadata": {"create_time": "11/16/2026 01:52 PM", "title": "613"}}
+                    ],
+                },
+                "violation_list_v1": {"violation_infos": []},
+            }
+            return SimpleNamespace(status_code=200, json_data=mapping.get(name, {}), error="")
+
+    sdk = _RichStudioSdk()
+    stats = build_full_creator_stats(sdk, account_id="sandra.jones1169")  # type: ignore[arg-type]
+    assert "creator_monetization_violations" not in called_catalogs
+    assert "creator_monetization_reapply_eligibility" not in called_catalogs
+    assert len(stats["analytics"]["daily_views"]) == 2
+    assert stats["analytics"]["daily_views"][0]["day_epoch"] == 1795219200
+    assert stats["analytics"]["daily_views"][0]["value"] == 22301
+    assert stats["analytics"]["optimal_hour"] == 17
+    assert stats["analytics"]["optimal_posting_hours"]["peak_window"] == "16:00 - 18:00"
+    assert stats["analytics"]["retention_stats"]["total_new"] == 270736
+    assert stats["analytics"]["audience_intelligence"]["demographics"]["follower_countries"][0]["country"] == "VE"
+    v0 = stats["health"]["violations"][0]
+    assert v0["violation_id"] == "pen-881"
+    assert v0["can_appeal"] is True
+    assert "Originality Issue" in v0["reason"]
+    assert any("gettransparencypagecontent" in u for u in called_urls)
+
+
+def test_tiktok_interact_like_comment_follow_proxy_dry_run_and_status_checks() -> None:
+    parser = _build_parser()
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    class _InteractFakeSdk:
+        _uid_to_sec_uid: dict[str, str] = {}
+
+        def prepare_like_video(self, aweme_id: str, *, digg_type: int = 1):
+            calls.append(("prepare_like", {"aweme_id": aweme_id, "digg_type": str(digg_type)}))
+            return {"url": f"https://api.tiktokv.com/aweme/v1/commit/item/digg/?aweme_id={aweme_id}"}
+
+        def prepare_post_comment(self, aweme_id: str, text: str, *, reply_id: str = ""):
+            calls.append(("prepare_comment", {"aweme_id": aweme_id, "text": text, "reply_id": reply_id}))
+            return {"url": "https://api.tiktokv.com/aweme/v1/comment/publish/"}
+
+        def prepare_follow_user(self, *, user_id: str = "", sec_user_id: str = "", follow_type: int = 1, enter_from: str = ""):
+            calls.append(("prepare_follow", {"user_id": user_id, "sec_user_id": sec_user_id, "enter_from": enter_from}))
+            return {"url": "https://api.tiktokv.com/aweme/v1/commit/follow/user/"}
+
+        def call_web_mirror(self, name: str, *, params=None):
+            calls.append(("web_mirror", dict(params or {})))
+            return SimpleNamespace(
+                status_code=200,
+                json_data={"user": {"uid": "7112233445566778899", "sec_uid": "MS4wLjAB_resolved"}},
+            )
+
+        def follow_user(self, *, user_id: str = "", sec_user_id: str = "", follow_type: int = 1, enter_from: str = ""):
+            calls.append(("live_follow", {"user_id": user_id, "sec_user_id": sec_user_id, "follow_type": str(follow_type)}))
+            return SimpleNamespace(status_code=200, json_data={"status_code": 0, "follow_status": 1})
+
+        def like_video(self, aweme_id: str, *, digg_type: int = 1):
+            calls.append(("live_like", {"aweme_id": aweme_id}))
+            return SimpleNamespace(status_code=200, json_data={"status_code": 8, "status_msg": "login expired"})
+
+    fake_sdk = _InteractFakeSdk()
+    with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=fake_sdk):
+        buf = io.StringIO()
+        args = parser.parse_args([
+            "tiktok-interact",
+            "like",
+            "--aweme-id",
+            "https://www.tiktok.com/@creator/video/7400123456789012345",
+            "--proxy-file",
+            "p.tmp",
+            "--dry-run",
+            "--json",
+        ])
+        with redirect_stdout(buf):
+            rc = dispatch_legacy_cli_command(args)
+        assert rc == 0
+        out_like = json.loads(buf.getvalue())
+        assert out_like["success"] is True
+        assert out_like["dry_run"] is True
+        assert out_like["aweme_id"] == "7400123456789012345"
+
+        buf_empty = io.StringIO()
+        args_empty = parser.parse_args([
+            "tiktok-interact",
+            "comment",
+            "--aweme-id",
+            "7400123456789012345",
+            "--text",
+            "   ",
+            "--dry-run",
+            "--json",
+        ])
+        with redirect_stdout(buf_empty):
+            rc_empty = dispatch_legacy_cli_command(args_empty)
+        assert rc_empty == 1
+        assert json.loads(buf_empty.getvalue())["success"] is False
+
+        buf_fol = io.StringIO()
+        args_fol = parser.parse_args([
+            "tiktok-interact",
+            "follow",
+            "--target",
+            "https://www.tiktok.com/@demo_creator",
+            "--json",
+        ])
+        with redirect_stdout(buf_fol):
+            rc_fol = dispatch_legacy_cli_command(args_fol)
+        assert rc_fol == 0
+        assert json.loads(buf_fol.getvalue())["success"] is True
+        assert ("live_follow", {"user_id": "7112233445566778899", "sec_user_id": "MS4wLjAB_resolved", "follow_type": "1"}) in calls
+
+        buf_fail = io.StringIO()
+        args_fail = parser.parse_args([
+            "tiktok-interact",
+            "like",
+            "--aweme-id",
+            "7400123456789012345",
+            "--json",
+        ])
+        with redirect_stdout(buf_fail):
+            rc_fail = dispatch_legacy_cli_command(args_fail)
+        assert rc_fail == 1
+        fail_payload = json.loads(buf_fail.getvalue())
+        assert fail_payload["success"] is False
+        assert "login expired" in fail_payload["error_message"]
+
+
+def test_build_full_creator_stats_marks_unavailable_when_all_core_endpoints_fail() -> None:
+    class _DeadAnalytics:
+        def fetch_studio_overview_insights(self, **_kw):
+            raise RuntimeError("session expired")
+
+        def fetch_audience_intelligence(self, **_kw):
+            raise RuntimeError("session expired")
+
+        def fetch_studio_hash_count(self):
+            raise RuntimeError("session expired")
+
+        def fetch_publish_settings(self):
+            raise RuntimeError("session expired")
+
+    class _DeadWallet:
+        def fetch_payout_wallet_status(self, **_kw):
+            raise RuntimeError("session expired")
+
+    class _DeadSdk:
+        def __init__(self) -> None:
+            self.device_id = "7123456789012345678"
+            self.profile = SimpleNamespace(region="US")
+            self.client = _FakeClient()
+            self.studio_analytics_suite = _DeadAnalytics()
+            self.payout_wallet_suite = _DeadWallet()
+
+        def call_catalog(self, _name: str, **_kw):
+            return SimpleNamespace(status_code=401, json_data={}, error="HTTP 401")
+
+    stats = build_full_creator_stats(_DeadSdk(), account_id="dead_acc")  # type: ignore[arg-type]
+    assert stats["analytics"]["available"] is False
+    assert stats["analytics"].get("error")
+    assert stats["monetization"]["available"] is False
+    assert stats["health"]["available"] is False
+
+
+def test_violation_source_follows_the_violation_type_and_unknown_types_keep_tiktoks_name() -> None:
+    from src.api_catalog import TikTokCreatorMonetizationSuite
+    from src.creator_cli_ops import violation_source_kind, violation_type_label
+
+    records = TikTokCreatorMonetizationSuite.parse_violations_list(
+        {
+            "violation_infos": [
+                {"aweme_id": "1", "violation_id": "a", "violation_type": "unoriginal_content"},
+                {"aweme_id": "2", "violation_id": "b", "violation_type": "community_guideline"},
+                {"aweme_id": "3", "violation_id": "c", "violation_type": "Copyright_Infringement"},
+                {"aweme_id": "4", "violation_id": "d"},
+            ]
+        }
+    )
+    labels = [violation_type_label(r) for r in records]
+    assert labels == ["unoriginal_content", "community_guideline", "copyright_infringement", "other"]
+    assert [violation_source_kind(label) for label in labels] == ["crp", "community", "community", "community"]
+    assert violation_source_kind("under_one_minute") == "crp"
+    assert violation_source_kind("qr_code_or_watermark") == "crp"
+
+
+def test_reward_analytics_total_income_is_kept_apart_from_the_30_day_income() -> None:
+    from src.feature_suites import parse_m10n_center_payload
+
+    both = parse_m10n_center_payload(
+        "https://x/tiktok/v1/creator/m10n_center/reward_analytics",
+        {"status_code": 0, "thirty_d_income": "12.50", "total_income": "480.25", "rpm": "0.9"},
+    )
+    assert both["money_earned"] == 12.5
+    assert both["earned_period"] == "30d"
+    assert both["total_income"] == 480.25
+
+    only_30d = parse_m10n_center_payload(
+        "https://x/tiktok/v1/creator/m10n_center/reward_analytics",
+        {"status_code": 0, "thirty_d_income": "3.00"},
+    )
+    assert "total_income" not in only_30d
+
+
+def test_fetch_violations_and_health_cloud_thin_uses_mobile_endpoints_without_web_signing() -> None:
+    import os
+
+    seen_calls: list[str] = []
+
+    class _CloudThinSdk:
+        def __init__(self) -> None:
+            self.device_id = "7123456789012345678"
+            self.profile = SimpleNamespace(region="MX")
+            self.client = _FakeClient()
+
+        def call_catalog(self, name: str, **_kw):
+            seen_calls.append(name)
+            if name == "web_moderation_penalties":
+                raise PermissionError("Web signing runs in GoLogin Orbita 139 browser.")
+            if name in ("violation_list_v1", "creator_monetization_violations"):
+                return SimpleNamespace(status_code=200, json_data={"status_code": 0, "violation_list": []}, error="")
+            return SimpleNamespace(status_code=200, json_data={"status_code": 0}, error="")
+
+    with patch.dict(os.environ, {"TIKTOK_REMOTE_SIGN_ONLY": "1"}, clear=False):
+        res = fetch_violations_and_health(_CloudThinSdk())  # type: ignore[arg-type]
+
+    assert "web_moderation_penalties" not in seen_calls
+    assert "violation_list_v1" in seen_calls
+    assert "creator_monetization_violations" in seen_calls
+    assert res["available"] is True
+    assert res["violations_complete"] is True
+    assert res["message"] == ""
+    assert res["violation_count"] == 0

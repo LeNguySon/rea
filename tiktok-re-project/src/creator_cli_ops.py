@@ -1,0 +1,1078 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+from typing import TYPE_CHECKING, Any
+
+from .api_catalog import (
+    AppealReasonType,
+    TikTokCreatorMonetizationSuite,
+    VideoPrivacy,
+)
+from .feature_suites import (
+    TikTokAudioNotificationAndHealthSuite,
+    parse_m10n_center_payload,
+    parse_studio_user_payload,
+)
+
+if TYPE_CHECKING:
+    from .sdk import TikTokSDK
+
+_APPEAL_REASON_MAP: dict[int, AppealReasonType] = {
+    1: AppealReasonType.ORIGINAL_CREATION,
+    2: AppealReasonType.LICENSED_PERMIT,
+    3: AppealReasonType.FAIR_USE,
+}
+
+_PRIVACY_MAP: dict[str, VideoPrivacy] = {
+    "0": VideoPrivacy.PUBLIC,
+    "public": VideoPrivacy.PUBLIC,
+    "1": VideoPrivacy.PRIVATE,
+    "private": VideoPrivacy.PRIVATE,
+    "2": VideoPrivacy.FRIENDS,
+    "friends": VideoPrivacy.FRIENDS,
+}
+
+
+def _extract_api_error_msg(resp: Any, data: dict[str, Any]) -> str:
+    hdrs = getattr(resp, "headers", None) or {}
+    ctype = ""
+    if isinstance(hdrs, dict):
+        ctype = str(next((v for k, v in hdrs.items() if str(k).lower() == "content-type"), "") or "").lower()
+    raw_body = getattr(resp, "body", b"")
+    text_prefix = ""
+    if isinstance(raw_body, (bytes, bytearray)) and raw_body:
+        text_prefix = raw_body[:256].decode("utf-8", errors="ignore").lstrip().lower()
+    elif isinstance(getattr(resp, "text", None), str):
+        text_prefix = str(resp.text)[:256].lstrip().lower()
+    if "text/html" in ctype or text_prefix.startswith("<!doctype") or text_prefix.startswith("<html"):
+        return "HTML checkpoint/WAF response"
+    if getattr(resp, "status_code", 0) not in (0, 200, 201):
+        return str(data.get("status_msg") or getattr(resp, "error", "") or f"HTTP {resp.status_code}")
+    st_code = data.get("status_code")
+    if isinstance(st_code, int) and not isinstance(st_code, bool) and st_code != 0:
+        return str(data.get("status_msg") or data.get("message") or f"TikTok status_code={st_code}")
+    err_code = data.get("error_code")
+    if isinstance(err_code, int) and not isinstance(err_code, bool) and err_code != 0:
+        return str(data.get("description") or data.get("status_msg") or data.get("message") or f"TikTok error_code={err_code}")
+    st_camel = data.get("statusCode")
+    if isinstance(st_camel, int) and not isinstance(st_camel, bool) and st_camel != 0:
+        return str(data.get("statusMsg") or data.get("message") or f"TikTok statusCode={st_camel}")
+    base_resp = data.get("BaseResp")
+    if isinstance(base_resp, dict):
+        br_code = base_resp.get("StatusCode")
+        if isinstance(br_code, int) and not isinstance(br_code, bool) and br_code != 0:
+            return str(base_resp.get("StatusMessage") or f"TikTok BaseResp.StatusCode={br_code}")
+    if str(data.get("message") or "").strip().lower() == "error":
+        nested = data.get("data") if isinstance(data.get("data"), dict) else {}
+        return str(nested.get("description") or data.get("status_msg") or "TikTok API error")
+    return ""
+
+
+def _safe_catalog_dict(
+    sdk: TikTokSDK,
+    endpoint_name: str,
+    *,
+    params: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    try:
+        resp = sdk.call_catalog(endpoint_name, params=params, payload=payload)
+        data = resp.json_data if isinstance(resp.json_data, dict) else {}
+        err = _extract_api_error_msg(resp, data)
+        if err:
+            return data, err
+        return data, ""
+    except Exception as exc:
+        return {}, str(exc)
+
+
+def _parse_flexible_ts(raw: Any) -> int:
+    if isinstance(raw, bool) or raw is None or raw == "":
+        return 0
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    text = str(raw).strip()
+    if not text:
+        return 0
+    try:
+        return int(float(text))
+    except ValueError:
+        pass
+    for fmt in ("%m/%d/%Y %I:%M %p", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return int(datetime.strptime(text, fmt).replace(tzinfo=timezone.utc).timestamp())
+        except ValueError:
+            continue
+    return 0
+
+
+def _day_epoch_and_label(raw_time: Any) -> tuple[int, str]:
+    if isinstance(raw_time, bool) or raw_time is None:
+        return 0, ""
+    try:
+        num = float(raw_time)
+    except (TypeError, ValueError):
+        return 0, ""
+    if num <= 0:
+        return 0, ""
+    ts = int(num // 1000) if num > 1e11 else int(num)
+    day_epoch = ts - (ts % 86400)
+    try:
+        label = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d/%m")
+    except (OSError, OverflowError, ValueError):
+        label = ""
+    return day_epoch, label
+
+
+def _money_to_cents(money_obj: Any) -> int:
+    if isinstance(money_obj, dict):
+        try:
+            units = float(money_obj.get("units", 0) or 0)
+            nanos = float(money_obj.get("nanos", 0) or 0)
+            return int(round((units + nanos / 1_000_000_000.0) * 100.0))
+        except (TypeError, ValueError):
+            return 0
+    if isinstance(money_obj, (int, float)) and not isinstance(money_obj, bool):
+        return int(round(float(money_obj) * 100.0))
+    if isinstance(money_obj, str):
+        try:
+            return int(round(float(money_obj.strip()) * 100.0))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _safe_int(raw: Any) -> int:
+    if isinstance(raw, bool) or raw is None or raw == "":
+        return 0
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _first_int(sources: tuple[dict[str, Any], ...], *keys: str) -> int:
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in keys:
+            if key in src and src[key] not in (None, ""):
+                return _safe_int(src[key])
+    return 0
+
+
+def _last_point_value(points: Any) -> int:
+    if not isinstance(points, list) or not points:
+        return 0
+    last = points[-1]
+    if isinstance(last, dict):
+        try:
+            return int(float(last.get("value", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+def _sum_points_value(points: Any) -> int:
+    if not isinstance(points, list):
+        return 0
+    total = 0
+    for item in points:
+        if isinstance(item, dict):
+            try:
+                total += int(float(item.get("value", 0) or 0))
+            except (TypeError, ValueError):
+                pass
+    return total
+
+
+def _fetch_overview_pair(
+    sdk: TikTokSDK,
+    *,
+    tz_offset: int,
+) -> tuple[dict[str, Any], str]:
+    try:
+        ov = sdk.studio_analytics_suite.fetch_studio_overview_insights(
+            date_range="DATA_DATE_RANGE_28D",
+            tz_offset=tz_offset,
+        )
+        ov_merged: dict[str, Any] = dict(ov) if isinstance(ov, dict) else {}
+        if not (ov_merged.get("vv_history") or ov_merged.get("view_history")) or not ov_merged.get("optimal_posting_hours"):
+            try:
+                ov7 = sdk.studio_analytics_suite.fetch_studio_overview_insights(
+                    date_range="DATA_DATE_RANGE_7D",
+                    tz_offset=tz_offset,
+                )
+                if isinstance(ov7, dict):
+                    for k in ("vv_history", "view_history", "optimal_hour", "optimal_posting_hours", "traffic_sources", "retention_stats", "for_you_pct"):
+                        if not ov_merged.get(k) and ov7.get(k) is not None:
+                            ov_merged[k] = ov7[k]
+                    ov_merged["views_month"] = max(
+                        _safe_int(ov_merged.get("views_month")),
+                        _safe_int(ov7.get("views_month")),
+                    )
+            except Exception:
+                pass
+        return ov_merged, ""
+    except Exception as exc:
+        return {}, str(exc)
+
+
+def _fetch_audience_safe(sdk: TikTokSDK, *, tz_offset: int) -> dict[str, Any]:
+    try:
+        aud = sdk.studio_analytics_suite.fetch_audience_intelligence(tz_offset=tz_offset)
+        return aud if isinstance(aud, dict) else {}
+    except Exception:
+        return {}
+
+
+def _fetch_hash_count_safe(sdk: TikTokSDK) -> dict[str, Any]:
+    try:
+        hc = sdk.studio_analytics_suite.fetch_studio_hash_count()
+        return hc if isinstance(hc, dict) else {}
+    except Exception:
+        return {}
+
+
+def _fetch_publish_settings_safe(sdk: TikTokSDK) -> dict[str, Any]:
+    try:
+        ps = sdk.studio_analytics_suite.fetch_publish_settings()
+        return ps if isinstance(ps, dict) else {}
+    except Exception:
+        return {}
+
+
+def _fetch_wallet_raw_safe(sdk: TikTokSDK) -> Any:
+    try:
+        return sdk.payout_wallet_suite.fetch_payout_wallet_status(include_pipo_details=False)
+    except Exception:
+        return None
+
+
+def build_full_creator_stats(
+    sdk: TikTokSDK,
+    *,
+    profile_id: int = 0,
+    account_id: str = "",
+    tz_offset: int = 0,
+) -> dict[str, Any]:
+    cookies = sdk.client.export_cookies()
+    eff_account = account_id or str(cookies.get("uid_tt") or sdk.device_id or "")
+
+    analytics_data: dict[str, Any] = {
+        "available": True,
+        "account_country": str(sdk.profile.region or "US").upper(),
+        "followers": 0,
+        "views_30d": 0,
+        "total_views": 0,
+        "likes_30d": 0,
+        "total_videos": 0,
+        "total_likes": 0,
+        "latest_video_id": "",
+        "daily_views": [],
+        "optimal_hour": None,
+        "optimal_posting_hours": {},
+        "retention_stats": {},
+        "traffic_sources": {},
+        "audience_intelligence": {},
+        "publish_settings": {},
+    }
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        fut_ov = pool.submit(_fetch_overview_pair, sdk, tz_offset=tz_offset)
+        fut_aud = pool.submit(_fetch_audience_safe, sdk, tz_offset=tz_offset)
+        fut_hc = pool.submit(_fetch_hash_count_safe, sdk)
+        fut_ps = pool.submit(_fetch_publish_settings_safe, sdk)
+        fut_studio = pool.submit(_safe_catalog_dict, sdk, "studio_web_user")
+        fut_prof = pool.submit(_safe_catalog_dict, sdk, "user_profile_self")
+        fut_wallet = pool.submit(_fetch_wallet_raw_safe, sdk)
+        fut_health = pool.submit(fetch_violations_and_health, sdk, account_id=eff_account)
+
+        ov_merged, ov_err = fut_ov.result()
+        aud = fut_aud.result()
+        hc = fut_hc.result()
+        ps = fut_ps.result()
+        studio_user_json, studio_err = fut_studio.result()
+        prof_json, prof_err = fut_prof.result()
+        wallet_obj = fut_wallet.result()
+        health_rep = fut_health.result()
+
+    if ov_err:
+        analytics_data["error"] = ov_err
+    if ov_merged:
+        vv = ov_merged.get("vv_history") or ov_merged.get("view_history") or []
+        likes = ov_merged.get("like_history") or []
+        fols = ov_merged.get("follower_num_history") or ov_merged.get("follower_history") or []
+        analytics_data["followers"] = _last_point_value(fols)
+        analytics_data["views_30d"] = max(
+            _sum_points_value(vv),
+            _safe_int(ov_merged.get("views_month") or ov_merged.get("total_views") or ov_merged.get("total_vv")),
+        )
+        analytics_data["likes_30d"] = _sum_points_value(likes)
+        analytics_data["daily_views"] = []
+        for p in vv:
+            if not isinstance(p, dict):
+                continue
+            msg_meta = p.get("message") if isinstance(p.get("message"), dict) else {}
+            day_epoch, date_label = _day_epoch_and_label(
+                p.get("date") or p.get("time") or p.get("timestamp") or msg_meta.get("timestamp")
+            )
+            analytics_data["daily_views"].append(
+                {
+                    "day_epoch": day_epoch,
+                    "date_label": date_label,
+                    "value": int(float(p.get("value", 0) or 0)),
+                }
+            )
+        if ov_merged.get("optimal_hour") is not None:
+            analytics_data["optimal_hour"] = _safe_int(ov_merged.get("optimal_hour"))
+        if isinstance(ov_merged.get("optimal_posting_hours"), dict):
+            analytics_data["optimal_posting_hours"] = ov_merged["optimal_posting_hours"]
+        if isinstance(ov_merged.get("retention_stats"), dict):
+            analytics_data["retention_stats"] = ov_merged["retention_stats"]
+        if isinstance(ov_merged.get("traffic_sources"), dict):
+            analytics_data["traffic_sources"] = ov_merged["traffic_sources"]
+
+    if aud:
+        analytics_data["audience_intelligence"] = aud
+        opt_hours = aud.get("optimal_hours") if isinstance(aud.get("optimal_hours"), dict) else {}
+        if not analytics_data["optimal_posting_hours"] and opt_hours:
+            analytics_data["optimal_posting_hours"] = opt_hours
+        if analytics_data["optimal_hour"] is None and opt_hours.get("peak_hour") is not None:
+            analytics_data["optimal_hour"] = _safe_int(opt_hours.get("peak_hour"))
+
+    if hc:
+        analytics_data["total_videos"] = int(hc.get("total_videos", 0))
+        analytics_data["total_likes"] = int(hc.get("total_likes", 0))
+
+    if ps:
+        analytics_data["publish_settings"] = ps
+
+    studio_meta = parse_studio_user_payload(studio_user_json)
+    if studio_meta.get("account_country"):
+        analytics_data["account_country"] = str(studio_meta["account_country"]).upper()
+
+    user_obj = prof_json.get("user") if isinstance(prof_json.get("user"), dict) else {}
+    if user_obj:
+        analytics_data["followers"] = int(user_obj.get("follower_count") or analytics_data["followers"] or 0)
+        analytics_data["total_likes"] = int(user_obj.get("total_favorited") or analytics_data["total_likes"] or 0)
+        analytics_data["total_videos"] = int(user_obj.get("aweme_count") or analytics_data["total_videos"] or 0)
+        analytics_data["total_views"] = int(
+            user_obj.get("total_views") or user_obj.get("play_count") or analytics_data["views_30d"] or 0
+        )
+        analytics_data["nickname"] = str(user_obj.get("nickname") or studio_meta.get("nickname") or "")
+        analytics_data["unique_id"] = str(user_obj.get("unique_id") or "")
+    else:
+        if studio_meta.get("nickname"):
+            analytics_data["nickname"] = str(studio_meta["nickname"])
+        analytics_data["total_views"] = int(analytics_data.get("views_30d") or 0)
+
+    if ov_err and prof_err and studio_err:
+        analytics_data["available"] = False
+        analytics_data["error"] = ov_err or prof_err or studio_err
+
+    m10n_region_params = {"region": analytics_data["account_country"]}
+    with ThreadPoolExecutor(max_workers=4) as m10n_pool:
+        fut_bal = m10n_pool.submit(_safe_catalog_dict, sdk, "creator_m10n_balance_details", params=m10n_region_params)
+        fut_rew = m10n_pool.submit(_safe_catalog_dict, sdk, "creator_m10n_reward_analytics", params=m10n_region_params)
+        fut_prog = m10n_pool.submit(_safe_catalog_dict, sdk, "creator_m10n_all_programs", params=m10n_region_params)
+        fut_set = m10n_pool.submit(_safe_catalog_dict, sdk, "creator_m10n_settings", params=m10n_region_params)
+
+        bal_json, bal_err = fut_bal.result()
+        rew_json, rew_err = fut_rew.result()
+        all_prog_json, prog_err = fut_prog.result()
+        settings_json, set_err = fut_set.result()
+
+    rew_parsed = parse_m10n_center_payload("reward_analytics", rew_json)
+    settings_parsed = parse_m10n_center_payload("settings", settings_json)
+
+    merged_m10n = {**bal_json, **rew_json}
+    dash = TikTokCreatorMonetizationSuite.parse_earnings_dashboard(merged_m10n)
+    base_cents = _money_to_cents(bal_json.get("other_income_balance"))
+    extra_cents = _money_to_cents(bal_json.get("tt_shop_balance"))
+    earned_cents = int(round(dash.recent_30d_earnings_usd * 100.0))
+    if earned_cents == 0 and isinstance(rew_parsed.get("money_earned"), (int, float)):
+        earned_cents = int(round(float(rew_parsed["money_earned"]) * 100.0))
+    balance_cents = int(round(dash.total_balance_usd * 100.0))
+    if balance_cents == 0 and (base_cents or extra_cents):
+        balance_cents = base_cents + extra_cents
+    rpm_micros = int(round(dash.avg_rpm_usd * 1_000_000))
+    if rpm_micros == 0 and isinstance(rew_parsed.get("rpm"), (int, float)):
+        rpm_micros = int(round(float(rew_parsed["rpm"]) * 1_000_000))
+
+    total_income_raw = rew_parsed.get("total_income")
+    lifetime_earned_cents = (
+        int(round(float(total_income_raw) * 100.0)) if isinstance(total_income_raw, (int, float)) else 0
+    )
+
+    daily_earnings: list[dict[str, Any]] = []
+    for item in dash.video_earnings_breakdown:
+        if not isinstance(item, dict):
+            continue
+        day_epoch, date_label = _day_epoch_and_label(item.get("time") or item.get("date"))
+        cents = _money_to_cents(item.get("money") if "money" in item else item.get("amount"))
+        daily_earnings.append(
+            {
+                "day_epoch": day_epoch,
+                "date_label": date_label or str(item.get("date_label") or ""),
+                "earned_cents": cents,
+                "qualified_views": int(item.get("qualified_views", 0) or 0),
+                "rpm_micros": int(round(float(item.get("rpm_usd", 0.0) or 0.0) * 1_000_000)),
+                "source_kind": str(item.get("source_kind") or "crp"),
+            }
+        )
+
+    wallet_status: dict[str, Any] = {
+        "paypal_status": "UNKNOWN",
+        "kyc_status": "UNKNOWN",
+        "currency": "USD",
+    }
+    if wallet_obj is not None:
+        resolved_currency = (
+            wallet_obj.balance_currency
+            or str(rew_parsed.get("currency") or settings_parsed.get("currency") or "")
+            or wallet_obj.currency
+            or "USD"
+        )
+        wallet_status = {
+            "paypal_status": wallet_obj.paypal_status,
+            "paypal_status_vi": wallet_obj.paypal_status_vi,
+            "kyc_status": wallet_obj.state_kyc,
+            "currency": resolved_currency,
+            "minimum_pay": wallet_obj.minimum_pay,
+        }
+        if balance_cents == 0 and (wallet_obj.balance or 0) > 0:
+            balance_cents = int(round(float(wallet_obj.balance) * 100.0))
+    else:
+        fallback_curr = str(rew_parsed.get("currency") or settings_parsed.get("currency") or "").strip()
+        if fallback_curr:
+            wallet_status["currency"] = fallback_curr
+
+    progs = TikTokCreatorMonetizationSuite.parse_m10n_all_programs(all_prog_json)
+    crp = progs.crp_program
+    reapply_date = str(settings_parsed.get("date_reapply") or "")
+    followers_now = int(analytics_data["followers"])
+    views_30d_now = int(analytics_data["views_30d"])
+    analytics_data["followers"] = followers_now
+    analytics_data["views_30d"] = views_30d_now
+    analytics_data["total_views"] = max(int(analytics_data.get("total_views") or 0), views_30d_now)
+    remaining_cool_off_days = _days_until_iso_date(reapply_date)
+    is_cool_off_passed = remaining_cool_off_days == 0
+    active_strikes = int(health_rep["strike_count"])
+    can_reapply = bool(
+        (crp is not None and crp.status_group == "eligible")
+        or (
+            is_cool_off_passed
+            and followers_now >= 10_000
+            and views_30d_now >= 100_000
+            and active_strikes < 3
+        )
+    )
+
+    rewards_status = "not_eligible"
+    if progs.crp_program is not None:
+        rewards_status = progs.crp_program.status_group
+    elif balance_cents > 0 or earned_cents > 0:
+        rewards_status = "active"
+    elif followers_now >= 10_000 and views_30d_now >= 100_000 and health_rep["strike_count"] < 3:
+        rewards_status = "eligible"
+
+    m10n_has_data = bool(
+        daily_earnings
+        or balance_cents > 0
+        or earned_cents > 0
+        or progs.crp_program is not None
+        or progs.active_programs
+        or progs.eligible_programs
+        or progs.ineligible_programs
+        or wallet_obj is not None
+    )
+    monetization_data: dict[str, Any] = {
+        "available": (not (bal_err and rew_err and prog_err and set_err) and not (bal_err and rew_err)) or m10n_has_data,
+        "message": bal_err or rew_err or prog_err or set_err,
+        "account_country": analytics_data["account_country"],
+        "earned_cents": earned_cents,
+        "lifetime_earned_cents": max(lifetime_earned_cents, 0),
+        "balance_cents": balance_cents,
+        "base_reward_cents": base_cents,
+        "extra_reward_cents": extra_cents,
+        "rpm_micros": rpm_micros,
+        "qualified_views": dash.qualified_views,
+        "currency": wallet_status["currency"],
+        "paypal_status": wallet_status["paypal_status"],
+        "kyc_status": wallet_status["kyc_status"],
+        "rewards_status": rewards_status,
+        "daily_earnings": daily_earnings,
+        "programs": {
+            "active": [
+                {
+                    "name": p.name,
+                    "status_group": p.status_group,
+                    "requirements_met": p.requirements_met,
+                    "total_requirements": p.total_requirements,
+                    "restricted": p.is_access_restricted,
+                }
+                for p in progs.active_programs
+            ],
+            "eligible": [
+                {
+                    "name": p.name,
+                    "status_group": p.status_group,
+                    "requirements_met": p.requirements_met,
+                    "total_requirements": p.total_requirements,
+                    "restricted": p.is_access_restricted,
+                }
+                for p in progs.eligible_programs
+            ],
+            "ineligible": [
+                {
+                    "name": p.name,
+                    "status_group": p.status_group,
+                    "requirements_met": p.requirements_met,
+                    "total_requirements": p.total_requirements,
+                    "restricted": p.is_access_restricted,
+                }
+                for p in progs.ineligible_programs
+            ],
+        },
+        "eligibility": {
+            "followers": followers_now,
+            "followers_required": 10_000,
+            "views_30d": views_30d_now,
+            "views_30d_required": 100_000,
+            "active_strikes": active_strikes,
+            "is_cool_off_passed": is_cool_off_passed,
+            "remaining_cool_off_days": remaining_cool_off_days,
+            "can_reapply": can_reapply,
+            "reapply_available_date": reapply_date,
+        },
+    }
+
+    return {
+        "profile_id": int(profile_id),
+        "account_id": eff_account,
+        "analytics": analytics_data,
+        "monetization": monetization_data,
+        "health": health_rep,
+    }
+
+
+def fetch_remote_creator_videos(
+    sdk: TikTokSDK,
+    *,
+    cursor: int = 0,
+    size: int = 50,
+) -> dict[str, Any]:
+    raw_res = sdk.studio_analytics_suite.fetch_studio_manage_items(cursor=cursor, size=size)
+    raw_items = raw_res.get("items") or []
+    violations_rep = fetch_violations_and_health(sdk)
+    viol_by_aweme: dict[str, dict[str, Any]] = {
+        str(v.get("aweme_id") or ""): v
+        for v in violations_rep.get("violations", [])
+        if isinstance(v, dict) and v.get("aweme_id")
+    }
+
+    items: list[dict[str, Any]] = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        aweme_id = str(it.get("item_id") or it.get("aweme_id") or it.get("id") or "")
+        stats = it.get("statistics") if isinstance(it.get("statistics"), dict) else (
+            it.get("stats") if isinstance(it.get("stats"), dict) else (
+                it.get("item_stats") if isinstance(it.get("item_stats"), dict) else {}
+            )
+        )
+        video_meta = it.get("video") if isinstance(it.get("video"), dict) else {}
+        duration_ms = _first_int((video_meta, it), "duration_ms", "duration")
+        duration_sec = duration_ms // 1000 if duration_ms >= 1000 else duration_ms
+        if "visibility" in it and "visibility_type" not in it and "privacy_type" not in it:
+            v_str = str(it.get("visibility") or "").strip().lower()
+            privacy = "private" if v_str in ("2", "private") else ("friends" if v_str in ("3", "friends") else "public")
+        else:
+            vis_raw = it.get("visibility_type", it.get("privacy_type", 0))
+            privacy = "private" if str(vis_raw) in ("1", "2", "private") and "friend" not in str(vis_raw) else (
+                "friends" if "friend" in str(vis_raw) or str(vis_raw) == "3" else "public"
+            )
+        v_rec = viol_by_aweme.get(aweme_id)
+        in_review = bool(it.get("in_review", False))
+        st_code = _safe_int(it.get("status"))
+        if v_rec is not None:
+            viol_status = str(v_rec.get("appeal_status") or "flagged")
+            viol_reason = str(v_rec.get("reason") or "")
+        elif in_review or st_code not in (0, 1, 102, 140):
+            viol_status = "restricted"
+            viol_reason = "Bị hạn chế hoặc đang kiểm duyệt"
+        else:
+            viol_status = "clean"
+            viol_reason = ""
+        metric_sources = (stats, it)
+        items.append(
+            {
+                "aweme_id": aweme_id,
+                "title": str(it.get("desc") or it.get("title") or ""),
+                "duration_sec": duration_sec,
+                "privacy": privacy,
+                "views": _first_int(metric_sources, "play_count", "playCount", "views", "vv"),
+                "likes": _first_int(metric_sources, "like_count", "likeCount", "digg_count", "diggCount", "likes"),
+                "comments": _first_int(metric_sources, "comment_count", "commentCount", "comments"),
+                "shares": _first_int(metric_sources, "share_count", "shareCount", "shares"),
+                "saves": _first_int(metric_sources, "favorite_count", "favoriteCount", "collect_count", "collectCount", "saves"),
+                "posted_at": _first_int((it,), "create_time", "createTime"),
+                "finish_rate": float(it.get("finish_rate", 0.0) or 0.0),
+                "crp_eligible": duration_sec >= 60 and viol_status == "clean" and privacy == "public",
+                "violation_status": viol_status,
+                "violation_reason": viol_reason,
+            }
+        )
+
+    http_st = _safe_int(raw_res.get("status_code")) if raw_res.get("status_code") is not None else 200
+    err_msg = str(raw_res.get("error") or raw_res.get("status_msg") or "")
+    return {
+        "available": http_st in (0, 200, 201),
+        "message": "" if http_st in (0, 200, 201) else (err_msg or f"HTTP {http_st}"),
+        "status_code": http_st,
+        "item_count": len(items),
+        "views_month": int(raw_res.get("views_month", 0)),
+        "has_more": bool(raw_res.get("has_more", False)),
+        "next_cursor": _safe_int(raw_res.get("next_cursor") or raw_res.get("cursor")),
+        "items": items,
+    }
+
+
+def _days_until_iso_date(date_str: str) -> int:
+    clean = str(date_str or "").strip()
+    if not clean:
+        return 0
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y"):
+        try:
+            target = datetime.strptime(clean, fmt).replace(tzinfo=timezone.utc)
+            delta = (target.date() - datetime.now(timezone.utc).date()).days
+            return max(0, delta)
+        except ValueError:
+            continue
+    return 0
+
+
+def _fetch_post_penalty_detail(sdk: TikTokSDK, aweme_id: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if not aweme_id or (not hasattr(sdk, "web_mirror") and not hasattr(sdk, "client")):
+        return out
+
+    def _prep_web(path: str, params: dict[str, Any]) -> dict[str, Any]:
+        if hasattr(sdk, "web_mirror"):
+            req = sdk.web_mirror.prepare_web_mirror_request(path, params=params)
+        else:
+            from urllib.parse import urlencode
+
+            req = {
+                "method": "GET",
+                "url": f"https://www.tiktok.com{path}?{urlencode(params)}",
+                "headers": {},
+            }
+        req["use_web_transport"] = True
+        return req
+
+    try:
+        req = _prep_web("/api/moderation/penalties/gettransparencypagecontent", {"entityId": aweme_id, "aid": "1988"})
+        res = sdk.client.execute(req)
+        if hasattr(sdk, "_harvest_response_security_keys"):
+            sdk._harvest_response_security_keys(res)
+        trans = res.json_data if isinstance(getattr(res, "json_data", None), dict) else {}
+        if "showAppealBtn" in trans:
+            out["can_appeal"] = bool(trans.get("showAppealBtn"))
+        appeal_details = trans.get("appealDetails") or []
+        if isinstance(appeal_details, list) and appeal_details and isinstance(appeal_details[0], dict):
+            pid = str(appeal_details[0].get("penaltyID") or appeal_details[0].get("penaltyId") or "").strip()
+            if pid:
+                out["violation_id"] = pid
+        content_msg = str(trans.get("transparencyDetailPageContent") or "").strip()
+        if content_msg:
+            out["reason"] = content_msg
+    except Exception:
+        pass
+    try:
+        req_det = _prep_web("/mod/v1/getPenaltyDetails/", {"vid": aweme_id, "aid": "1988"})
+        res_det = sdk.client.execute(req_det)
+        if hasattr(sdk, "_harvest_response_security_keys"):
+            sdk._harvest_response_security_keys(res_det)
+        det = res_det.json_data if isinstance(getattr(res_det, "json_data", None), dict) else {}
+        if "appeal_status" in det:
+            st = det.get("appeal_status")
+            status_map = {0: "can_appeal", 1: "under_review", 2: "rejected", 3: "approved"}
+            out["appeal_status"] = status_map.get(st, str(st)) if isinstance(st, int) else str(st or "")
+        penalties = det.get("penalties") or []
+        if isinstance(penalties, list) and penalties and isinstance(penalties[0], dict):
+            reasons = penalties[0].get("penalty_reason_info_list") or []
+            if isinstance(reasons, list) and reasons and isinstance(reasons[0], dict):
+                title = str(reasons[0].get("title") or "").strip()
+                body = str(reasons[0].get("content") or "").strip()
+                joined = f"{title}: {body}" if title and body else (title or body)
+                if joined:
+                    out["reason"] = joined
+    except Exception:
+        pass
+    return out
+
+
+# Creator Rewards disqualification reasons: appealed through the monetization endpoint ("crp"),
+# unlike Community Guidelines penalties ("community").
+_CRP_VIOLATION_TYPES = frozenset({"unoriginal_content", "under_one_minute", "qr_code_or_watermark"})
+
+
+def violation_type_label(rec: Any) -> str:
+    """The catalogued type, or TikTok's own type string when it is one we do not catalogue (e.g. copyright)."""
+    known = str(rec.violation_type.value)
+    raw = str(getattr(rec, "raw_type", "") or "").strip().lower()
+    return raw if known == "other" and raw else known
+
+
+def violation_source_kind(type_label: str) -> str:
+    return "crp" if type_label in _CRP_VIOLATION_TYPES else "community"
+
+
+def fetch_violations_and_health(
+    sdk: TikTokSDK,
+    *,
+    account_id: str = "",
+) -> dict[str, Any]:
+    from .remote_mobile_signer import is_cloud_mobile_signing_enabled, is_remote_sign_only
+
+    cookies = sdk.client.export_cookies()
+    eff_acc = account_id or str(cookies.get("uid_tt") or sdk.device_id or "")
+    mobile_only = is_cloud_mobile_signing_enabled() or is_remote_sign_only()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if mobile_only:
+            fut_comm = pool.submit(_safe_catalog_dict, sdk, "violation_list_v1")
+            fut_monet = pool.submit(_safe_catalog_dict, sdk, "creator_monetization_violations")
+            comm_viol_json, raw_comm_err = fut_comm.result()
+            monet_viol_json, monet_err = fut_monet.result()
+            penalties_json, pen_err = {}, ""
+            comm_err = raw_comm_err if (raw_comm_err and monet_err) else ""
+        else:
+            fut_pen = pool.submit(_safe_catalog_dict, sdk, "web_moderation_penalties")
+            fut_comm = pool.submit(_safe_catalog_dict, sdk, "violation_list_v1")
+            penalties_json, pen_err = fut_pen.result()
+            comm_viol_json, comm_err = fut_comm.result()
+            monet_viol_json = {}
+            if not comm_err and "GoLogin Orbita" in pen_err:
+                pen_err = ""
+
+    audited = TikTokAudioNotificationAndHealthSuite.evaluate_channel_penalties(
+        penalties_json,
+        account_id=eff_acc,
+    )
+
+    violations: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    all_records = list(TikTokCreatorMonetizationSuite.parse_violations_list(comm_viol_json))
+    if monet_viol_json:
+        all_records.extend(TikTokCreatorMonetizationSuite.parse_violations_list(monet_viol_json))
+
+    for rec in all_records:
+        key = (rec.aweme_id, rec.violation_id or rec.violation_type.value)
+        if key in seen:
+            continue
+        seen.add(key)
+        detail_extra: dict[str, Any] = {}
+        if rec.violation_id:
+            d_json, d_err = _safe_catalog_dict(
+                sdk,
+                "creator_monetization_violation_detail",
+                params={"aweme_id": rec.aweme_id, "violation_id": rec.violation_id},
+            )
+            if not d_err and d_json:
+                spec = TikTokCreatorMonetizationSuite.parse_violation_detail(d_json)
+                detail_extra = {
+                    "matched_start_sec": spec.matched_start_sec,
+                    "matched_end_sec": spec.matched_end_sec,
+                    "similarity_pct": round(spec.similarity_score * 100.0, 1)
+                    if spec.similarity_score <= 1.0
+                    else round(spec.similarity_score, 1),
+                    "attempts_remaining": spec.attempts_remaining,
+                    "appeal_deadline_ts": spec.appeal_deadline_ts,
+                    "can_appeal": spec.can_appeal,
+                }
+        type_label = violation_type_label(rec)
+        violations.append(
+            {
+                "aweme_id": rec.aweme_id,
+                "violation_id": rec.violation_id,
+                "source_kind": violation_source_kind(type_label),
+                "violation_type": type_label,
+                "reason": rec.violation_reason,
+                "disqualified_ts": rec.disqualified_ts,
+                "appeal_status": rec.appeal_status,
+                "matched_start_sec": float(detail_extra.get("matched_start_sec", 0.0)),
+                "matched_end_sec": float(detail_extra.get("matched_end_sec", 0.0)),
+                "similarity_pct": float(detail_extra.get("similarity_pct", 0.0)),
+                "attempts_remaining": int(detail_extra.get("attempts_remaining", 1)),
+                "can_appeal": bool(
+                    detail_extra.get("can_appeal", rec.appeal_status in ("NOT_SUBMITTED", "can_appeal", "none", ""))
+                ),
+            }
+        )
+
+    pending_posts: list[tuple[str, str, dict[str, Any]]] = []
+    for post_pen in penalties_json.get("posts_with_penalties") or []:
+        if not isinstance(post_pen, dict):
+            continue
+        aweme_id = str(
+            post_pen.get("itemId")
+            or post_pen.get("item_id")
+            or post_pen.get("post_id")
+            or post_pen.get("aweme_id")
+            or ""
+        )
+        vid = str(post_pen.get("penalty_id") or post_pen.get("id") or "")
+        key = (aweme_id, vid or "penalty")
+        if key in seen:
+            continue
+        seen.add(key)
+        pending_posts.append((aweme_id, vid, post_pen))
+
+    enriched_by_aweme: dict[str, dict[str, Any]] = {}
+    enrich_targets = [aweme_id for aweme_id, _, _ in pending_posts[:10] if aweme_id]
+    if enrich_targets:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futs = {aweme_id: pool.submit(_fetch_post_penalty_detail, sdk, aweme_id) for aweme_id in enrich_targets}
+            for aweme_id, fut in futs.items():
+                enriched_by_aweme[aweme_id] = fut.result()
+
+    for aweme_id, vid, post_pen in pending_posts:
+        post_meta = post_pen.get("post_metadata") if isinstance(post_pen.get("post_metadata"), dict) else {}
+        title_hint = str(post_meta.get("title") or "").strip()
+        default_reason = (
+            f"Hạn chế hiển thị / FYP: {title_hint}" if title_hint else "Hạn chế hiển thị / FYP"
+        )
+        enr = enriched_by_aweme.get(aweme_id, {})
+        violations.append(
+            {
+                "aweme_id": aweme_id,
+                "violation_id": str(enr.get("violation_id") or vid),
+                "source_kind": "community",
+                "violation_type": str(post_pen.get("violation_type") or "community_guideline"),
+                "reason": str(enr.get("reason") or post_pen.get("penalty_title") or post_pen.get("reason") or default_reason),
+                "disqualified_ts": _parse_flexible_ts(
+                    post_pen.get("punish_time") or post_pen.get("create_time") or post_meta.get("create_time")
+                ),
+                "appeal_status": str(enr.get("appeal_status") or post_pen.get("appeal_status") or "can_appeal"),
+                "matched_start_sec": 0.0,
+                "matched_end_sec": 0.0,
+                "similarity_pct": 0.0,
+                "attempts_remaining": 1,
+                "can_appeal": bool(enr["can_appeal"]) if "can_appeal" in enr else bool(post_pen.get("can_appeal", True)),
+            }
+        )
+
+    standing_text = audited.standing.value if hasattr(audited.standing, "value") else str(audited.standing)
+    return {
+        "available": not bool(pen_err and comm_err and not violations) and not bool(pen_err and not violations),
+        "message": pen_err or comm_err,
+        "account_id": eff_acc,
+        "violations_complete": not bool(pen_err) and not bool(comm_err),
+        "standing": standing_text,
+        "standing_badge": standing_text,
+        "recommended_action": audited.recommended_action,
+        "strike_count": int(audited.account_penalty_count),
+        "violation_count": len(violations) or int(audited.post_penalty_count),
+        "abilities": [
+            {
+                "ability_id": ab.ability_id,
+                "ability_name": ab.ability_name,
+                "is_restricted": ab.is_restricted,
+                "penalty_title": ab.penalty_title,
+            }
+            for ab in audited.abilities
+        ],
+        "violations": violations,
+    }
+
+
+def fetch_creator_notices(
+    sdk: TikTokSDK,
+    *,
+    count: int = 25,
+    approve_notice_id: str = "",
+) -> dict[str, Any]:
+    if approve_notice_id.strip():
+        _safe_catalog_dict(
+            sdk,
+            "policy_notice_approve",
+            payload={"notice_id": approve_notice_id.strip()},
+        )
+
+    unread_raw, _ = _safe_catalog_dict(sdk, "notice_count")
+    unread = TikTokAudioNotificationAndHealthSuite.parse_unread_notice_count(unread_raw)
+
+    list_raw, list_err = _safe_catalog_dict(
+        sdk,
+        "notice_multi",
+        params={"count": str(max(1, min(100, count))), "max_time": "0", "min_time": "0"},
+    )
+    data_sub = list_raw.get("data") if isinstance(list_raw, dict) and isinstance(list_raw.get("data"), dict) else {}
+    raw_items = (
+        list_raw.get("notice_lists")
+        or list_raw.get("notices")
+        or data_sub.get("notices")
+        if isinstance(list_raw, dict)
+        else []
+    )
+    notices: list[dict[str, Any]] = []
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            sub_list = entry.get("notice_list") if isinstance(entry.get("notice_list"), list) else [entry]
+            for n in sub_list:
+                if not isinstance(n, dict):
+                    continue
+                notices.append(
+                    {
+                        "notice_id": str(n.get("nid") or n.get("notice_id") or n.get("id") or ""),
+                        "kind": str(n.get("type") or n.get("notice_type") or "system"),
+                        "title": str(n.get("title") or n.get("name") or "Thông báo hệ thống"),
+                        "body": str(n.get("content") or n.get("desc") or n.get("message") or ""),
+                        "aweme_id": str(n.get("aweme_id") or n.get("object_id") or ""),
+                        "is_read": bool(n.get("has_read", False)),
+                        "created_ts": int(n.get("create_time") or n.get("created_at") or 0),
+                    }
+                )
+    return {
+        "available": not bool(list_err),
+        "message": list_err,
+        "unread_all": unread.unread_all,
+        "unread_comment": unread.unread_comment,
+        "unread_mention": unread.unread_mention,
+        "notices": notices,
+    }
+
+
+def submit_video_appeal_cli(
+    sdk: TikTokSDK,
+    *,
+    aweme_id: str,
+    violation_id: str = "",
+    kind: str = "crp",
+    reason_code: int = 1,
+    appeal_text: str = "",
+) -> dict[str, Any]:
+    text = appeal_text.strip() or "Original 1080p60 video shot and edited in-house."
+    if kind.strip().lower() == "crp":
+        reason_enum = _APPEAL_REASON_MAP.get(reason_code, AppealReasonType.ORIGINAL_CREATION)
+        payload = TikTokCreatorMonetizationSuite.build_violation_appeal_payload(
+            aweme_id=aweme_id,
+            violation_id=violation_id,
+            reason_type=reason_enum,
+            appeal_text=text,
+        )
+        resp = sdk.call_catalog("creator_monetization_appeal", payload=payload)
+        raw = resp.json_data if isinstance(resp.json_data, dict) else {}
+        st = int(raw.get("status_code", 0 if resp.status_code == 200 else resp.status_code) or 0)
+        return {
+            "ok": resp.status_code in (200, 201) and st == 0,
+            "kind": "crp",
+            "aweme_id": aweme_id,
+            "violation_id": violation_id,
+            "status_code": st,
+            "status": "submitted" if st == 0 else "rejected",
+            "message": str(raw.get("status_msg") or ("Đã nộp đơn kháng cáo Quỹ Thưởng" if st == 0 else "Gửi kháng cáo thất bại")),
+            "raw": raw,
+        }
+
+    resp = sdk.advanced_video_manager.submit_audit_appeal(aweme_id, text)
+    raw = resp.json_data if isinstance(resp.json_data, dict) else {}
+    st = int(raw.get("status_code", 0 if resp.status_code == 200 else resp.status_code) or 0)
+    return {
+        "ok": resp.status_code in (200, 201) and st == 0,
+        "kind": "community",
+        "aweme_id": aweme_id,
+        "violation_id": violation_id,
+        "status_code": st,
+        "status": "submitted" if st == 0 else "rejected",
+        "message": str(raw.get("status_msg") or ("Đã nộp đơn kháng cáo video" if st == 0 else "Gửi kháng cáo thất bại")),
+        "raw": raw,
+    }
+
+
+def check_video_appeal_status_cli(
+    sdk: TikTokSDK,
+    *,
+    aweme_id: str = "",
+    account_id: str = "",
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": True,
+        "aweme_id": aweme_id,
+        "status": "none",
+        "ticket_id": "",
+        "can_appeal": False,
+        "message": "",
+    }
+    if aweme_id.strip():
+        data, err = _safe_catalog_dict(
+            sdk,
+            "creator_monetization_appeal_status",
+            params={"aweme_id": aweme_id.strip()},
+        )
+        if not err and data:
+            out["status"] = str(data.get("appeal_status") or data.get("status") or "under_review")
+            out["ticket_id"] = str(data.get("ticket_id") or data.get("appeal_id") or "")
+            out["can_appeal"] = bool(data.get("can_appeal", False))
+            out["message"] = str(data.get("status_msg") or "")
+            return out
+    info = sdk.creator_reapply_engine.query_appeal_status(account_id=account_id)
+    out["status"] = info.status.value if hasattr(info.status, "value") else str(info.status)
+    out["ticket_id"] = info.ticket_id
+    out["can_appeal"] = info.can_appeal
+    out["message"] = info.reason
+    return out
+
+
+def set_remote_video_visibility_cli(
+    sdk: TikTokSDK,
+    *,
+    aweme_id: str,
+    privacy: str,
+) -> dict[str, Any]:
+    mapped = _PRIVACY_MAP.get(privacy.strip().lower(), VideoPrivacy.PUBLIC)
+    resp = sdk.advanced_video_manager.modify_visibility(aweme_id, mapped)
+    raw = resp.json_data if isinstance(resp.json_data, dict) else {}
+    st = int(raw.get("status_code", 0 if resp.status_code == 200 else resp.status_code) or 0)
+    return {
+        "ok": resp.status_code in (200, 201) and st == 0,
+        "aweme_id": aweme_id,
+        "privacy": privacy.strip().lower(),
+        "status_code": st,
+        "message": str(raw.get("status_msg") or "Đã cập nhật quyền riêng tư"),
+    }
+
+
+def delete_remote_video_cli(
+    sdk: TikTokSDK,
+    *,
+    aweme_id: str,
+    confirmed: bool,
+) -> dict[str, Any]:
+    if not confirmed:
+        return {
+            "ok": False,
+            "aweme_id": aweme_id,
+            "status_code": 400,
+            "message": "Thiếu xác nhận --yes trước khi xóa video",
+        }
+    resp = sdk.advanced_video_manager.delete_video(aweme_id)
+    raw = resp.json_data if isinstance(resp.json_data, dict) else {}
+    st = int(raw.get("status_code", 0 if resp.status_code == 200 else resp.status_code) or 0)
+    return {
+        "ok": resp.status_code in (200, 201) and st == 0,
+        "aweme_id": aweme_id,
+        "status_code": st,
+        "message": str(raw.get("status_msg") or "Đã xóa video trên TikTok"),
+    }
+
+
+def json_dumps_pretty(payload: Any) -> str:
+    return json.dumps(payload, indent=2, ensure_ascii=False)
