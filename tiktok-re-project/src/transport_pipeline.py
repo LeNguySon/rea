@@ -1175,7 +1175,23 @@ class MetaSecFrameSignEnricher:
         sdk_ref = getattr(ctx, "sdk", None)
         ss_url = resolve_unidbg_url(getattr(sdk_ref, "sign_server", None))
         fb_py = bool(getattr(sdk_ref, "fallback_python", True))
-        fs = frame_sign(frame_payload, mode=0, sign_server=ss_url, fallback_python=fb_py)
+        did = str(ctx.device_id or getattr(sdk_ref, "device_id", "") or "")
+        iid = str(getattr(ctx, "install_id", "") or getattr(sdk_ref, "install_id", "") or "")
+        prof_obj = getattr(ctx, "profile", None) or getattr(sdk_ref, "profile", None)
+        dev_profile = (
+            prof_obj.to_unidbg_device_profile(device_id=did, install_id=iid)
+            if prof_obj is not None and hasattr(prof_obj, "to_unidbg_device_profile")
+            else None
+        )
+        fs = frame_sign(
+            frame_payload,
+            mode=0,
+            sign_server=ss_url,
+            device_id=did,
+            iid=iid,
+            device_profile=dev_profile,
+            fallback_python=fb_py,
+        )
         if fs.get("signinfo"):
             ctx.headers.setdefault("x-ms-signinfo", fs["signinfo"])
         if fs.get("signvalue"):

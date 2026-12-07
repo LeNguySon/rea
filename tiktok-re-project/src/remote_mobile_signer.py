@@ -323,6 +323,18 @@ class RemoteMobileSignerClient:
                     return self._post_across_endpoints(endpoints, subpath, payload, refreshed, timeout)
             raise
 
+    @staticmethod
+    def _extract_device_type(device_profile: dict[str, Any] | None) -> str:
+        if not isinstance(device_profile, dict):
+            return ""
+        for key in ("model", "device_type"):
+            val = device_profile.get(key)
+            if val is not None:
+                trimmed = str(val).strip()
+                if trimmed:
+                    return trimmed
+        return ""
+
     def sign_http(
         self,
         *,
@@ -361,6 +373,9 @@ class RemoteMobileSignerClient:
             payload["aid"] = int(aid)
         if device_profile is not None:
             payload["device_profile"] = device_profile
+            dev_type = self._extract_device_type(device_profile)
+            if dev_type:
+                payload["device_type"] = dev_type
         res = self.request_mobile("/sign", payload, timeout=timeout)
         inner = res.get("result")
         if not res.get("ok") or not isinstance(inner, dict):
@@ -374,13 +389,23 @@ class RemoteMobileSignerClient:
         *,
         device_id: str = "",
         iid: str = "",
+        device_profile: dict[str, Any] | None = None,
         timeout: float = 10.0,
     ) -> dict[str, str]:
+        eff_did = str(device_id or "").strip()
+        eff_iid = str(iid or "").strip()
+        if isinstance(device_profile, dict):
+            if not eff_did and device_profile.get("deviceId"):
+                eff_did = str(device_profile["deviceId"]).strip()
+            if not eff_iid and device_profile.get("installId"):
+                eff_iid = str(device_profile["installId"]).strip()
         payload: dict[str, Any] = {"data": data, "mode": mode}
-        if device_id:
-            payload["device_id"] = device_id
-        if iid:
-            payload["iid"] = iid
+        if eff_did:
+            payload["device_id"] = eff_did
+        if eff_iid:
+            payload["iid"] = eff_iid
+        if device_profile is not None:
+            payload["device_profile"] = device_profile
         res = self.request_mobile("/frame-sign", payload, timeout=timeout)
         inner = res.get("result")
         if not res.get("ok") or not isinstance(inner, dict):
@@ -548,6 +573,9 @@ class RemoteMobileSignerClient:
             sign_payload["aid"] = int(aid)
         if device_profile is not None:
             sign_payload["device_profile"] = device_profile
+            dev_type = self._extract_device_type(device_profile)
+            if dev_type:
+                sign_payload["device_type"] = dev_type
 
         req_payload: dict[str, Any] = {
             "mode": mode,

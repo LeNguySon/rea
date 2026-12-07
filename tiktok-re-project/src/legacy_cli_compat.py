@@ -30,6 +30,7 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -1027,6 +1028,8 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     acc_reg.add_argument("--birthday", type=str, default="2000-05-15")
     acc_reg.add_argument("--bdturing-ticket", type=str, default="")
     acc_reg.add_argument("--warm-device", action="store_true", default=True)
+    acc_reg.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
+    acc_reg.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
     acc_reg.add_argument("--json", action="store_true")
 
     acc_bind = sub_acc.add_parser("bind-device", help="Bind or generate persistent hardware profile for account")
@@ -1058,8 +1061,14 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
         p_e = sub_acc.add_parser(elv_cmd, help=elv_help)
         p_e.add_argument("--api-key", type=str, default="")
         p_e.add_argument("--account-id", type=str, default="")
+        p_e.add_argument("--proxy-url", type=str, default="")
+        p_e.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
+        p_e.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
         p_e.add_argument("--json", action="store_true")
     acc_elv_all = sub_acc.add_parser("elevate-all", help="Elevate all active accounts in batch")
+    acc_elv_all.add_argument("--proxy-url", type=str, default="")
+    acc_elv_all.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
+    acc_elv_all.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
     acc_elv_all.add_argument("--json", action="store_true")
 
     # 10. tiktok-device
@@ -1094,6 +1103,9 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     p_batch.add_argument("--aweme-id", type=str, default="7199123456")
     p_batch.add_argument("--comment-text", type=str, default="Great video!")
     p_batch.add_argument("--live", action="store_true")
+    p_batch.add_argument("--proxy-url", type=str, default="")
+    p_batch.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
+    p_batch.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
     p_batch.add_argument("--json", action="store_true")
     p_batch.add_argument("--verbose", action="store_true")
 
@@ -1111,6 +1123,8 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     p_up.add_argument("--chunk-size", type=int, default=524288)
     p_up.add_argument("--transport", type=str, default="auto", choices=["auto", "cronet", "urllib"])
     p_up.add_argument("--proxy", type=str, default=None)
+    p_up.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
+    p_up.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
     p_up.add_argument("--preflight", action="store_true")
     p_up.add_argument("--binary-only", action="store_true")
     p_up.add_argument("--dry-run", action="store_true")
@@ -1128,6 +1142,9 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     p_fn.add_argument("--collect", action="store_true")
     p_fn.add_argument("--no-read", action="store_true")
     p_fn.add_argument("--live", action="store_true")
+    p_fn.add_argument("--proxy-url", type=str, default="")
+    p_fn.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
+    p_fn.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
     p_fn.add_argument("--json", action="store_true")
 
     # 14. tiktok-interact
@@ -1139,6 +1156,8 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
         target_p.add_argument("--account-id", type=str, default="")
         target_p.add_argument("--proxy", type=str, default="", help="Optional proxy URL")
         target_p.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
+        target_p.add_argument("--seed", type=str, default=None, help="Per-account opaque seed for a deterministic hardware identity")
+        target_p.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
         target_p.add_argument("--dry-run", action="store_true", help="Prepare signed request without live network call")
         target_p.add_argument("--json", action="store_true")
 
@@ -1190,6 +1209,8 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
             target_p.add_argument("--db", default=argparse.SUPPRESS, help="Path to SQLite database")
         target_p.add_argument("--proxy-url", type=str, default="", help="Proxy URL bound to account")
         target_p.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
+        target_p.add_argument("--seed", type=str, default=None, help="Per-account opaque seed for a deterministic hardware identity")
+        target_p.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
         target_p.add_argument("--country", type=str, default="", help="Target region code")
 
     p_cdiag = sub_cr.add_parser("diagnose", help="Diagnose missing or locked Re-apply button")
@@ -1310,7 +1331,9 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     reg_p.add_argument("--profile-id", type=str, default="prof-dev-01")
     reg_p.add_argument("--app-id", type=int, default=1233)
     reg_p.add_argument("--proxy", type=str, default=None)
+    reg_p.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
     reg_p.add_argument("--live", action="store_true")
+    reg_p.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
     reg_p.add_argument("--out", type=str, default=None)
     reg_p.add_argument("--json", action="store_true")
 
@@ -1324,7 +1347,9 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     tfa_p.add_argument("--app-id", type=int, default=1233)
     tfa_p.add_argument("--country", type=str, default="")
     tfa_p.add_argument("--proxy", type=str, default=None)
+    tfa_p.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
     tfa_p.add_argument("--live", action="store_true")
+    tfa_p.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
     tfa_p.add_argument("--json", action="store_true")
 
     exec_p = sub.add_parser("tiktok-exec", help="Execute resilient signed TikTok API request (Legacy CLI)")
@@ -1333,7 +1358,9 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     exec_p.add_argument("--payload", type=str, default=None)
     exec_p.add_argument("--profile-id", type=str, default="prof-dev-01")
     exec_p.add_argument("--proxy", type=str, default=None)
+    exec_p.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
     exec_p.add_argument("--dry-run", action="store_true")
+    exec_p.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
     exec_p.add_argument("--show-headers", action="store_true")
     exec_p.add_argument("--json", action="store_true")
 
@@ -1440,12 +1467,34 @@ def _resolve_sdk_for_args(args: argparse.Namespace) -> TikTokSDK:
         proxy = pf.read_text(encoding="utf-8-sig", errors="ignore").strip() or None
         if not proxy:
             raise ValueError(f"proxy-file empty: {pf}")
+    cmd_name = str(getattr(args, "cmd", "") or "")
+    subaction = str(getattr(args, "creator_subaction", "") or "")
+    account_subaction = str(getattr(args, "account_subaction", "") or "")
+    is_offline_only = (
+        bool(getattr(args, "dry_run", False))
+        or cmd_name in ("tiktok-import", "cookie-jar", "session-tickets", "console")
+        or (cmd_name == "tiktok-creator" and subaction in ("campaigns", "deep-link"))
+        or (
+            cmd_name == "tiktok-account"
+            and account_subaction in ("list", "inspect", "bind-device", "update", "register")
+        )
+        or (
+            cmd_name in ("tiktok-funnel", "tiktok-batch-run", "tiktok-register", "tiktok-2fa")
+            and not bool(getattr(args, "live", False))
+        )
+    )
+    enforce_proxy = bool(getattr(args, "require_proxy", False)) or os.environ.get("TIKTOK_REQUIRE_PROXY", "").strip() == "1"
+    if enforce_proxy and not is_offline_only and not (proxy or "").strip():
+        raise SystemExit(
+            f"Proxy required for '{cmd_name}' (--proxy-file/--proxy-url) when --require-proxy or TIKTOK_REQUIRE_PROXY=1 is set"
+        )
     return TikTokSDK.from_store(
         region=str(region).upper(),
         db_path=db_path,
         device_id=did,
         auto_register=False,
         proxy=proxy,
+        seed=getattr(args, "seed", None),
     )
 
 

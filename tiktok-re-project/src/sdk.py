@@ -14,6 +14,7 @@ import base64
 from dataclasses import asdict
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import secrets
@@ -577,8 +578,9 @@ class TikTokSDK:
             )
 
         target_region = extract_region_from_proxy_url(proxy, default_region=region) if proxy else region
+        effective_seed = (seed or "").strip() or ((device_id or "").strip() or None)
         sdk = cls(
-            profile=generate_realistic_device(region=target_region, proxy_url=proxy, seed=seed),
+            profile=generate_realistic_device(region=target_region, proxy_url=proxy, seed=effective_seed),
             store=store,
             proxy=proxy,
             use_unidbg=use_unidbg,
@@ -3194,6 +3196,12 @@ class TikTokSDK:
             data,
             mode=mode,
             sign_server=self.sign_server,
+            device_id=self.device_id,
+            iid=self.install_id,
+            device_profile=self.profile.to_unidbg_device_profile(
+                device_id=self.device_id,
+                install_id=self.install_id,
+            ),
             fallback_python=self.fallback_python,
         )
 
@@ -3383,18 +3391,23 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("worker-daemon", help="Keep-alive JSONL worker daemon for zero-cold-start CLI execution")
     sub.add_parser("health", help="Check Unidbg SignServer & libEncryptor health")
-    sub.add_parser("doctor", help="Run 100-point 7-subsystem production readiness & cryptographic parity self-test")
+    for diag_cmd, diag_help in (
+        ("doctor", "Run 100-point 7-subsystem production readiness & cryptographic parity self-test"),
+        ("trust", "Inspect trust score, warmup stage, risk flags & sensor telemetry"),
+        ("hardware-dna", "Inspect full 10-group MetaSec hardware collector matrix (200+ probe points)"),
+        ("audit-hardware", "Run 12-check OSS HardwareAuditEngine (PlayIntegrityFix / android-device-check / trustdevice)"),
+        ("audit-sensors", "Run 8-check OSS SensorAuditEngine (Allan Variance / SDIOS / NOAA WMM2025 / kalibr_allan)"),
+        ("audit-network", "Run 13-check DEX Bytecode & OSS NetworkPacketAuditEngine (AOSP GZIP / TTRequestCompressManager / Cronet / Frontier 0xFEED)"),
+        ("audit-unidbg", "Run 10-check OSS UnidbgNativeSandboxAuditEngine (Dr-TSNG/NativeDetector / Android-Emulator-Hunter / Kanxue Anti-Unidbg / AFL++ CoW)"),
+        ("audit-all", "Run all 5 certification suites (50 checks / 500 points: Hardware + Sensors + Network + Unidbg Sandbox + Doctor)"),
+    ):
+        p_diag = sub.add_parser(diag_cmd, help=diag_help)
+        p_diag.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
     sub.add_parser("devices", help="List persisted registered devices in DeviceStore")
-    sub.add_parser("trust", help="Inspect trust score, warmup stage, risk flags & sensor telemetry")
-    sub.add_parser("hardware-dna", help="Inspect full 10-group MetaSec hardware collector matrix (200+ probe points)")
-    sub.add_parser("audit-hardware", help="Run 12-check OSS HardwareAuditEngine (PlayIntegrityFix / android-device-check / trustdevice)")
-    sub.add_parser("audit-sensors", help="Run 8-check OSS SensorAuditEngine (Allan Variance / SDIOS / NOAA WMM2025 / kalibr_allan)")
-    sub.add_parser("audit-network", help="Run 13-check DEX Bytecode & OSS NetworkPacketAuditEngine (AOSP GZIP / TTRequestCompressManager / Cronet / Frontier 0xFEED)")
-    sub.add_parser("audit-unidbg", help="Run 10-check OSS UnidbgNativeSandboxAuditEngine (Dr-TSNG/NativeDetector / Android-Emulator-Hunter / Kanxue Anti-Unidbg / AFL++ CoW)")
-    sub.add_parser("audit-all", help="Run all 5 certification suites (50 checks / 500 points: Hardware + Sensors + Network + Unidbg Sandbox + Doctor)")
     p_boot = sub.add_parser("bootstrap", help="Run 4-step post-registration trust warming & security key collection")
     p_boot.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
     p_boot.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_boot.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_apis = sub.add_parser("apis", help="List all 185+ TikTok API endpoints (Androiky + v36.5.4 DEX bytecode)")
     p_apis.add_argument("--category", default=None, help="Filter by category (device/passport/feed/search/interaction/upload/messaging/music/notification/live/shop/creator)")
@@ -3409,6 +3422,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
     p_age = sub.add_parser("age-device", help="Promote a persisted device into a Long-Lived Veteran Device (user_period=1, backdated install, multi-day history)")
     p_age.add_argument("--days", type=int, default=60, help="Device installation age in days (default: 60)")
+    p_age.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
 
     p_reg = sub.add_parser("register", help="Load or register a device and persist it to DeviceStore")
     p_reg.add_argument("--encrypt", action="store_true", default=True, help="Use native libEncryptor (tt_data=a)")
@@ -3417,10 +3431,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--fresh", action="store_true", help="Force registering a brand new device")
     p_reg.add_argument("--bootstrap", action="store_true", help="Run 4-step post-registration trust bootstrap")
     p_reg.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_reg.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_reinstall = sub.add_parser("reinstall", help="Simulate pm clear on saved device and re-register IID")
     p_reinstall.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
     p_reinstall.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_reinstall.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_call = sub.add_parser("call", help="Call any TikTok API endpoint path")
     p_call.add_argument("method", choices=("GET", "POST"))
@@ -3430,10 +3446,13 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_call.add_argument("--dry-run", action="store_true")
     p_call.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
     p_call.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_call.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_beat = sub.add_parser("token-beat", help="Validate mobile session heartbeat via /passport/token/beat/v2/ with TicketGuard v3")
     p_beat.add_argument("--dry-run", action="store_true")
     p_beat.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_beat.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_beat.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_cbridge = sub.add_parser("import-browser-cookie", help="Convert browser cookies (Header/JSON/Netscape/32-hex) into a pinned Mobile Device Session in DeviceStore")
     p_cbridge.add_argument("--cookie", default="", help="Raw browser cookie string, JSON array, or 32-hex sessionid")
@@ -3444,6 +3463,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_cbridge.add_argument("--live", action="store_true", help="Execute live /passport/token/beat/v2/ & /passport/account/info/v2/ elevation")
     p_cbridge.add_argument("--register-live", action="store_true", help="Register a brand new DID/IID live via /service/2/device_register/ before elevating")
     p_cbridge.add_argument("--adb-serial", default="", help="Also generate ADB WebView SQLite injection commands for a physical device serial")
+    p_cbridge.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_cbridge.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     sub.add_parser("tenants", help="List all registered multi-tenant X-API-Key bindings in DeviceStore")
 
@@ -3454,6 +3475,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_funnel.add_argument("--collect", action="store_true")
     p_funnel.add_argument("--live", action="store_true", help="Execute over live network instead of dry-run bundle preparation")
     p_funnel.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL (overrides the persisted device proxy for this run)")
+    p_funnel.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_funnel.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_login = sub.add_parser("login-account", help="Login TikTok account with 'user|pass|2fa' (TOTP) or 'user|pass|hotmail' (Auto-OTP via D:\\otpHotmail)")
     p_login.add_argument("--credential", default="", help="Account line: 'user|pass|2fa_secret' or 'user|pass|hotmail_email|mail_pass|refresh_token|client_id'")
@@ -3470,6 +3493,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--age-days", type=int, default=45, help="Backdate a fresh device to an N-day veteran before login (0 disables aging; default: 45)")
     p_login.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
     p_login.add_argument("--live", action="store_true", help="Execute live Passport login & Hotmail OTP polling instead of dry-run plan inspection")
+    p_login.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_upload = sub.add_parser("upload-video", help="Execute or dry-run the 5-Stage TikTok Video Upload & Feed Publication pipeline")
     p_upload.add_argument("--video", default="", help="Path to local .mp4 video file (optional in dry-run or binary probe)")
@@ -3495,14 +3519,18 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_upload.add_argument("--slice-size", type=int, default=0, help="TOS slice size in bytes (0 = adaptive >= 2 MiB)")
     p_upload.add_argument("--proxy", default=None, help="Optional proxy URL")
     p_upload.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_upload.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
     p_upload.add_argument("--live", action="store_true", help="Execute over live TikTok VOD/TOS servers instead of dry-run")
+    p_upload.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_prof = sub.add_parser("update-profile", help="Update mobile account nickname, bio, and avatar via /aweme/v1/upload/image/ + /aweme/v1/commit/user/")
     p_prof.add_argument("--nickname", default=None, help="New display nickname")
     p_prof.add_argument("--bio", default=None, help="New profile signature/bio")
     p_prof.add_argument("--avatar", default=None, help="Path to local avatar image file")
     p_prof.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_prof.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
     p_prof.add_argument("--live", action="store_true", help="Execute over live TikTok mobile API instead of dry-run")
+    p_prof.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_totp = sub.add_parser("generate-totp", help="Compute an RFC 6238 6-digit TOTP code from a Base32 2FA secret")
     p_totp.add_argument("--secret", default=None, help="Base32 TOTP 2FA secret (prefer --secret-file)")
@@ -3518,6 +3546,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_hotmail.add_argument("--proxy", default=None, help="Optional proxy URL (prefer --proxy-file)")
     p_hotmail.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing the account proxy URL")
     p_hotmail.add_argument("--timeout", type=float, default=20.0, help="Seconds to wait for a fresh OTP email")
+    p_hotmail.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     register_legacy_cli_subparsers(sub)
     return parser
@@ -3563,8 +3592,9 @@ def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
                 exit_code = int(_dispatch_cli_args(parsed))
         except SystemExit as exc:
             code = exc.code
-            exit_code = code if isinstance(code, int) else (0 if code is None else 1)
-            if code is not None and not isinstance(code, int):
+            is_int_code = isinstance(code, int) and not isinstance(code, bool)
+            exit_code = code if is_int_code else (0 if code is None else 1)
+            if code is not None and not is_int_code:
                 cap_err.write(str(code) + "\n")
         except Exception as exc:
             cap_err.write(f"{type(exc).__name__}: {exc}\n")
@@ -3624,10 +3654,11 @@ def run_cli_entrypoint(argv: list[str] | None = None) -> int:
         return main(argv)
     except SystemExit as exc:
         code = exc.code
-        exit_code = code if isinstance(code, int) else (0 if code is None else 1)
+        is_int_code = isinstance(code, int) and not isinstance(code, bool)
+        exit_code = code if is_int_code else (0 if code is None else 1)
         if exit_code == 0:
             return 0
-        err_msg = str(code) if code and not isinstance(code, int) else f"CLI exited with code {exit_code}"
+        err_msg = str(code) if code and not is_int_code else f"CLI exited with code {exit_code}"
         print(
             json.dumps(
                 {
@@ -3674,6 +3705,16 @@ def _redact_request_headers(headers: dict[str, Any]) -> dict[str, Any]:
     return masked
 
 
+def _require_proxy_if_enforced(proxy_url: str | None, args: argparse.Namespace) -> str | None:
+    clean = (proxy_url or "").strip() or None
+    enforce = bool(getattr(args, "require_proxy", False)) or os.environ.get("TIKTOK_REQUIRE_PROXY", "").strip() == "1"
+    if enforce and not clean:
+        raise SystemExit(
+            f"Proxy required for '{getattr(args, 'cmd', 'command')}' (--proxy-file/--proxy) when --require-proxy or TIKTOK_REQUIRE_PROXY=1 is set"
+        )
+    return clean
+
+
 def _dispatch_cli_args(args: argparse.Namespace) -> int:
     if args.cmd == "generate-totp":
         secret = resolve_secret_cli_arg(args.secret, args.secret_file)
@@ -3688,7 +3729,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         email = (args.email or "").strip()
         password = resolve_secret_cli_arg(args.password, args.password_file) or ""
         refresh_token = resolve_secret_cli_arg(None, args.refresh_token_file) or ""
-        proxy_url = resolve_secret_cli_arg(args.proxy, args.proxy_file)
+        proxy_url = _require_proxy_if_enforced(resolve_secret_cli_arg(args.proxy, args.proxy_file), args)
         client_id = (args.client_id or "").strip()
         if not email:
             raise SystemExit("Provide --email")
@@ -3714,7 +3755,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         print(json.dumps(sdk.health(auto_start=True), indent=2))
         return 0
     if args.cmd == "doctor":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         print(json.dumps(sdk.doctor().to_dict(), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "devices":
@@ -3738,35 +3779,35 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "trust":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         print(json.dumps(_redact_trust_payload(sdk.trust_status()), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "hardware-dna":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         print(json.dumps(sdk.hardware_dna_matrix(), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "audit-hardware":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         print(json.dumps(sdk.audit_hardware().to_dict(), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "audit-sensors":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         print(json.dumps(sdk.audit_sensors().to_dict(), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "audit-network":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         print(json.dumps(sdk.audit_network().to_dict(), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "audit-unidbg":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         print(json.dumps(sdk.audit_unidbg_sandbox().to_dict(), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "audit-all":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         print(json.dumps(sdk.audit_all(), indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "bootstrap":
-        boot_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
+        boot_proxy = _require_proxy_if_enforced(resolve_secret_cli_arg(None, getattr(args, "proxy_file", None)), args)
         sdk = TikTokSDK.from_store(
             region=args.region,
             db_path=args.db,
@@ -3845,7 +3886,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         )
         return 0
     if args.cmd == "age-device":
-        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False)
+        sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         veteran = sdk.mature_to_veteran_device(age_days=args.days)
         print(
             json.dumps(
@@ -3870,7 +3911,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         )
         return 0
     if args.cmd == "register":
-        reg_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
+        reg_proxy = _require_proxy_if_enforced(resolve_secret_cli_arg(None, getattr(args, "proxy_file", None)), args)
         if args.fresh:
             sdk = TikTokSDK(
                 profile=generate_realistic_device(
@@ -3914,7 +3955,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         )
         return 0
     if args.cmd == "reinstall":
-        reinstall_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
+        reinstall_proxy = _require_proxy_if_enforced(resolve_secret_cli_arg(None, getattr(args, "proxy_file", None)), args)
         sdk = TikTokSDK.from_store(
             region=args.region,
             db_path=args.db,
@@ -3926,7 +3967,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         print(json.dumps({"device_id": res.device_id, "install_id": res.install_id, "openudid": res.openudid, "cdid": sdk.profile.cdid}, indent=2))
         return 0
     if args.cmd == "call":
-        call_proxy = resolve_secret_cli_arg(None, args.proxy_file)
+        raw_call_proxy = resolve_secret_cli_arg(None, args.proxy_file)
+        call_proxy = _require_proxy_if_enforced(raw_call_proxy, args) if not args.dry_run else raw_call_proxy
         sdk = TikTokSDK.from_store(
             region=args.region,
             db_path=args.db,
@@ -3955,13 +3997,15 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             print(json.dumps({"status_code": resp.status_code, "ok": resp.ok, "json": resp.json_data or resp.body[:300].decode("utf-8", "replace")}, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "token-beat":
-        beat_proxy = resolve_secret_cli_arg(None, args.proxy_file)
+        raw_beat_proxy = resolve_secret_cli_arg(None, args.proxy_file)
+        beat_proxy = _require_proxy_if_enforced(raw_beat_proxy, args) if not args.dry_run else raw_beat_proxy
         sdk = TikTokSDK.from_store(
             region=args.region,
             db_path=args.db,
             device_id=args.device_id,
             auto_register=False,
             proxy=beat_proxy,
+            seed=getattr(args, "seed", None),
         )
         with sdk._cookie_lock:
             raw_cookies = {**sdk.client.export_cookies(), **sdk.cookie_jar.export_dict()}
@@ -4036,13 +4080,19 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             raw_cookie = Path(args.cookie_file).read_text(encoding="utf-8")
         if not raw_cookie:
             raise SystemExit("Provide --cookie or --cookie-file")
-        cookie_proxy = resolve_secret_cli_arg(args.proxy, args.proxy_file)
+        raw_cookie_proxy = resolve_secret_cli_arg(args.proxy, args.proxy_file)
+        cookie_proxy = (
+            _require_proxy_if_enforced(raw_cookie_proxy, args)
+            if (args.live or args.register_live)
+            else raw_cookie_proxy
+        )
         sdk = TikTokSDK.from_store(
             region=(args.country or args.region).upper(),
             db_path=args.db,
             device_id=args.device_id,
             auto_register=False,
             proxy=cookie_proxy,
+            seed=getattr(args, "seed", None),
         )
         if args.live and sdk.device_id and not args.register_live:
             sdk.ensure_session_trust_ready(send_applog=True)
@@ -4073,12 +4123,15 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "funnel":
+        raw_funnel_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
+        funnel_proxy = _require_proxy_if_enforced(raw_funnel_proxy, args) if args.live else raw_funnel_proxy
         sdk = TikTokSDK.from_store(
             region=args.region,
             db_path=args.db,
             device_id=args.device_id,
             auto_register=False,
-            proxy=resolve_secret_cli_arg(None, getattr(args, "proxy_file", None)),
+            proxy=funnel_proxy,
+            seed=getattr(args, "seed", None),
         )
         f_spec = OrganicFunnelSpec(
             aweme_id=args.aweme_id,
@@ -4112,7 +4165,12 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     break
         if not cred_line:
             raise SystemExit("Provide --credential or --credential-file")
-        login_proxy = resolve_secret_cli_arg(args.proxy, args.proxy_file)
+        raw_login_proxy = resolve_secret_cli_arg(args.proxy, args.proxy_file)
+        login_proxy = (
+            _require_proxy_if_enforced(raw_login_proxy, args)
+            if (args.live or getattr(args, "require_proxy", False))
+            else raw_login_proxy
+        )
         login_ticket = resolve_secret_cli_arg(args.bdturing_ticket, args.bdturing_ticket_file) or ""
         sdk = TikTokSDK.from_store(
             region=args.region,
@@ -4160,7 +4218,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         print(json.dumps(safe_plan, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "upload-video":
-        upload_proxy = resolve_secret_cli_arg(None, args.proxy_file) if args.proxy_file else args.proxy
+        raw_upload_proxy = resolve_secret_cli_arg(None, args.proxy_file) if args.proxy_file else args.proxy
+        upload_proxy = _require_proxy_if_enforced(raw_upload_proxy, args) if args.live else raw_upload_proxy
         sdk_region = (args.country or args.region).upper() if args.country else args.region
         sdk = TikTokSDK.from_store(
             region=sdk_region,
@@ -4168,6 +4227,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             device_id=args.device_id,
             auto_register=False,
             proxy=upload_proxy,
+            seed=getattr(args, "seed", None),
         )
         cookie_elevated = False
         try:
@@ -4280,13 +4340,15 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             return 1
     if args.cmd == "update-profile":
         try:
-            prof_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
+            raw_prof_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
+            prof_proxy = _require_proxy_if_enforced(raw_prof_proxy, args) if args.live else raw_prof_proxy
             sdk = TikTokSDK.from_store(
                 region=args.region,
                 db_path=args.db,
                 device_id=args.device_id,
                 auto_register=False,
                 proxy=prof_proxy,
+                seed=getattr(args, "seed", None),
             )
             if args.live:
                 sdk.ensure_session_trust_ready(dwell_sec=0.0, send_applog=False)

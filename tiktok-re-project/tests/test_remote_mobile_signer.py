@@ -746,6 +746,216 @@ class RemoteMobileSignerTests(unittest.TestCase):
         client = rms.RemoteMobileSignerClient()
         self.assertGreaterEqual(client._ssl_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
 
+    def test_hardware_and_sign_consistency_fixes_for_all_3_defects(self) -> None:
+        import hashlib
+        import struct
+        from Crypto.Cipher import AES
+        from src.crypto_utils import _MASK64, simon256_key_expansion, sm3_hash
+        from src.sdk import TikTokSDK, _build_cli_parser
+        from src.signer import DEFAULT_SIGN_KEY
+        from src.transport_pipeline import MetaSecFrameSignEnricher, MutablePacketContext, TemporalAnchor
+
+        def _dec_varint(buf: bytes, pos: int) -> tuple[int, int]:
+            val, shift = 0, 0
+            while True:
+                b = buf[pos]
+                pos += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    return val, pos
+                shift += 7
+
+        def _dec_pb(buf: bytes) -> dict[int, list[bytes | int]]:
+            out: dict[int, list[bytes | int]] = {}
+            pos = 0
+            while pos < len(buf):
+                tag, pos = _dec_varint(buf, pos)
+                fn, wt = tag >> 3, tag & 7
+                if wt == 0:
+                    v, pos = _dec_varint(buf, pos)
+                    out.setdefault(fn, []).append(v)
+                elif wt == 2:
+                    ln, pos = _dec_varint(buf, pos)
+                    out.setdefault(fn, []).append(buf[pos : pos + ln])
+                    pos += ln
+                else:
+                    break
+            return out
+
+        def _decode_argus_model(token: str) -> str:
+            raw = base64.b64decode(token)
+            aes_key = hashlib.md5(DEFAULT_SIGN_KEY[:16]).digest()
+            aes_iv = hashlib.md5(DEFAULT_SIGN_KEY[16:]).digest()
+            dec = AES.new(aes_key, AES.MODE_CBC, aes_iv).decrypt(raw[2:])
+            pad = dec[-1]
+            b_buf = dec[:-pad]
+            rb = b_buf[1:5]
+            enc_pb = b_buf[9:-2]
+            arr = bytearray(enc_pb[::-1])
+            xor_arr = bytes(arr[:8])
+            for i in range(8, len(arr)):
+                arr[i] ^= xor_arr[i % 4]
+            simon_out = bytes(arr[8:])
+            key_mat = sm3_hash(DEFAULT_SIGN_KEY + rb + DEFAULT_SIGN_KEY)[:32]
+            rk = simon256_key_expansion(list(struct.unpack("<4Q", key_mat)))
+            pt_bytes = bytearray()
+            for i in range(0, len(simon_out), 16):
+                x0, x1 = struct.unpack("<2Q", simon_out[i : i + 16])
+                for r in range(71, -1, -1):
+                    l1 = ((x0 << 1) | (x0 >> 63)) & _MASK64
+                    l8 = ((x0 << 8) | (x0 >> 56)) & _MASK64
+                    l2 = ((x0 << 2) | (x0 >> 62)) & _MASK64
+                    prev0 = (x1 ^ (l1 & l8) ^ l2 ^ rk[r]) & _MASK64
+                    x0, x1 = prev0, x0
+                pt_bytes.extend(x0.to_bytes(8, "little") + x1.to_bytes(8, "little"))
+            pb_pad = pt_bytes[-1]
+            pb = bytes(pt_bytes[:-pb_pad])
+            top = _dec_pb(pb)
+            f23 = _dec_pb(bytes(top[23][0]))
+            return bytes(f23[1][0]).decode("utf-8")
+
+        # Defect 2b: Pure-Python sign_request forwards device_profile.model instead of hardcoding Pixel 7.
+        py_hdrs = sign_request(
+            "https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233",
+            device_id="7716111111111111111",
+            use_unidbg=False,
+            device_profile={"model": "SM-S928B"},
+        )
+        self.assertEqual(_decode_argus_model(py_hdrs["x-argus"]), "SM-S928B")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db1 = str(Path(tmp) / "p1.sqlite")
+            db2 = str(Path(tmp) / "p2.sqlite")
+            lease_path = Path(tmp) / "lease.tok"
+            lease_path.write_text("TUPCL1.payload.sig_secret", encoding="utf-8")
+
+            # Defect 1a: Unregistered placeholder device_id with seed=None is deterministic across runs.
+            sdk1 = TikTokSDK.from_store(region="US", db_path=db1, device_id="7391042900000007919", auto_register=False)
+            sdk2 = TikTokSDK.from_store(region="US", db_path=db2, device_id="7391042900000007919", auto_register=False)
+            self.assertEqual(sdk1.profile.device_model, sdk2.profile.device_model)
+            self.assertEqual(sdk1.profile.openudid, sdk2.profile.openudid)
+            self.assertEqual(sdk1.profile.imei, sdk2.profile.imei)
+            self.assertEqual(sdk1.profile.hardware_dna_hash, sdk2.profile.hardware_dna_hash)
+
+            # Defect 1b: CLI subparsers for all mobile ops accept --seed deterministically.
+            parser = _build_cli_parser()
+            for cmd_args in (
+                ["--db", db1, "--device-id", "7391042900000007919", "token-beat", "--dry-run", "--seed", "acc-seed-42"],
+                ["--db", db1, "--device-id", "7391042900000007919", "import-browser-cookie", "--cookie", "sessionid=abc", "--seed", "acc-seed-42"],
+                ["--db", db1, "--device-id", "7391042900000007919", "funnel", "740001", "--seed", "acc-seed-42"],
+                ["--db", db1, "--device-id", "7391042900000007919", "upload-video", "--video", "clip.mp4", "--seed", "acc-seed-42"],
+                ["--db", db1, "--device-id", "7391042900000007919", "update-profile", "--nickname", "n", "--seed", "acc-seed-42"],
+                ["--db", db1, "--device-id", "7391042900000007919", "reinstall", "--seed", "acc-seed-42"],
+                ["--db", db1, "--device-id", "7391042900000007919", "call", "GET", "/aweme/v1/feed/", "--dry-run", "--seed", "acc-seed-42"],
+                ["--db", db1, "--device-id", "7391042900000007919", "bootstrap", "--seed", "acc-seed-42"],
+            ):
+                parsed = parser.parse_args(cmd_args)
+                self.assertEqual(parsed.seed, "acc-seed-42")
+
+            sdk_seeded_a = TikTokSDK.from_store(region="US", db_path=db1, device_id="7391042900000007919", auto_register=False, seed="acc-seed-42")
+            sdk_seeded_b = TikTokSDK.from_store(region="US", db_path=db2, device_id="7391042900000007919", auto_register=False, seed="acc-seed-42")
+            self.assertEqual(sdk_seeded_a.profile.openudid, sdk_seeded_b.profile.openudid)
+            self.assertEqual(sdk_seeded_a.profile.hardware_dna_hash, sdk_seeded_b.profile.hardware_dna_hash)
+
+            # Defect 2a + Defect 3: Cloud wire payloads include top-level device_type and full frame-sign device_profile.
+            env = {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_LEASE_FILE": str(lease_path),
+                "TIKTOK_REMOTE_SIGN_ONLY": "1",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                prof = {"model": "SM-S928B", "androidId": "openudid_hex_1", "deviceId": "77161", "installId": "77162"}
+                REMOTE_MOBILE_SIGNER.sign_http(
+                    url="https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233",
+                    device_id="77161",
+                    iid="77162",
+                    device_profile=prof,
+                    mode="fast",
+                )
+                self.assertEqual(_MockCloudHandler.seen_bodies[-1].get("device_type"), "SM-S928B")
+
+                REMOTE_MOBILE_SIGNER.sign_envelope(
+                    url="https://api16-normal-useast5.tiktokv.us/aweme/v1/create/aweme/?aid=1233",
+                    device_id="77161",
+                    iid="77162",
+                    device_profile=prof,
+                    mode="fast",
+                )
+                self.assertEqual(_MockCloudHandler.seen_bodies[-1]["sign"].get("device_type"), "SM-S928B")
+
+                sdk_seeded_a.frame_sign("frame-via-sdk", mode=0)
+                body_sdk = _MockCloudHandler.seen_bodies[-1]
+                self.assertIsInstance(body_sdk.get("device_profile"), dict)
+                self.assertEqual(body_sdk["device_profile"].get("model"), sdk_seeded_a.profile.device_model)
+                self.assertEqual(body_sdk["device_profile"].get("androidId"), sdk_seeded_a.profile.openudid)
+
+                ctx = MutablePacketContext(
+                    method="POST",
+                    path="/aweme/v1/create/aweme",
+                    category="upload",
+                    anchor=TemporalAnchor.now(),
+                    profile=sdk_seeded_a.profile,
+                    device_id="77161",
+                    install_id="77162",
+                    sdk=sdk_seeded_a,
+                )
+                MetaSecFrameSignEnricher().enrich(ctx)
+                body_enricher = _MockCloudHandler.seen_bodies[-1]
+                self.assertEqual(body_enricher.get("device_id"), "77161")
+                self.assertEqual(body_enricher.get("iid"), "77162")
+                self.assertIsInstance(body_enricher.get("device_profile"), dict)
+                self.assertEqual(body_enricher["device_profile"].get("model"), sdk_seeded_a.profile.device_model)
+
+                # Code MEDIUM-2: MetaSecFrameSignEnricher uses ctx.profile even when ctx.sdk is None.
+                ctx_no_sdk = MutablePacketContext(
+                    method="POST",
+                    path="/aweme/v1/create/aweme",
+                    category="upload",
+                    anchor=TemporalAnchor.now(),
+                    profile=sdk_seeded_a.profile,
+                    device_id="77161",
+                    install_id="77162",
+                    sdk=None,
+                )
+                MetaSecFrameSignEnricher().enrich(ctx_no_sdk)
+                body_no_sdk = _MockCloudHandler.seen_bodies[-1]
+                self.assertIsInstance(body_no_sdk.get("device_profile"), dict)
+                self.assertEqual(body_no_sdk["device_profile"].get("model"), sdk_seeded_a.profile.device_model)
+
+                # Code LOW: whitespace-only model falls back cleanly to device_type on Cloud and local Pure-Python.
+                REMOTE_MOBILE_SIGNER.sign_http(
+                    url="https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233",
+                    device_id="77161",
+                    device_profile={"model": "   ", "device_type": "M2102K1G"},
+                    mode="fast",
+                )
+                self.assertEqual(_MockCloudHandler.seen_bodies[-1].get("device_type"), "M2102K1G")
+
+        py_ws_hdrs = sign_request(
+            "https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233",
+            device_id="7716111111111111111",
+            use_unidbg=False,
+            device_profile={"model": "   ", "device_type": "M2102K1G"},
+        )
+        self.assertEqual(_decode_argus_model(py_ws_hdrs["x-argus"]), "M2102K1G")
+
+        # Code LOW: empty/whitespace seed does not clone identical devices.
+        from src.device_register import generate_realistic_device
+
+        blank_seen = {generate_realistic_device(region="US", seed="").openudid for _ in range(5)}
+        self.assertGreater(len(blank_seen), 1)
+
+        # Code MEDIUM-3: additional legacy + diagnostic subcommands accept --seed.
+        for extra_args in (
+            ["tiktok-interact", "feed", "--seed", "s42"],
+            ["tiktok-interact", "like", "--aweme-id", "123", "--seed", "s42"],
+            ["tiktok-creator", "stats", "--seed", "s42"],
+            ["age-device", "--days", "30", "--seed", "s42"],
+            ["audit-all", "--seed", "s42"],
+        ):
+            parsed_extra = parser.parse_args(extra_args)
+            self.assertEqual(parsed_extra.seed, "s42")
+
 
 if __name__ == "__main__":
     unittest.main()
