@@ -1129,7 +1129,7 @@ class TikTokSDK:
             "x-metasec-pns-event-id": f"pns_v1_{uuid.uuid4().hex}",
             "x-ss-dp": str(self.client.aid),
             "x-ss-req-ticket": str(req_ticket_ms),
-            "x-tt-dm-status": f"login={is_logged_in};ct=1;rt={1 if has_did else 7}",
+            "x-tt-dm-status": f"login={is_logged_in};ct=1;rt=7",
             "x-tt-pba-enable": "1",
             "x-tt-request-tag": f"t=0;n={0 if has_did else 1}",
             "x-tt-store-region": (self._store_country or self.profile.region).lower(),
@@ -1670,9 +1670,18 @@ class TikTokSDK:
         return self.call("GET", "/tiktok/v1/ultimate/cmpl/settings/")
 
     def send_app_log(self, events: list[dict[str, Any]] | None = None, encrypt: bool = True) -> ApiResponse:
+        now_s = int(time.time())
         payload = self.registrar.build_register_payload_dict(self.profile)
-        payload["header"]["device_id"] = self.device_id
-        payload["header"]["install_id"] = self.install_id
+        hdr = payload["header"]
+        hdr["device_id"] = self.device_id
+        hdr["install_id"] = self.install_id
+        hdr.setdefault("platform", "Android")
+        hdr.setdefault("sys_region", self.profile.region)
+        hdr.setdefault("carrier_region", self.profile.sim_region or self.profile.region)
+        hdr.setdefault("timezone_name", self.profile.tz_name)
+        hdr.setdefault("timezone_offset", self.profile.tz_offset)
+        hdr.setdefault("sdk_version_name", "3.10.3-tiktok.1")
+        payload["time_sync"] = {"server_time": now_s, "local_time": now_s}
         payload["event_v3"] = events or []
         return self.call("POST", "/service/2/app_log/", json_body=payload, encrypt=encrypt, host=self.effective_log_host)
 

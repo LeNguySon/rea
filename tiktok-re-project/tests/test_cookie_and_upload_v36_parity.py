@@ -399,6 +399,33 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
             "http://127.0.0.1:5099/ttencrypt",
         )
 
+    def test_mumu_wave2_and_wave3_dm_status_and_applog_schema_parity(self) -> None:
+        sdk = self._sdk()
+        sdk.client.import_cookies({"sessionid": "11223344556677889900aabbccddeeff"})
+        hdrs = sdk.apk_headers(req_ticket_ms=1796736859848, has_did=True)
+        self.assertEqual(hdrs.get("x-tt-dm-status"), "login=1;ct=1;rt=7")
+        self.assertEqual(hdrs.get("passport-sdk-version"), "6030790")
+        self.assertEqual(hdrs.get("sdk-version"), "2")
+        self.assertEqual(hdrs.get("x-vc-bdturing-sdk-version"), "2.3.8.i18n")
+
+        captured: list[dict] = []
+
+        def fake_call(method: str, path: str, **kwargs):
+            captured.append({"method": method, "path": path, "json_body": kwargs.get("json_body")})
+            return ApiResponse(status_code=200, url=path, headers={}, body=b'{"magic_tag":"ss_app_log","message":"success"}')
+
+        sdk.call = fake_call  # type: ignore[method-assign]
+        sdk.send_app_log(events=[{"event": "launch", "params": {}}], encrypt=True)
+        self.assertEqual(len(captured), 1)
+        body = captured[0]["json_body"]
+        self.assertIn("time_sync", body)
+        self.assertIn("server_time", body["time_sync"])
+        self.assertIn("local_time", body["time_sync"])
+        hdr = body["header"]
+        for key in ("platform", "sys_region", "carrier_region", "timezone_name", "timezone_offset", "sdk_version_name"):
+            self.assertIn(key, hdr, f"Missing live MuMu AppLog header key: {key}")
+        self.assertEqual(hdr["platform"], "Android")
+
 
 if __name__ == "__main__":
     unittest.main()
