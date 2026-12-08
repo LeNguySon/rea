@@ -251,6 +251,12 @@ def _fetch_wallet_raw_safe(sdk: TikTokSDK) -> Any:
         return None
 
 
+def _is_mobile_only_mode() -> bool:
+    from .remote_mobile_signer import is_cloud_mobile_signing_enabled, is_remote_sign_only
+
+    return bool(is_cloud_mobile_signing_enabled() or is_remote_sign_only())
+
+
 def build_full_creator_stats(
     sdk: TikTokSDK,
     *,
@@ -260,6 +266,7 @@ def build_full_creator_stats(
 ) -> dict[str, Any]:
     cookies = sdk.client.export_cookies()
     eff_account = account_id or str(cookies.get("uid_tt") or sdk.device_id or "")
+    mobile_only = _is_mobile_only_mode()
 
     analytics_data: dict[str, Any] = {
         "available": True,
@@ -283,19 +290,23 @@ def build_full_creator_stats(
     with ThreadPoolExecutor(max_workers=6) as pool:
         fut_ov = pool.submit(_fetch_overview_pair, sdk, tz_offset=tz_offset)
         fut_aud = pool.submit(_fetch_audience_safe, sdk, tz_offset=tz_offset)
-        fut_hc = pool.submit(_fetch_hash_count_safe, sdk)
-        fut_ps = pool.submit(_fetch_publish_settings_safe, sdk)
-        fut_studio = pool.submit(_safe_catalog_dict, sdk, "studio_web_user")
-        fut_prof = pool.submit(_safe_catalog_dict, sdk, "user_profile_self")
+        fut_hc = pool.submit(_fetch_hash_count_safe, sdk) if not mobile_only else None
+        fut_ps = pool.submit(_fetch_publish_settings_safe, sdk) if not mobile_only else None
+        fut_studio = pool.submit(_safe_catalog_dict, sdk, "studio_web_user") if not mobile_only else None
+        fut_prof = pool.submit(_safe_catalog_dict, sdk, "user_profile_self_v1" if mobile_only else "user_profile_self")
         fut_wallet = pool.submit(_fetch_wallet_raw_safe, sdk)
         fut_health = pool.submit(fetch_violations_and_health, sdk, account_id=eff_account)
 
         ov_merged, ov_err = fut_ov.result()
         aud = fut_aud.result()
-        hc = fut_hc.result()
-        ps = fut_ps.result()
-        studio_user_json, studio_err = fut_studio.result()
+        hc = fut_hc.result() if fut_hc is not None else {}
+        ps = fut_ps.result() if fut_ps is not None else {}
+        studio_user_json, studio_err = fut_studio.result() if fut_studio is not None else ({}, "")
         prof_json, prof_err = fut_prof.result()
+        if mobile_only and (prof_err or not isinstance(prof_json.get("user"), dict)):
+            fb_prof, fb_err = _safe_catalog_dict(sdk, "user_profile_self")
+            if isinstance(fb_prof.get("user"), dict):
+                prof_json, prof_err = fb_prof, fb_err
         wallet_obj = fut_wallet.result()
         health_rep = fut_health.result()
 
@@ -374,11 +385,12 @@ def build_full_creator_stats(
         analytics_data["error"] = ov_err or prof_err or studio_err
 
     m10n_region_params = {"region": analytics_data["account_country"]}
+    m10n_prefix = "mobile_m10n_" if mobile_only else "creator_m10n_"
     with ThreadPoolExecutor(max_workers=4) as m10n_pool:
-        fut_bal = m10n_pool.submit(_safe_catalog_dict, sdk, "creator_m10n_balance_details", params=m10n_region_params)
-        fut_rew = m10n_pool.submit(_safe_catalog_dict, sdk, "creator_m10n_reward_analytics", params=m10n_region_params)
-        fut_prog = m10n_pool.submit(_safe_catalog_dict, sdk, "creator_m10n_all_programs", params=m10n_region_params)
-        fut_set = m10n_pool.submit(_safe_catalog_dict, sdk, "creator_m10n_settings", params=m10n_region_params)
+        fut_bal = m10n_pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}balance_details", params=m10n_region_params)
+        fut_rew = m10n_pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}reward_analytics", params=m10n_region_params)
+        fut_prog = m10n_pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}all_programs", params=m10n_region_params)
+        fut_set = m10n_pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}settings", params=m10n_region_params)
 
         bal_json, bal_err = fut_bal.result()
         rew_json, rew_err = fut_rew.result()
@@ -559,13 +571,78 @@ def build_full_creator_stats(
     }
 
 
+def _fetch_mobile_creator_videos_raw(
+    sdk: TikTokSDK,
+    *,
+    cursor: int = 0,
+    size: int = 50,
+) -> dict[str, Any]:
+    count_str = str(max(1, min(50, int(size))))
+    cur_str = str(max(0, int(cursor)))
+    pub_params = {"max_cursor": cur_str, "count": count_str, "source": "0", "filter_private": "1", "sov_client_enable": "1"}
+    priv_params = {"max_cursor": cur_str, "count": count_str, "sov_client_enable": "1"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_pub = pool.submit(_safe_catalog_dict, sdk, "user_posts", params=pub_params)
+        fut_priv = pool.submit(_safe_catalog_dict, sdk, "user_private_posts", params=priv_params)
+        pub_json, pub_err = fut_pub.result()
+        priv_json, priv_err = fut_priv.result()
+
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    cutoff_30d = int(datetime.now(timezone.utc).timestamp()) - (30 * 86400)
+    views_30d = 0
+
+    for raw_list, force_private in (
+        (pub_json.get("aweme_list") or [], False),
+        (priv_json.get("aweme_list") or [], True),
+    ):
+        if not isinstance(raw_list, list):
+            continue
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            aid = str(entry.get("aweme_id") or entry.get("item_id") or "")
+            if aid and aid in seen_ids:
+                continue
+            if aid:
+                seen_ids.add(aid)
+            item = dict(entry)
+            st_obj = item.get("status") if isinstance(item.get("status"), dict) else {}
+            if force_private or _safe_int(st_obj.get("private_status")) == 1:
+                item["visibility_type"] = 1
+            elif _safe_int(st_obj.get("private_status")) == 2:
+                item["visibility_type"] = 3
+            else:
+                item.setdefault("visibility_type", 0)
+            if isinstance(item.get("status"), dict):
+                item["in_review"] = bool(st_obj.get("in_reviewing", False))
+                item["status"] = 0
+            stats = item.get("statistics") if isinstance(item.get("statistics"), dict) else {}
+            if _safe_int(item.get("create_time")) >= cutoff_30d:
+                views_30d += _safe_int(stats.get("play_count"))
+            merged.append(item)
+
+    if pub_err and priv_err and not merged:
+        return {"status_code": 500, "error": pub_err or priv_err, "items": [], "views_month": 0, "has_more": False, "next_cursor": 0}
+    return {
+        "status_code": 200,
+        "items": merged,
+        "views_month": views_30d,
+        "has_more": bool(pub_json.get("has_more") or priv_json.get("has_more")),
+        "next_cursor": _safe_int(pub_json.get("max_cursor") or priv_json.get("max_cursor")),
+    }
+
+
 def fetch_remote_creator_videos(
     sdk: TikTokSDK,
     *,
     cursor: int = 0,
     size: int = 50,
 ) -> dict[str, Any]:
-    raw_res = sdk.studio_analytics_suite.fetch_studio_manage_items(cursor=cursor, size=size)
+    if _is_mobile_only_mode():
+        raw_res = _fetch_mobile_creator_videos_raw(sdk, cursor=cursor, size=size)
+    else:
+        raw_res = sdk.studio_analytics_suite.fetch_studio_manage_items(cursor=cursor, size=size)
     raw_items = raw_res.get("items") or []
     violations_rep = fetch_violations_and_health(sdk)
     viol_by_aweme: dict[str, dict[str, Any]] = {
@@ -737,19 +814,19 @@ def fetch_violations_and_health(
     *,
     account_id: str = "",
 ) -> dict[str, Any]:
-    from .remote_mobile_signer import is_cloud_mobile_signing_enabled, is_remote_sign_only
-
     cookies = sdk.client.export_cookies()
     eff_acc = account_id or str(cookies.get("uid_tt") or sdk.device_id or "")
-    mobile_only = is_cloud_mobile_signing_enabled() or is_remote_sign_only()
+    mobile_only = _is_mobile_only_mode()
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         if mobile_only:
+            fut_pen = pool.submit(_safe_catalog_dict, sdk, "mobile_moderation_penalties")
             fut_comm = pool.submit(_safe_catalog_dict, sdk, "violation_list_v1")
             fut_monet = pool.submit(_safe_catalog_dict, sdk, "creator_monetization_violations")
+            penalties_json, raw_pen_err = fut_pen.result()
             comm_viol_json, raw_comm_err = fut_comm.result()
             monet_viol_json, monet_err = fut_monet.result()
-            penalties_json, pen_err = {}, ""
+            pen_err = raw_pen_err if (raw_pen_err and raw_comm_err and monet_err) else ""
             comm_err = raw_comm_err if (raw_comm_err and monet_err) else ""
         else:
             fut_pen = pool.submit(_safe_catalog_dict, sdk, "web_moderation_penalties")
@@ -834,7 +911,7 @@ def fetch_violations_and_health(
         pending_posts.append((aweme_id, vid, post_pen))
 
     enriched_by_aweme: dict[str, dict[str, Any]] = {}
-    enrich_targets = [aweme_id for aweme_id, _, _ in pending_posts[:10] if aweme_id]
+    enrich_targets = [] if mobile_only else [aweme_id for aweme_id, _, _ in pending_posts[:10] if aweme_id]
     if enrich_targets:
         with ThreadPoolExecutor(max_workers=5) as pool:
             futs = {aweme_id: pool.submit(_fetch_post_penalty_detail, sdk, aweme_id) for aweme_id in enrich_targets}

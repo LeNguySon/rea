@@ -560,6 +560,156 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
         self.assertEqual(qs.get("version_code"), ["2023605040"])
         self.assertEqual(qs.get("StoreRegion"), ["IT"])
 
+    def test_mumu_sweeps_a_to_e_mobile_phone_apis_parity(self) -> None:
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from src.api_catalog import TIKTOK_API_CATALOG, resolve_regional_host
+        from src.creator_cli_ops import (
+            build_full_creator_stats,
+            fetch_remote_creator_videos,
+            fetch_violations_and_health,
+        )
+
+        self.assertEqual(
+            resolve_regional_host(region="IT", store_idc="no1a", host_type="webcast"),
+            "https://webcast16-normal-no1a.tiktokv.eu",
+        )
+        self.assertEqual(
+            resolve_regional_host(region="IT", store_idc="no1a", host_type="inapp_web"),
+            "https://www-ttp2.tiktokw.eu",
+        )
+        self.assertEqual(
+            resolve_regional_host(region="US", store_idc="useast5", host_type="inapp_web"),
+            "https://www.tiktok.com",
+        )
+
+        for name in (
+            "user_profile_self_v1",
+            "user_private_posts",
+            "mobile_analytics_insights_v1",
+            "mobile_m10n_landing",
+            "mobile_m10n_settings",
+            "mobile_m10n_all_programs",
+            "mobile_m10n_balance_details",
+            "mobile_m10n_reward_analytics",
+            "mobile_m10n_reward_analytics_per_post",
+            "mobile_moderation_penalties",
+            "mobile_wallet_total_balance",
+            "mobile_studio_platform_page",
+            "mobile_webcast_violation_multi_status",
+        ):
+            self.assertIn(name, TIKTOK_API_CATALOG, f"Missing live-verified mobile spec: {name}")
+            self.assertNotIn(TIKTOK_API_CATALOG[name].host_type, ("web", "webcast_web"))
+
+        sdk = self._sdk()
+        sdk._store_idc = "no1a"
+        sdk.client.import_cookies({"sessionid": "a" * 32, "uid_tt": "7716514521204081697"})
+
+        pen_req = sdk.prepare_catalog_request("mobile_moderation_penalties")
+        self.assertIn("www-ttp2.tiktokw.eu/api/moderation/penalties", pen_req["url"])
+        self.assertIn("is_ags_version=1", pen_req["url"])
+        self.assertFalse(bool(pen_req.get("use_web_transport")))
+
+        tfa_req = sdk.prepare_catalog_request("passport_2fa_get_list")
+        self.assertIn("support_webview=1", tfa_req["url"])
+
+        sent_commit: list[dict] = []
+
+        def fake_exec_commit(req: dict) -> ApiResponse:
+            sent_commit.append(req)
+            return ApiResponse(status_code=200, url=req["url"], headers={}, body=b'{"status_code":0}', json_data={"status_code": 0})
+
+        sdk.client.execute = fake_exec_commit  # type: ignore[method-assign]
+        prof_res = sdk.update_user_profile(signature="hello", dry_run=False)
+        self.assertTrue(prof_res["success"])
+        commit_body = urllib.parse.parse_qs(sent_commit[0]["body"].decode("utf-8"))
+        self.assertEqual(commit_body.get("uid"), ["7716514521204081697"])
+        self.assertEqual(commit_body.get("page_from"), ["1"])
+        self.assertEqual(commit_body.get("signature"), ["hello"])
+        self.assertEqual(commit_body.get("signature_extra"), ["[]"])
+
+        called_specs: list[str] = []
+
+        class _MobileOnlyFakeSdk:
+            def __init__(self) -> None:
+                self.device_id = "7716917918994744865"
+                self.profile = SimpleNamespace(region="IT", language="en")
+                self.client = SimpleNamespace(export_cookies=lambda: {"uid_tt": "7716514521204081697", "sessionid": "a" * 32})
+                self.studio_analytics_suite = SimpleNamespace(
+                    fetch_studio_overview_insights=lambda **_kw: {"views_month": 500},
+                    fetch_audience_intelligence=lambda **_kw: {},
+                    fetch_studio_hash_count=lambda: {},
+                    fetch_publish_settings=lambda: {},
+                    fetch_studio_manage_items=lambda **_kw: (_ for _ in ()).throw(PermissionError("web blocked")),
+                )
+                self.payout_wallet_suite = SimpleNamespace(fetch_payout_wallet_status=lambda **_kw: None)
+
+            def call_catalog(self, name: str, **_kw):
+                called_specs.append(name)
+                if name in ("web_moderation_penalties", "studio_manage_item_list_v1", "studio_web_user"):
+                    raise PermissionError("Web endpoint blocked in mobile-only mode")
+                if name == "mobile_moderation_penalties":
+                    return ApiResponse(
+                        status_code=200,
+                        url="https://www-ttp2.tiktokw.eu/api/moderation/penalties",
+                        headers={},
+                        body=b"{}",
+                        json_data={
+                            "status_code": 0,
+                            "account_penalties": [{"penalty_id": "acc_1", "reason": "strike"}],
+                            "posts_with_penalties": [{"itemId": "7716931500930764071", "penalty_id": "p_1", "penalty_title": "Originality"}],
+                        },
+                    )
+                if name == "user_profile_self_v1":
+                    return ApiResponse(
+                        status_code=200,
+                        url="https://api16-core-no1a.tiktokv.eu/tiktok/user/profile/self/v1",
+                        headers={},
+                        body=b"{}",
+                        json_data={"status_code": 0, "user": {"follower_count": 42, "total_favorited": 100, "aweme_count": 2, "unique_id": "platostark6682"}},
+                    )
+                if name == "user_posts":
+                    return ApiResponse(
+                        status_code=200,
+                        url="https://api16-core-no1a.tiktokv.eu/aweme/v1/aweme/post/",
+                        headers={},
+                        body=b"{}",
+                        json_data={"status_code": 0, "aweme_list": [{"aweme_id": "7710001", "desc": "pub", "statistics": {"play_count": 120}, "video": {"duration": 12000}}]},
+                    )
+                if name == "user_private_posts":
+                    return ApiResponse(
+                        status_code=200,
+                        url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/private/aweme/",
+                        headers={},
+                        body=b"{}",
+                        json_data={"status_code": 0, "aweme_list": [{"aweme_id": "7716931500930764071", "desc": "priv", "status": {"private_status": 1}, "statistics": {"play_count": 0}, "video": {"duration": 10000}}]},
+                    )
+                return ApiResponse(status_code=200, url="https://api16-normal-no1a.tiktokv.eu/", headers={}, body=b"{}", json_data={"status_code": 0})
+
+        with patch.dict(os.environ, {"TIKTOK_REMOTE_SIGN_ONLY": "1"}, clear=False):
+            fake = _MobileOnlyFakeSdk()
+            viol_rep = fetch_violations_and_health(fake)  # type: ignore[arg-type]
+            self.assertTrue(viol_rep["available"])
+            self.assertEqual(viol_rep["strike_count"], 1)
+            self.assertEqual(len(viol_rep["violations"]), 1)
+            self.assertEqual(viol_rep["violations"][0]["aweme_id"], "7716931500930764071")
+            self.assertIn("mobile_moderation_penalties", called_specs)
+            self.assertNotIn("web_moderation_penalties", called_specs)
+
+            stats_rep = build_full_creator_stats(fake, account_id="7716514521204081697")  # type: ignore[arg-type]
+            self.assertEqual(stats_rep["analytics"]["followers"], 42)
+            self.assertIn("mobile_m10n_all_programs", called_specs)
+            self.assertIn("mobile_m10n_reward_analytics", called_specs)
+            self.assertIn("user_profile_self_v1", called_specs)
+
+            vids_rep = fetch_remote_creator_videos(fake)  # type: ignore[arg-type]
+            self.assertTrue(vids_rep["available"])
+            self.assertEqual(vids_rep["item_count"], 2)
+            by_id = {v["aweme_id"]: v for v in vids_rep["items"]}
+            self.assertEqual(by_id["7710001"]["privacy"], "public")
+            self.assertEqual(by_id["7716931500930764071"]["privacy"], "private")
+
 
 if __name__ == "__main__":
     unittest.main()

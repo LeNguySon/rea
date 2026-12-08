@@ -7007,9 +7007,12 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
         ts: int | None = None,
     ) -> dict[str, Any]:
         """Prepare `GET /tiktok/v1/analytics/insights/` overview request (rewards, views, traffic sources, active hours)."""
+        from .remote_mobile_signer import is_cloud_mobile_signing_enabled, is_remote_sign_only
+
         type_reqs = [{"insight_type": t, "data_date_range": date_range} for t in self.OVERVIEW_INSIGHT_TYPES]
+        spec_name = "mobile_analytics_insights_v1" if (is_cloud_mobile_signing_enabled() or is_remote_sign_only()) else "studio_analytics_insights_v1"
         return self.sdk.prepare_catalog_request(
-            "studio_analytics_insights_v1",
+            spec_name,
             params={
                 "type_requests": json.dumps(type_reqs, separators=(",", ":")),
                 "time_offset": str(int(tz_offset)),
@@ -7070,7 +7073,10 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
         ts: int | None = None,
     ) -> dict[str, Any]:
         """Prepare both demographics (`/tiktok/v1/analytics/insights/`) and active-hours/competitors (`/aweme/v2/data/insight/`) requests."""
+        from .remote_mobile_signer import is_cloud_mobile_signing_enabled, is_remote_sign_only
+
         demo_reqs = [{"insight_type": t, "data_date_range": date_range} for t in self.DEMOGRAPHIC_INSIGHT_TYPES]
+        spec_name = "mobile_analytics_insights_v1" if (is_cloud_mobile_signing_enabled() or is_remote_sign_only()) else "studio_analytics_insights_v1"
         aweme_reqs = [
             {"insigh_type": "follower_active_history_hours", "days": 8, "end_days": 1},
             {"insigh_type": "follower_active_history_days", "days": 8, "end_days": 1},
@@ -7079,7 +7085,7 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
         ]
         return {
             "demographics_request": self.sdk.prepare_catalog_request(
-                "studio_analytics_insights_v1",
+                spec_name,
                 params={
                     "type_requests": json.dumps(demo_reqs, separators=(",", ":")),
                     "time_offset": str(int(tz_offset)),

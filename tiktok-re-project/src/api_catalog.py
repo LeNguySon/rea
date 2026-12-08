@@ -63,7 +63,10 @@ HOST_LOG_VA: Final[str] = "https://log-va.tiktokv.com"
 HOST_LOG_USEAST2A: Final[str] = "https://log16-normal-c-useast2a.tiktokv.com"
 HOST_LOG_EU_CLOVER_NO1A: Final[str] = "https://log16-normal-no1a.tiktokv.eu"
 HOST_WEBCAST_USEAST1A: Final[str] = "https://webcast-normal-c-useast1a.tiktokv.com"
+HOST_WEBCAST_EU_NO1A: Final[str] = "https://webcast16-normal-no1a.tiktokv.eu"
+HOST_WEBCAST_APAC_ALISG: Final[str] = "https://webcast16-normal-c-alisg.tiktokv.com"
 HOST_WEBCAST_WEB: Final[str] = "https://webcast.tiktok.com"
+HOST_INAPP_WEB_EU: Final[str] = "https://www-ttp2.tiktokw.eu"
 HOST_SEARCH_EU_NO1A: Final[str] = "https://search32-normal-no1a.tiktokv.eu"
 HOST_SEARCH_APAC_ALISG: Final[str] = "https://search32-normal-alisg.tiktokv.com"
 HOST_SEARCH_AMER_USEAST1A: Final[str] = "https://search32-normal-useast1a.tiktokv.com"
@@ -113,7 +116,15 @@ def resolve_regional_host(region: str = "US", store_idc: str = "", host_type: st
             return HOST_SEARCH_APAC_ALISG
         return HOST_SEARCH_AMER_USEAST1A
     if ht == "webcast":
+        if idc in _EU_IDCS or (not idc and reg in _EMEA_COUNTRIES):
+            return HOST_WEBCAST_EU_NO1A
+        if idc in _APAC_IDCS or (not idc and reg in _APAC_COUNTRIES):
+            return HOST_WEBCAST_APAC_ALISG
         return HOST_WEBCAST_USEAST1A
+    if ht == "inapp_web":
+        if idc in _EU_IDCS or (not idc and reg in _EMEA_COUNTRIES):
+            return HOST_INAPP_WEB_EU
+        return HOST_WEB_TIKTOK
     if ht == "webcast_web":
         return HOST_WEBCAST_WEB
     if ht == "web":
@@ -324,6 +335,8 @@ class Endpoints:
     MULTI_AWEME_DETAIL = "/aweme/v1/multi/aweme/detail/"
     USER_PROFILE_OTHER = "/aweme/v1/user/profile/other/"
     USER_PROFILE_SELF = "/aweme/v1/user/profile/self/"
+    USER_PROFILE_SELF_V1 = "/tiktok/user/profile/self/v1"
+    USER_PRIVATE_POSTS = "/aweme/v1/private/aweme/"
     USER_SETTINGS = "/aweme/v1/user/settings/"
     USER_SET_SETTINGS = "/aweme/v1/user/set/settings/"
     USER_UNIQUEID_CHECK = "/aweme/v1/user/uniqueid/"
@@ -455,8 +468,12 @@ class Endpoints:
     CREATOR_M10N_LANDING = "/tiktok/v1/creator/m10n_center/landing"
     CREATOR_M10N_BALANCE_DETAILS = "/tiktok/v1/creator/m10n_center/balance_details"
     CREATOR_M10N_REWARD_ANALYTICS = "/tiktok/v1/creator/m10n_center/reward_analytics"
+    CREATOR_M10N_REWARD_ANALYTICS_PER_POST = "/tiktok/v1/creator/m10n_center/reward_analytics_per_post"
     CREATOR_M10N_SETTINGS = "/tiktok/v1/creator/m10n_center/settings"
     CREATOR_M10N_TASK_LIST = "/tiktok/v1/creator/m10n_center/task_list"
+    STUDIO_PLATFORM_PAGE = "/tiktok/v1/studio_platform/page"
+    WEBCAST_WALLET_TOTAL_BALANCE = "/webcast/wallet_api/get_total_balance"
+    WEBCAST_VIOLATION_MULTI_STATUS = "/webcast/perception/violation/multi_status/"
     CREATOR_ACADEMY_FILTER = "/tiktok/v1/creator/academy/filter/"
     STUDIO_RESOURCES_V1 = "/tiktok/studio/resources/v1/"
     METRICS_GET_STATUS = "/aweme/v1/metrics/getStatus/"
@@ -584,13 +601,13 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("passport_shark_safe_verify_v2", "passport", "POST", Endpoints.PASSPORT_SHARK_SAFE_VERIFY_V2, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes.dex", "classes15.dex"), description="Shark safe_verify security challenge gate (v2)"),
         ApiEndpointSpec("passport_shark_safe_verify_manage", "passport", "POST", Endpoints.PASSPORT_SHARK_SAFE_VERIFY_MANAGE, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Shark safe_verify gate for 2FA management"),
         ApiEndpointSpec("passport_2fa_available_ways", "passport", "GET", Endpoints.PASSPORT_2FA_AVAILABLE_WAYS, "passport_va", None, False, True, True, 3, dex_sources=("classes15.dex",), description="List available 2FA verification methods"),
-        ApiEndpointSpec("passport_2fa_get_list", "passport", "GET", Endpoints.PASSPORT_2FA_GET_LIST, "passport_va", None, False, True, True, 3, dex_sources=("classes15.dex",), description="List enabled 2FA verification methods"),
+        ApiEndpointSpec("passport_2fa_get_list", "passport", "GET", Endpoints.PASSPORT_2FA_GET_LIST, "passport_va", None, False, True, True, 3, default_params={"support_webview": "1"}, dex_sources=("classes15.dex",), description="List enabled 2FA verification methods"),
         ApiEndpointSpec("passport_2fa_add", "passport", "POST", Endpoints.PASSPORT_2FA_ADD, "passport_va", _FORM_CT, False, True, True, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Enable a 2FA method using a safe_verify ticket"),
         ApiEndpointSpec("passport_2fa_remove", "passport", "POST", Endpoints.PASSPORT_2FA_REMOVE, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Disable a specific 2FA method"),
         ApiEndpointSpec("passport_2fa_remove_all", "passport", "POST", Endpoints.PASSPORT_2FA_REMOVE_ALL, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Disable all 2FA methods"),
         ApiEndpointSpec("passport_2fa_add_auth_device", "passport", "POST", Endpoints.PASSPORT_2FA_ADD_AUTH_DEVICE, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Add current device to 2FA trusted devices list"),
         ApiEndpointSpec("passport_2fa_remove_auth_device", "passport", "POST", Endpoints.PASSPORT_2FA_REMOVE_AUTH_DEVICE, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Remove a device from 2FA trusted devices list"),
-        ApiEndpointSpec("passport_2fa_get_auth_device_list", "passport", "GET", Endpoints.PASSPORT_2FA_GET_AUTH_DEVICE_LIST, "passport_va", None, False, True, True, 2, dex_sources=("classes15.dex",), description="List 2FA trusted devices"),
+        ApiEndpointSpec("passport_2fa_get_auth_device_list", "passport", "GET", Endpoints.PASSPORT_2FA_GET_AUTH_DEVICE_LIST, "passport_va", None, False, True, True, 2, default_params={"support_webview": "1"}, dex_sources=("classes15.dex",), description="List 2FA trusted devices"),
         ApiEndpointSpec("passport_safe_login_device_list", "passport", "GET", Endpoints.PASSPORT_SAFE_LOGIN_DEVICE_LIST, "passport_va", None, False, True, True, 2, dex_sources=("classes15.dex",), description="List active logged-in devices on account"),
         ApiEndpointSpec("passport_safe_recommend_device_list", "passport", "GET", Endpoints.PASSPORT_SAFE_RECOMMEND_DEVICE_LIST, "passport_va", None, False, True, True, 2, dex_sources=("classes15.dex",), description="List recommended devices for 2FA verification"),
         ApiEndpointSpec("passport_totp_register_v2", "passport", "POST", Endpoints.PASSPORT_TOTP_REGISTER_V2, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Register authenticator app TOTP secret (v2)"),
@@ -613,7 +630,9 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("video_detail", "feed", "GET", Endpoints.AWEME_DETAIL, "api", None, False, False, False, 1, default_params={"request_source": "0"}, web_mirror_path="/api/item/detail/", dex_sources=("classes12.dex", "classes14.dex", "classes18.dex"), description="Fetch single video detail by aweme_id"),
         ApiEndpointSpec("multi_video_detail", "feed", "POST", Endpoints.MULTI_AWEME_DETAIL, "api", _FORM_CT, False, False, True, 1, default_payload={"request_source": "0"}, dex_sources=("classes11.dex", "classes12.dex", "classes14.dex"), description="Batch lookup multiple videos by aweme_ids JSON list"),
         ApiEndpointSpec("user_profile", "feed", "GET", Endpoints.USER_PROFILE_OTHER, "api", None, False, False, False, 2, default_params={"address_book_access": "0"}, web_mirror_path="/api/user/detail/", dex_sources=("classes11.dex", "classes12.dex", "classes14.dex"), description="Fetch public user profile by sec_user_id or user_id"),
-        ApiEndpointSpec("user_profile_self", "feed", "GET", Endpoints.USER_PROFILE_SELF, "api", None, False, True, False, 1, dex_sources=("classes.dex", "classes12.dex", "classes14.dex"), description="Fetch authenticated user's own profile"),
+        ApiEndpointSpec("user_profile_self", "feed", "GET", Endpoints.USER_PROFILE_SELF, "api", None, False, True, False, 1, default_params={"address_book_access": "2", "from": "0", "scene_id": "700"}, dex_sources=("classes.dex", "classes12.dex", "classes14.dex"), description="Fetch authenticated user's own profile"),
+        ApiEndpointSpec("user_profile_self_v1", "feed", "GET", Endpoints.USER_PROFILE_SELF_V1, "api", None, False, True, False, 1, default_params={"scene_id": "101", "from": "0", "exp_diff": "15"}, dex_sources=("classes12.dex",), description="Fetch authenticated user's own profile (v36.5.4 primary)"),
+        ApiEndpointSpec("user_private_posts", "feed", "GET", Endpoints.USER_PRIVATE_POSTS, "api", None, False, True, False, 2, default_params={"sov_client_enable": "1", "max_cursor": "0", "count": "20"}, dex_sources=("classes12.dex",), description="List private videos posted by authenticated user"),
         ApiEndpointSpec("user_settings", "feed", "GET", Endpoints.USER_SETTINGS, "api", None, False, True, False, 1, dex_sources=("classes12.dex", "classes15.dex"), description="Fetch authenticated user account settings"),
         ApiEndpointSpec("user_set_settings", "feed", "POST", Endpoints.USER_SET_SETTINGS, "api", _FORM_CT, False, True, True, 2, dex_sources=("classes.dex", "classes14.dex"), description="Update user account privacy/preference settings"),
         ApiEndpointSpec("user_uniqueid_check", "feed", "GET", Endpoints.USER_UNIQUEID_CHECK, "api", None, False, True, False, 2, dex_sources=("classes.dex", "classes14.dex"), description="Validate or update unique_id handle"),
@@ -805,6 +824,17 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("creator_account_standing_web", "creator", "GET", Endpoints.CREATOR_ACCOUNT_STANDING_WEB, "web", None, False, True, False, 2, description="Creator Center Web account standing & active strikes check"),
         ApiEndpointSpec("creator_violation_web", "creator", "GET", Endpoints.CREATOR_VIOLATION_WEB, "web", None, False, True, False, 2, description="Creator Center Web violations & penalty points history"),
         ApiEndpointSpec("creator_item_list_web", "creator", "GET", Endpoints.CREATOR_ITEM_LIST_WEB, "web", None, False, True, False, 2, description="Creator Center Web video item list"),
+        ApiEndpointSpec("mobile_analytics_insights_v1", "creator", "GET", Endpoints.STUDIO_ANALYTICS_INSIGHTS_V1, "api", None, False, True, False, 2, default_params={"is_dark_mode": "false", "request_tag_from": ""}, description="Native mobile TikTok Studio analytics insights"),
+        ApiEndpointSpec("mobile_m10n_landing", "creator", "GET", Endpoints.CREATOR_M10N_LANDING, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile monetization center landing"),
+        ApiEndpointSpec("mobile_m10n_settings", "creator", "GET", Endpoints.CREATOR_M10N_SETTINGS, "api", None, False, True, False, 2, default_params={"request_tag_from": ""}, description="Native mobile monetization settings"),
+        ApiEndpointSpec("mobile_m10n_all_programs", "creator", "GET", Endpoints.CREATOR_M10N_ALL_PROGRAMS, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile monetization all programs"),
+        ApiEndpointSpec("mobile_m10n_balance_details", "creator", "GET", Endpoints.CREATOR_M10N_BALANCE_DETAILS, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile monetization balance details"),
+        ApiEndpointSpec("mobile_m10n_reward_analytics", "creator", "GET", Endpoints.CREATOR_M10N_REWARD_ANALYTICS, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile monetization reward analytics"),
+        ApiEndpointSpec("mobile_m10n_reward_analytics_per_post", "creator", "GET", Endpoints.CREATOR_M10N_REWARD_ANALYTICS_PER_POST, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile per-post reward analytics"),
+        ApiEndpointSpec("mobile_moderation_penalties", "creator", "GET", Endpoints.WEB_MODERATION_PENALTIES, "inapp_web", None, False, True, False, 2, default_params={"request_tag_from": "", "is_ags_version": "1"}, description="Native mobile Account Check moderation penalties"),
+        ApiEndpointSpec("mobile_wallet_total_balance", "creator", "GET", Endpoints.WEBCAST_WALLET_TOTAL_BALANCE, "webcast", None, False, True, False, 2, default_params={"webcast_sdk_version": "3560", "es_version": "3"}, description="Native mobile Webcast total wallet balance"),
+        ApiEndpointSpec("mobile_studio_platform_page", "creator", "GET", Endpoints.STUDIO_PLATFORM_PAGE, "api", None, False, True, False, 2, default_params={"has_studio_installed": "false", "ui_schema_version": "v1", "scene": "1"}, description="Native mobile TikTok Studio platform page"),
+        ApiEndpointSpec("mobile_webcast_violation_multi_status", "creator", "GET", Endpoints.WEBCAST_VIOLATION_MULTI_STATUS, "webcast", None, False, True, False, 2, default_params={"webcast_sdk_version": "3560", "es_version": "3"}, description="Native mobile Webcast violation multi-status"),
     ]
     catalog: dict[str, ApiEndpointSpec] = {}
     for s in specs:

@@ -2596,11 +2596,15 @@ class TikTokSDK:
                     "unique_id": "",
                 }
 
-        commit_payload = {"page_from": "0"}
+        commit_payload: dict[str, str] = {"page_from": "1"}
+        uid_val = str((self.client.export_cookies() or {}).get("uid_tt") or "").strip()
+        if uid_val:
+            commit_payload["uid"] = uid_val
         if clean_nick is not None:
             commit_payload["nickname"] = clean_nick
         if clean_bio is not None:
             commit_payload["signature"] = clean_bio
+            commit_payload["signature_extra"] = "[]"
         if avatar_uri:
             commit_payload["avatar_uri"] = avatar_uri
 
