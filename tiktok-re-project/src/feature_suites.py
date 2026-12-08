@@ -8686,10 +8686,40 @@ class TikTokVideoUploadOrchestrator:
                 "SpaceName": sts2_auth.space_name,
                 "UploadNum": "1",
             }
+            if str(sts2_auth.space_name or "").strip().lower() != "tiktok":
+                store_reg = (getattr(self.sdk, "_store_country", "") or self.sdk.profile.region or "").upper()
+                apply_extra.update({
+                    "UseQuic": "false",
+                    "appid": str(self.sdk.client.aid),
+                    "version_code": "2023605040",
+                    "update_version_code": "2023605040",
+                    "net_type": str(self.sdk.profile.access or "wifi"),
+                    "Region": str(self.sdk.profile.region or "US").upper(),
+                    "carrier_region": str(self.sdk.profile.sim_region or self.sdk.profile.region or "US").upper(),
+                })
+                if store_reg:
+                    apply_extra["StoreRegion"] = store_reg
+                if self.sdk.device_id:
+                    apply_extra["did"] = str(self.sdk.device_id)
+            from urllib.parse import urlsplit as _urlsplit
+
+            candidate_vod_hosts: list[str] = list(sts2_auth.upload_hosts)
+            auth_resp_host = _urlsplit(
+                str(getattr(auth_resp, "url", "") or self.sdk.effective_api_host or "")
+            ).netloc.strip()
+            if auth_resp_host and auth_resp_host not in candidate_vod_hosts:
+                is_enclave_auth = any(
+                    tok in auth_resp_host.lower()
+                    for tok in (".tiktokv.eu", "useastred", "no1a", "useast5", "useast8")
+                )
+                if is_enclave_auth and candidate_vod_hosts and candidate_vod_hosts[0].lower() == "api-va.tiktokv.com":
+                    candidate_vod_hosts.insert(0, auth_resp_host)
+                else:
+                    candidate_vod_hosts.append(auth_resp_host)
             apply_resp = None
             apply_json: dict[str, Any] = {}
             vod_info: dict[str, str] = {}
-            for cand_host in sts2_auth.upload_hosts:
+            for cand_host in candidate_vod_hosts:
                 apply_req = self.sdk.video_uploader.build_vod_top_v1_request(
                     method="GET",
                     action="ApplyUploadInner",

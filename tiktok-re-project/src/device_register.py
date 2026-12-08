@@ -854,7 +854,7 @@ class TikTokDeviceRegistrar:
             "x-bd-client-key": "dzBzEgAjS8_YVF_DEFAULT_PIN",
             "x-bd-kmsv": "1",
             "x-metasec-event-source": "native",
-            "x-metasec-pns-event-id": f"pns_v1_{uuid.uuid4().hex}",
+            "x-metasec-pns-event-id": str(uuid.uuid4()),
             "x-ss-req-ticket": anchor.rticket_str,
             "x-ss-stub": stub,
             "x-tt-dm-status": "login=0;ct=0;rt=7",

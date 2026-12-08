@@ -426,6 +426,140 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
             self.assertIn(key, hdr, f"Missing live MuMu AppLog header key: {key}")
         self.assertEqual(hdr["platform"], "Android")
 
+    def test_mumu_wave4_useastred_vod_fallback_pns_uuid_and_create_aweme_parity(self) -> None:
+        import json
+        import uuid as _uuid
+
+        sdk = self._sdk()
+        hdrs = sdk.apk_headers(req_ticket_ms=1796738130805, has_did=True)
+        pns_id = hdrs["x-metasec-pns-event-id"]
+        self.assertFalse(pns_id.startswith("pns_v1_"))
+        self.assertEqual(_uuid.UUID(pns_id).version, 4)
+
+        spec = ExtendedPublishVideoSpec(
+            video_id="v26044gc0000synth",
+            caption="wave4 private",
+            privacy=VideoPrivacy.PRIVATE,
+            video_width=720,
+            video_height=1280,
+            video_bitrate=5822000,
+            video_fps=30,
+            video_duration_ms=10000,
+        )
+        form = TikTokVideoUploadEngine.build_create_aweme_form_payload(spec)
+        self.assertIn("c2pa_info", form)
+        self.assertNotIn("c2pa", form)
+        c2pa_obj = json.loads(form["c2pa_info"])
+        self.assertIn("is_tiktok", c2pa_obj)
+        self.assertEqual(form["content_type"], "video")
+        self.assertEqual(form["now_media_type"], "post")
+        self.assertEqual(form["initial_privacy_status"], "private")
+        self.assertEqual(form["video_cnt"], "1")
+        self.assertEqual(form["pic_cnt"], "0")
+        self.assertEqual(form["is_multi_content"], "0")
+        self.assertEqual(form["mixed_type"], "0")
+        self.assertEqual(form["segment_count"], "1")
+        self.assertEqual(form["segment_durations"], "10.000")
+        self.assertEqual(form["allow_create_sticker"], "1")
+        self.assertEqual(form["allow_adding_to_story"], "1")
+        imp = json.loads(form["import_video_info"])
+        self.assertEqual(imp, [{"h": 1280, "w": 720, "b": 5822, "e": 30}])
+
+        orch = TikTokVideoUploadOrchestrator(sdk)
+        sdk._store_country = "IT"
+        captured_urls: list[str] = []
+
+        def fake_call_catalog(name: str, **kwargs):
+            if name == "upload_authkey":
+                auth_payload = {
+                    "status_code": 0,
+                    "video_config": {
+                        "videoHostName": "api-va.tiktokv.com",
+                        "fileHostName": "tos-useast2a16-up.tiktokcdn.com",
+                        "uploadRegion": "US",
+                        "sliceSize": 524288,
+                        "authorization2": {
+                            "access_key_id": "AKTP_USEASTRED",
+                            "secret_access_key": "SKTP_USEASTRED",
+                            "session_token": "STTP_USEASTRED",
+                            "space_name": "musical.ly",
+                        },
+                    },
+                }
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-core-useastred.tiktokv.eu/aweme/v1/upload/authkey/",
+                    headers={},
+                    body=json.dumps(auth_payload).encode("utf-8"),
+                    json_data=auth_payload,
+                )
+            pub_payload = {"status_code": 0, "aweme": {"aweme_id": "7716931500930764071"}}
+            return ApiResponse(
+                status_code=200,
+                url="https://api16-core-useastred.tiktokv.eu/aweme/v1/create/aweme/",
+                headers={},
+                body=json.dumps(pub_payload).encode("utf-8"),
+                json_data=pub_payload,
+            )
+
+        def fake_dispatch(*, method: str, url: str, headers: dict, body: bytes = b"", timeout_sec: float = 20.0) -> ApiResponse:
+            captured_urls.append(url)
+            if "Action=ApplyUploadInner" in url:
+                if "api-va.tiktokv.com" in url:
+                    err_payload = {"ResponseMetadata": {"Error": {"CodeN": 100029, "Code": "CheckAuthenticationError"}}}
+                    return ApiResponse(
+                        status_code=200,
+                        url=url,
+                        headers={},
+                        body=json.dumps(err_payload).encode("utf-8"),
+                        json_data=err_payload,
+                    )
+                ok_payload = {
+                    "Result": {
+                        "InnerUploadAddress": {
+                            "UploadNodes": [{
+                                "Vid": "v26044gc0000synth",
+                                "UploadHost": "tos-useast2b19-up.tiktokcdn-eu.com",
+                                "SessionKey": "sk_eu_red",
+                                "StoreInfos": [{"StoreUri": "tos-useast2a-v-0068c001-euttp/vid", "Auth": "auth_eu", "UploadID": "up_eu"}],
+                            }]
+                        }
+                    }
+                }
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=json.dumps(ok_payload).encode("utf-8"),
+                    json_data=ok_payload,
+                )
+            if "Action=CommitUploadInner" in url:
+                c_payload = {"Result": {"Results": [{"Vid": "v26044gc0000synth", "VideoMeta": {"Width": 720, "Height": 1280, "Duration": 10.0}}]}}
+                return ApiResponse(status_code=200, url=url, headers={}, body=json.dumps(c_payload).encode("utf-8"), json_data=c_payload)
+            return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+
+        sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+        orch._dispatch_raw_request = fake_dispatch  # type: ignore[method-assign]
+        res = orch.execute_upload(
+            VideoUploadTask(
+                video_bytes=b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 1024,
+                caption="wave4 private",
+                privacy=VideoPrivacy.PRIVATE,
+                run_content_precheck=False,
+                emit_applog_precondition=False,
+            ),
+            dry_run=False,
+        )
+        self.assertTrue(res.success, res.error_message)
+        apply_urls = [u for u in captured_urls if "Action=ApplyUploadInner" in u]
+        self.assertEqual(len(apply_urls), 1)
+        self.assertIn("api16-core-useastred.tiktokv.eu", apply_urls[0])
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(apply_urls[0]).query)
+        self.assertEqual(qs.get("UseQuic"), ["false"])
+        self.assertEqual(qs.get("appid"), ["1233"])
+        self.assertEqual(qs.get("version_code"), ["2023605040"])
+        self.assertEqual(qs.get("StoreRegion"), ["IT"])
+
 
 if __name__ == "__main__":
     unittest.main()

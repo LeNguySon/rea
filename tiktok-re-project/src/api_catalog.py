@@ -2268,34 +2268,56 @@ class TikTokVideoUploadEngine:
 
         c_id = spec.creation_id or str(uuid.uuid4())
         is_priv = "1" if spec.privacy == VideoPrivacy.PRIVATE else ("2" if spec.privacy == VideoPrivacy.FRIENDS else "0")
+        init_priv = "private" if spec.privacy == VideoPrivacy.PRIVATE else ("friends" if spec.privacy == VideoPrivacy.FRIENDS else "public")
+        dur_str = f"{spec.video_duration_ms / 1000.0:.3f}"
+        c2pa_default = '{"aigc_src":"","dedup_src":"","is_capcut":false,"is_tiktok":false,"total_err":0,"total_img":0,"total_src":0,"total_vid":0,"upload_dur":0.0}'
+        c2pa_val = spec.c2pa_manifest if (spec.c2pa_manifest and spec.c2pa_manifest != "{}") else c2pa_default
+        bitrate_kbps = max(1, int(spec.video_bitrate) // 1000) if int(spec.video_bitrate) > 10000 else max(1, int(spec.video_bitrate))
         out: dict[str, str] = {
             "video_id": spec.video_id,
             "material_id": spec.video_id,
             "new_sdk": "1",
+            "mixed_type": "0",
+            "video_cnt": "1",
+            "pic_cnt": "0",
+            "is_multi_content": "0",
+            "content_type": "video",
+            "now_media_type": "post",
             "cover_tsp": str(spec.cover_tsp),
             "text": spec.caption,
             "text_extra": "[]",
             "privacy_setting": str(int(spec.privacy)),
             "is_private": is_priv,
+            "initial_privacy_status": init_priv,
             "item_comment": "0" if spec.allow_comment else "1",
             "item_duet": "0" if spec.allow_duet else "1",
             "item_stitch": "0" if spec.allow_stitch else "1",
             "item_react": "0" if spec.allow_react else "1",
+            "allow_create_sticker": "1",
+            "allow_adding_to_story": "1",
             "shoot_way": spec.shoot_way,
             "creation_id": c_id,
             "music_id": spec.music_id,
             "original": "1" if spec.is_original_sound else "0",
             "aigc_info": json.dumps({"aigc_label_type": spec.aigc_label_type}, separators=(",", ":")),
-            "c2pa": spec.c2pa_manifest,
+            "c2pa_info": c2pa_val,
             "source_type": spec.source_type,
             "anchors": json.dumps(spec.anchors, separators=(",", ":")) if spec.anchors else "[]",
+            "import_video_info": json.dumps(
+                [{"h": int(spec.video_height), "w": int(spec.video_width), "b": bitrate_kbps, "e": int(spec.video_fps)}],
+                separators=(",", ":"),
+            ),
             "video_width": str(spec.video_width),
             "video_height": str(spec.video_height),
             "video_bitrate": str(spec.video_bitrate),
             "video_fps": str(spec.video_fps),
             "file_fps": str(spec.video_fps),
-            "duration": f"{spec.video_duration_ms / 1000.0:.3f}",
+            "duration": dur_str,
+            "segment_count": "1",
+            "segment_durations": dur_str,
             "is_long_video": "1" if spec.video_duration_ms >= 60000 else "0",
+            "is_tiktok_story": "0",
+            "is_sub_only_video": "0",
             "is_hard_code": "1",
             "content_reuse_permission": "1",
             "audio_codec": spec.audio_codec,

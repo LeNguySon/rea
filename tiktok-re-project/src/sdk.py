@@ -1126,7 +1126,7 @@ class TikTokSDK:
             "x-bd-client-key": self._bd_client_key,
             "x-bd-kmsv": self._bd_kmsv,
             "x-metasec-event-source": "native",
-            "x-metasec-pns-event-id": f"pns_v1_{uuid.uuid4().hex}",
+            "x-metasec-pns-event-id": str(uuid.uuid4()),
             "x-ss-dp": str(self.client.aid),
             "x-ss-req-ticket": str(req_ticket_ms),
             "x-tt-dm-status": f"login={is_logged_in};ct=1;rt=7",
