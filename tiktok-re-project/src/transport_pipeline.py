@@ -601,7 +601,6 @@ class SocialInteractionEngagementEnricher:
         # 5. Comment Delete (`CommentApi.java:81-86`, `CommentApiV2.java:29`)
         elif norm == "/aweme/v1/comment/delete" and ctx.form_body is not None:
             ctx.form_body.setdefault("channel_id", resolved_cid)
-            ctx.form_body.setdefault("action", "1")
             ctx.form_body.setdefault("scenario", "0")
 
         # 6. Comment Like / Digg (`CommentApi.java:88-104`, `CommentLikeViewModel.java:159`)
@@ -2093,7 +2092,7 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
     Android Cronet HTTP/2 frame parameters (`SETTINGS`, `WINDOW_UPDATE=15663105`, `masp` pseudo-headers)
     and automatic fallback to `PrimpBoringSSLTransport` when `curl_cffi` is not installed."""
 
-    AKAMAI_HTTP2_SETTINGS: Final[str] = "1:65536;2:0;4:6291456;6:262144"
+    AKAMAI_HTTP2_SETTINGS: Final[str] = "1:65536;2:0;3:1000;4:6291456;6:262144"
     AKAMAI_HTTP2_WINDOW_UPDATE: Final[int] = 15_663_105
     AKAMAI_PSEUDO_HEADERS_ORDER: Final[str] = "masp"
     supports_worker_clone: bool = True
@@ -2116,7 +2115,7 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
         self,
         *,
         proxy_url: str | None = None,
-        impersonate: str = "chrome",
+        impersonate: str = "chrome107",
         enable_radio_jitter: bool = False,
         quic_engine: TikTokQuicCronetEngine | None = None,
         fallback_transport: TikTokTransportAdapter | None = None,
@@ -2689,7 +2688,7 @@ class TikTokSDKDoctor:
 
 # Canonical Akamai HTTP/2 Passive Fingerprint for Chromium Cronet / Android BoringSSL (`libsscronet.so`)
 # Verified against `Pagpeter/TrackMe` (`tls.peet.ws`), `lwthiker/curl-impersonate`, and `Danny-Dasilva/CycleTLS`
-CRONET_AKAMAI_H2_FINGERPRINT: Final[str] = "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"
+CRONET_AKAMAI_H2_FINGERPRINT: Final[str] = "1:65536;2:0;3:1000;4:6291456;6:262144|15663105|0|m,a,s,p"
 
 
 def compute_ja4h_fingerprint(method: str, headers: dict[str, str], *, http_version: str = "20") -> str:
@@ -2758,6 +2757,7 @@ def compute_akamai_h2_fingerprint(
     *,
     header_table_size: int = 65536,
     enable_push: int = 0,
+    max_concurrent_streams: int = 1000,
     initial_window_size: int = 6291456,
     max_header_list_size: int = 262144,
     window_update: int = 15663105,
@@ -2765,7 +2765,10 @@ def compute_akamai_h2_fingerprint(
     pseudo_headers: str = "m,a,s,p",
 ) -> str:
     """Synthesize the canonical Akamai HTTP/2 passive fingerprint (`Pagpeter/TrackMe` / `tls.peet.ws` / `curl-impersonate`)."""
-    settings = f"1:{header_table_size};2:{enable_push};4:{initial_window_size};6:{max_header_list_size}"
+    settings = (
+        f"1:{header_table_size};2:{enable_push};3:{max_concurrent_streams};"
+        f"4:{initial_window_size};6:{max_header_list_size}"
+    )
     return f"{settings}|{window_update}|{priority_spec}|{pseudo_headers}"
 
 

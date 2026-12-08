@@ -1956,19 +1956,20 @@ class TikTokSDK:
         cid: str,
         *,
         enter_from: str = "homepage_hot",
-        action: int = 1,
+        action: int | None = None,
         scenario: int = 0,
         ts: int | None = None,
     ) -> dict[str, Any]:
-        """Prepare signed Comment Delete request matching `CommentApi.java:81-86` (`POST /aweme/v1/comment/delete/`)."""
+        """Prepare signed Comment Delete request matching `CommentApiV2.java:29` (`POST /aweme/v1/comment/delete/`)."""
         from .api_catalog import resolve_channel_id
 
         form_payload = {
             "cid": str(cid),
             "channel_id": str(resolve_channel_id(enter_from)),
-            "action": str(int(action)),
             "scenario": str(int(scenario)),
         }
+        if action is not None:
+            form_payload["action"] = str(int(action))
         return self.prepare_catalog_request("delete_comment", payload=form_payload, ts=ts)
 
     def delete_comment(
@@ -1976,7 +1977,7 @@ class TikTokSDK:
         cid: str,
         *,
         enter_from: str = "homepage_hot",
-        action: int = 1,
+        action: int | None = None,
         scenario: int = 0,
     ) -> ApiResponse:
         """Delete a comment by `cid` on `/aweme/v1/comment/delete/` (live-verified `status_code=0`)."""

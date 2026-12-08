@@ -596,6 +596,9 @@ class TikTokPassportAuthSuite:
             payload={
                 "email": xor5_hex_encode(spec.identifier),
                 "type": xor5_hex_encode(scene),
+                "rule_strategies": "2",
+                "email_theme": "2",
+                "use_passport_ticket": "1",
                 "mix_mode": "1",
                 "fixed_mix_mode": "1",
                 "account_sdk_source": "app",
@@ -2554,7 +2557,13 @@ class HotmailOtpAutoFetcher:
         self.proxy_url = (proxy_url or "").strip() or None
         self._reader_factory = reader_factory
 
-    def _open_reader(self, cred: ParsedLoginCredential, *, proxy_url: str | None = None) -> Any:
+    def _open_reader(
+        self,
+        cred: ParsedLoginCredential,
+        *,
+        proxy_url: str | None = None,
+        provider_override: str | None = None,
+    ) -> Any:
         if self._reader_factory is not None:
             return self._reader_factory(cred)
         hotmail_sdk = load_hotmail_otp_sdk(self.sdk_src_path)
@@ -2566,13 +2575,35 @@ class HotmailOtpAutoFetcher:
         )
         effective_proxy = (proxy_url or self.proxy_url or "").strip() or None
         cfg_kwargs: dict[str, Any] = {
-            "provider": self.provider.upper(),
+            "provider": (provider_override or self.provider).upper(),
             "fallback_to_imap": self.fallback_to_imap,
         }
         if effective_proxy and "proxy_url" in getattr(hotmail_sdk.ConfigOptions, "__dataclass_fields__", {}):
             cfg_kwargs["proxy_url"] = effective_proxy
         config = hotmail_sdk.ConfigOptions(**cfg_kwargs)
         return hotmail_sdk.OtpReader(account, config)
+
+    def _run_with_imap_fallback(
+        self,
+        cred: ParsedLoginCredential,
+        *,
+        proxy_url: str | None,
+        action: Callable[[Any], Any],
+    ) -> Any:
+        try:
+            with self._open_reader(cred, proxy_url=proxy_url) as reader:
+                return action(reader)
+        except Exception as exc:
+            is_graph_token_err = type(exc).__name__ == "TokenRefreshFailed"
+            if (
+                is_graph_token_err
+                and self._reader_factory is None
+                and self.fallback_to_imap
+                and self.provider.upper() in ("AUTO", "GRAPH")
+            ):
+                with self._open_reader(cred, proxy_url=proxy_url, provider_override="IMAP") as imap_reader:
+                    return action(imap_reader)
+            raise
 
     def snapshot_seen_message_ids(
         self,
@@ -2586,9 +2617,12 @@ class HotmailOtpAutoFetcher:
         if not cred.has_hotmail_oauth_credentials and self._reader_factory is None:
             return set()
         try:
-            with self._open_reader(cred, proxy_url=proxy_url) as reader:
-                msgs = reader.get_latest_messages(top=top, folder=folder)
-                return {str(m.message_id) for m in (msgs or []) if getattr(m, "message_id", None)}
+            msgs = self._run_with_imap_fallback(
+                cred,
+                proxy_url=proxy_url,
+                action=lambda r: r.get_latest_messages(top=top, folder=folder),
+            )
+            return {str(m.message_id) for m in (msgs or []) if getattr(m, "message_id", None)}
         except Exception:
             return set()
 
@@ -2627,73 +2661,75 @@ class HotmailOtpAutoFetcher:
         min_ts = (since_epoch_sec - 120.0) if since_epoch_sec is not None else (time.time() - 300.0)
         deadline = time.monotonic() + max(0.1, float(timeout_sec))
 
+        def _poll_loop(reader: Any) -> HotmailOtpFetchResult:
+            while True:
+                msgs = reader.get_latest_messages(top=max_messages, folder=folder)
+                best_cand: tuple[tuple[int, float, int], str, Any] | None = None
+
+                for msg in msgs or []:
+                    mid = str(getattr(msg, "message_id", "") or "")
+                    if mid and mid in seen_ids:
+                        continue
+
+                    recv_dt = getattr(msg, "received_at", None)
+                    if isinstance(recv_dt, datetime):
+                        if recv_dt.tzinfo is None:
+                            recv_dt = recv_dt.replace(tzinfo=timezone.utc)
+                        msg_ts = recv_dt.timestamp()
+                    else:
+                        msg_ts = time.time()
+
+                    if not seen_ids and msg_ts < min_ts:
+                        continue
+
+                    sender_str = str(getattr(msg, "sender", "") or "")
+                    subject_str = str(getattr(msg, "subject", "") or "")
+                    body_str = str(getattr(msg, "body_text", "") or "")
+                    combined_low = f"{sender_str} {subject_str} {body_str}".lower()
+                    if "tiktok" not in combined_low and not any(
+                        dom in sender_str.lower() for dom in self.DEFAULT_TIKTOK_SENDERS
+                    ):
+                        continue
+
+                    scored = extract_otp_candidates_with_scores(msg, _TIKTOK_OTP_6DIGIT_PATTERN)
+                    if not scored:
+                        m_raw = re.search(r"\b(\d{6})\b", f"{subject_str} {body_str}")
+                        if m_raw:
+                            scored = ((m_raw.group(1), 5),)
+                    for code_str, score in scored:
+                        if len(code_str) == 6 and code_str.isdigit():
+                            rank = (1 if int(score) >= 2 else 0, float(msg_ts), int(score))
+                            if best_cand is None or rank > best_cand[0]:
+                                best_cand = (rank, code_str, msg)
+
+                if best_cand is not None:
+                    _, win_code, win_msg = best_cand
+                    rot_token = str(getattr(reader, "current_refresh_token", "") or cred.hotmail_refresh_token)
+                    prov_name = str(getattr(reader, "_provider_name", self.provider.upper()) or "GRAPH")
+                    return HotmailOtpFetchResult(
+                        success=True,
+                        email=cred.hotmail_email or cred.username,
+                        otp_code=win_code,
+                        message_id=str(getattr(win_msg, "message_id", "") or ""),
+                        sender=str(getattr(win_msg, "sender", "") or ""),
+                        subject=str(getattr(win_msg, "subject", "") or ""),
+                        provider=prov_name,
+                        rotated_refresh_token=rot_token,
+                    )
+
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    rot_token = str(getattr(reader, "current_refresh_token", "") or cred.hotmail_refresh_token)
+                    return HotmailOtpFetchResult(
+                        success=False,
+                        email=cred.hotmail_email or cred.username,
+                        rotated_refresh_token=rot_token,
+                        error_message="Timeout waiting for new TikTok 6-digit OTP email in Hotmail inbox",
+                    )
+                sleep_fn(min(max(0.05, float(poll_interval_sec)), rem))
+
         try:
-            with self._open_reader(cred, proxy_url=proxy_url) as reader:
-                while True:
-                    msgs = reader.get_latest_messages(top=max_messages, folder=folder)
-                    best_cand: tuple[tuple[int, float, int], str, Any] | None = None
-
-                    for msg in msgs or []:
-                        mid = str(getattr(msg, "message_id", "") or "")
-                        if mid and mid in seen_ids:
-                            continue
-
-                        recv_dt = getattr(msg, "received_at", None)
-                        if isinstance(recv_dt, datetime):
-                            if recv_dt.tzinfo is None:
-                                recv_dt = recv_dt.replace(tzinfo=timezone.utc)
-                            msg_ts = recv_dt.timestamp()
-                        else:
-                            msg_ts = time.time()
-
-                        if not seen_ids and msg_ts < min_ts:
-                            continue
-
-                        sender_str = str(getattr(msg, "sender", "") or "")
-                        subject_str = str(getattr(msg, "subject", "") or "")
-                        body_str = str(getattr(msg, "body_text", "") or "")
-                        combined_low = f"{sender_str} {subject_str} {body_str}".lower()
-                        if "tiktok" not in combined_low and not any(
-                            dom in sender_str.lower() for dom in self.DEFAULT_TIKTOK_SENDERS
-                        ):
-                            continue
-
-                        scored = extract_otp_candidates_with_scores(msg, _TIKTOK_OTP_6DIGIT_PATTERN)
-                        if not scored:
-                            m_raw = re.search(r"\b(\d{6})\b", f"{subject_str} {body_str}")
-                            if m_raw:
-                                scored = ((m_raw.group(1), 5),)
-                        for code_str, score in scored:
-                            if len(code_str) == 6 and code_str.isdigit():
-                                rank = (1 if int(score) >= 2 else 0, float(msg_ts), int(score))
-                                if best_cand is None or rank > best_cand[0]:
-                                    best_cand = (rank, code_str, msg)
-
-                    if best_cand is not None:
-                        _, win_code, win_msg = best_cand
-                        rot_token = str(getattr(reader, "current_refresh_token", "") or cred.hotmail_refresh_token)
-                        prov_name = str(getattr(reader, "_provider_name", self.provider.upper()) or "GRAPH")
-                        return HotmailOtpFetchResult(
-                            success=True,
-                            email=cred.hotmail_email or cred.username,
-                            otp_code=win_code,
-                            message_id=str(getattr(win_msg, "message_id", "") or ""),
-                            sender=str(getattr(win_msg, "sender", "") or ""),
-                            subject=str(getattr(win_msg, "subject", "") or ""),
-                            provider=prov_name,
-                            rotated_refresh_token=rot_token,
-                        )
-
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        rot_token = str(getattr(reader, "current_refresh_token", "") or cred.hotmail_refresh_token)
-                        return HotmailOtpFetchResult(
-                            success=False,
-                            email=cred.hotmail_email or cred.username,
-                            rotated_refresh_token=rot_token,
-                            error_message="Timeout waiting for new TikTok 6-digit OTP email in Hotmail inbox",
-                        )
-                    sleep_fn(min(max(0.05, float(poll_interval_sec)), rem))
+            return self._run_with_imap_fallback(cred, proxy_url=proxy_url, action=_poll_loop)
         except Exception as exc:
             return HotmailOtpFetchResult(
                 success=False,
@@ -4542,20 +4578,18 @@ class TikTokAdvancedVideoManager:
     def modify_visibility(self, aweme_id: str, privacy: VideoPrivacy | int | str) -> ApiResponse:
         return self.sdk.client.execute(self.prepare_modify_visibility(aweme_id, privacy))
 
-    def prepare_delete_video(self, aweme_id: str, *, ts: int | None = None) -> dict[str, Any]:
-        """Prepare `POST /aweme/v1/aweme/delete/` permanent video deletion request."""
+    def prepare_delete_video(self, aweme_id: str, *, delete_type: int = 1, ts: int | None = None) -> dict[str, Any]:
+        """Prepare `GET /aweme/v1/aweme/delete/` permanent video deletion request (`FeedActionApi.java:40`)."""
         return self.sdk.prepare_catalog_request(
             "delete_aweme",
-            params={"aweme_id": str(aweme_id)},
-            payload={"aweme_id": str(aweme_id)},
+            params={"aweme_id": str(aweme_id), "delete_type": str(int(delete_type))},
             ts=ts,
         )
 
-    def delete_video(self, aweme_id: str) -> ApiResponse:
+    def delete_video(self, aweme_id: str, *, delete_type: int = 1) -> ApiResponse:
         return self.sdk.call_catalog(
             "delete_aweme",
-            params={"aweme_id": str(aweme_id)},
-            payload={"aweme_id": str(aweme_id)},
+            params={"aweme_id": str(aweme_id), "delete_type": str(int(delete_type))},
         )
 
     def prepare_spark_ads_auth(
@@ -4696,12 +4730,17 @@ class TikTokAdvancedVideoManager:
         aweme_id: str,
         appeal_reason: str,
         *,
+        object_type: str = "2",
         ts: int | None = None,
     ) -> dict[str, Any]:
-        """Prepare `POST /aweme/v1/aweme/appeal/` restriction appeal submission request."""
+        """Prepare `POST /aweme/v2/appeal/commit/` restriction appeal submission request."""
         return self.sdk.prepare_catalog_request(
-            "video_moderation_appeal",
-            payload={"aweme_id": str(aweme_id), "appeal_reason": str(appeal_reason)},
+            "appeal_commit_v2",
+            payload={
+                "object_type": str(object_type),
+                "object_id": str(aweme_id),
+                "reason": str(appeal_reason),
+            },
             ts=ts,
         )
 

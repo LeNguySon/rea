@@ -189,6 +189,64 @@ class TestPacketPackagingMuMuParity(unittest.TestCase):
             c5 = next(c for c in report.checks if c.check_id == "TTREQUEST_COMPRESS_MANAGER_ZSTD_BROTLI_DD6")
             self.assertTrue(c5.passed, c5.evidence)
 
+    def test_cronet_akamai_h2_fingerprint_and_chrome107_transport_match_live_mumu(self) -> None:
+        from src.transport_pipeline import (
+            CRONET_AKAMAI_H2_FINGERPRINT,
+            CurlCffiCronetTransport,
+            compute_akamai_h2_fingerprint,
+        )
+
+        expected_h2 = "1:65536;2:0;3:1000;4:6291456;6:262144|15663105|0|m,a,s,p"
+        self.assertEqual(CRONET_AKAMAI_H2_FINGERPRINT, expected_h2)
+        self.assertEqual(compute_akamai_h2_fingerprint(), expected_h2)
+        cffi = CurlCffiCronetTransport()
+        self.assertEqual(cffi.impersonate, "chrome107")
+        self.assertEqual(cffi.wire_fingerprint_spec()["akamai_h2"], expected_h2)
+
+    def test_delete_video_uses_get_with_delete_type_1_matching_mumu(self) -> None:
+        sdk = TikTokSDK(fallback_python=True)
+        req = sdk.advanced_video_manager.prepare_delete_video("7716931500930764071", ts=1796745533)
+        self.assertEqual(req["method"], "GET")
+        self.assertIn("/aweme/v1/aweme/delete/", req["url"])
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(req["url"]).query)
+        self.assertEqual(q.get("aweme_id"), ["7716931500930764071"])
+        self.assertEqual(q.get("delete_type"), ["1"])
+        self.assertEqual(req["body"], b"")
+
+    def test_delete_comment_matches_comment_api_v2_form_fields(self) -> None:
+        sdk = TikTokSDK(fallback_python=True)
+        req = sdk.prepare_delete_comment("7716961506659681046", ts=1796745357)
+        form = urllib.parse.parse_qs(req["body"].decode("utf-8"))
+        self.assertEqual(form.get("cid"), ["7716961506659681046"])
+        self.assertEqual(form.get("channel_id"), ["0"])
+        self.assertEqual(form.get("scenario"), ["0"])
+        self.assertNotIn("action", form)
+
+    def test_email_send_otp_and_appeal_commit_v2_match_live_mumu(self) -> None:
+        from src.feature_suites import AccountOnboardingSpec
+
+        sdk = TikTokSDK(fallback_python=True)
+        send_req = sdk.passport_suite.prepare_send_otp_code(
+            AccountOnboardingSpec(
+                identifier="test_user@hotmail.com",
+                password="DummyPassword!1",
+                registration_method="email",
+            ),
+            ts=1796746472,
+        )
+        form = urllib.parse.parse_qs(send_req["body"].decode("utf-8"))
+        self.assertEqual(form.get("rule_strategies"), ["2"])
+        self.assertEqual(form.get("email_theme"), ["2"])
+        self.assertEqual(form.get("use_passport_ticket"), ["1"])
+
+        appeal_req = sdk.advanced_video_manager.prepare_audit_appeal(
+            "7716931500930764071",
+            "original_creation",
+            ts=1796746500,
+        )
+        self.assertEqual(appeal_req["method"], "POST")
+        self.assertIn("/aweme/v2/appeal/commit/", appeal_req["url"])
+
 
 if __name__ == "__main__":
     unittest.main()
