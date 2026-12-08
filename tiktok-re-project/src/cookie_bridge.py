@@ -74,6 +74,14 @@ _FALLBACK_PASSPORT_CLUSTERS: Final[tuple[str, ...]] = (
 )
 
 _EU_CLOVER_IDCS: Final[frozenset[str]] = frozenset({"no1a", "ie", "eu", "alieu"})
+_EU_CLOVER_COMPATIBLE_TARGET_IDCS: Final[frozenset[str]] = frozenset({
+    "no1a",
+    "ie",
+    "eu",
+    "alieu",
+    "us-eastred",
+    "useastred",
+})
 _TLB_ROUTING_COOKIES: Final[frozenset[str]] = frozenset({
     "tt-target-idc",
     "tt-target-idc-sign",
@@ -90,7 +98,25 @@ _WEB_ONLY_BROWSER_COOKIES: Final[frozenset[str]] = frozenset({
     "delay_guest_mode_vid",
     "tt_csrf_token",
     "g_state",
+    "cookie-consent",
+    "last_login_method",
+    "ttwid",
 })
+_WEB_ONLY_COOKIE_PREFIXES: Final[tuple[str, ...]] = (
+    "passport-sotl-auth-token-nonce_",
+)
+
+
+def _strip_web_only_cookies(cookies: dict[str, str]) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for k, v in cookies.items():
+        if not k or not v:
+            continue
+        k_low = k.lower()
+        if k_low in _WEB_ONLY_BROWSER_COOKIES or k_low.startswith(_WEB_ONLY_COOKIE_PREFIXES):
+            continue
+        cleaned[k] = v
+    return cleaned
 
 
 def decode_ucp_v1_token(ucp_value: str) -> dict[str, Any]:
@@ -193,7 +219,7 @@ class NormalizedSessionCookies:
         idc = self.store_idc.strip().lower()
         target_idc = self.extra_cookies.get("tt-target-idc", "").strip().lower()
         if idc in _EU_CLOVER_IDCS:
-            return True
+            return target_idc not in _EU_CLOVER_COMPATIBLE_TARGET_IDCS
         return bool(idc and target_idc and idc != target_idc)
 
     def resolve_target_cluster(self) -> str:
@@ -235,14 +261,13 @@ class NormalizedSessionCookies:
             primary["tt_chain_token"] = self.tt_chain_token
         if self.ms_token:
             primary["msToken"] = self.ms_token
-        if self.ttwid:
-            primary["ttwid"] = self.ttwid
 
         merged = {k: v for k, v in primary.items() if v}
         for k, v in self.extra_cookies.items():
             if not k or not v or k in merged:
                 continue
-            if k.lower() in _WEB_ONLY_BROWSER_COOKIES:
+            k_low = k.lower()
+            if k_low in _WEB_ONLY_BROWSER_COOKIES or k_low.startswith(_WEB_ONLY_COOKIE_PREFIXES):
                 continue
             if strip_conflicting_tlb and self.should_strip_tlb_cookie(k):
                 continue
@@ -252,6 +277,8 @@ class NormalizedSessionCookies:
     def to_dict(self) -> dict[str, str]:
         """Convert normalized cookies into flat string dictionary (preserving all extra cookies)."""
         d = self.to_mobile_dict(strip_conflicting_tlb=False)
+        if self.ttwid:
+            d["ttwid"] = self.ttwid
         d.update({k: v for k, v in self.extra_cookies.items() if k and v})
         return d
 
@@ -550,6 +577,8 @@ class TikTokRealDeviceCookieBridge:
         if not cls._SAFE_PKG_RE.fullmatch(package_name):
             raise ValueError(f"Invalid Android package name: {package_name!r}")
 
+    _CHROMIUM_EPOCH_OFFSET_SEC: Final[int] = 11_644_473_600
+
     def generate_sqlite_cookie_sql(
         self,
         cookies: NormalizedSessionCookies,
@@ -561,30 +590,41 @@ class TikTokRealDeviceCookieBridge:
             raise ValueError(f"Invalid cookie domain: {domain!r}")
         if not path.startswith("/") or any(ch in path for ch in ("\x00", "\r", "\n")):
             raise ValueError(f"Invalid cookie path: {path!r}")
-        now_us = int(time.time() * 1_000_000)
+        now_us = (int(time.time()) + self._CHROMIUM_EPOCH_OFFSET_SEC) * 1_000_000
         exp_us = now_us + (180 * 86400 * 1_000_000)
         q_domain = self._sql_quote(domain)
         q_path = self._sql_quote(path)
-        schema = (
-            "CREATE TABLE IF NOT EXISTS cookies (creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL, "
-            "top_frame_site_key TEXT NOT NULL DEFAULT '', "
-            "name TEXT NOT NULL, value TEXT NOT NULL, path TEXT NOT NULL, expires_utc INTEGER NOT NULL, "
-            "is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL, last_access_utc INTEGER NOT NULL, "
-            "has_expires INTEGER NOT NULL, is_persistent INTEGER NOT NULL, priority INTEGER NOT NULL, "
-            "encrypted_value BLOB DEFAULT '', samesite INTEGER DEFAULT 0, source_scheme INTEGER DEFAULT 2, "
-            "source_port INTEGER DEFAULT 443, is_same_party INTEGER DEFAULT 0, "
-            "PRIMARY KEY (host_key, top_frame_site_key, name, path));"
-        )
-        statements = [schema]
+        statements = [
+            "CREATE TABLE IF NOT EXISTS meta(key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);",
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('mmap_status', '-1');",
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('version', '18');",
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('last_compatible_version', '18');",
+            (
+                "CREATE TABLE IF NOT EXISTS cookies("
+                "creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL, "
+                "top_frame_site_key TEXT NOT NULL, name TEXT NOT NULL, "
+                "value TEXT NOT NULL, encrypted_value BLOB NOT NULL, "
+                "path TEXT NOT NULL, expires_utc INTEGER NOT NULL, "
+                "is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL, "
+                "last_access_utc INTEGER NOT NULL, has_expires INTEGER NOT NULL, "
+                "is_persistent INTEGER NOT NULL, priority INTEGER NOT NULL, "
+                "samesite INTEGER NOT NULL, source_scheme INTEGER NOT NULL, "
+                "source_port INTEGER NOT NULL, is_same_party INTEGER NOT NULL, "
+                "last_update_utc INTEGER NOT NULL);"
+            ),
+            "CREATE UNIQUE INDEX IF NOT EXISTS cookies_unique_index ON cookies(host_key, top_frame_site_key, name, path);",
+        ]
         for name, val in cookies.to_mobile_dict().items():
             if not self._SAFE_COOKIE_NAME_RE.fullmatch(str(name)):
                 continue
             q_name = self._sql_quote(str(name))
             q_val = self._sql_quote(str(val))
             statements.append(
-                f"INSERT OR REPLACE INTO cookies (creation_utc, host_key, top_frame_site_key, name, value, path, "
-                f"expires_utc, is_secure, is_httponly, last_access_utc, has_expires, is_persistent, priority) "
-                f"VALUES ({now_us}, {q_domain}, '', {q_name}, {q_val}, {q_path}, {exp_us}, 1, 1, {now_us}, 1, 1, 1);"
+                f"INSERT OR REPLACE INTO cookies (creation_utc, host_key, top_frame_site_key, name, value, "
+                f"encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires, "
+                f"is_persistent, priority, samesite, source_scheme, source_port, is_same_party, last_update_utc) "
+                f"VALUES ({now_us}, {q_domain}, '', {q_name}, {q_val}, X'', {q_path}, {exp_us}, 1, 1, "
+                f"{now_us}, 1, 1, 1, -1, 2, 443, 0, {now_us});"
             )
         return "\n".join(statements)
 
@@ -612,26 +652,43 @@ class TikTokRealDeviceCookieBridge:
         package_name: str = "com.zhiliaoapp.musically",
         timeout: float = 10.0,
     ) -> bool:
-        """Execute ADB injection commands against a connected Android target."""
+        """Execute ADB injection commands against a connected Android target via stdin."""
         try:
             self._validate_adb_targets(serial, package_name)
             base_argv = ["adb", "-s", serial] if serial else ["adb"]
             db_path = f"/data/data/{package_name}/app_webview/Default/Cookies"
-            encoded_sql = base64.b64encode(self.generate_sqlite_cookie_sql(cookies).encode("utf-8")).decode("ascii")
-            steps = [
-                [*base_argv, "shell", "am", "force-stop", package_name],
-                [*base_argv, "shell", f"echo {encoded_sql} | base64 -d | sqlite3 {db_path}"],
-                [*base_argv, "shell", "am", "start", "-n", f"{package_name}/com.ss.android.ugc.aweme.splash.SplashActivity"],
-            ]
-            for argv in steps:
-                subprocess.run(
-                    argv,
-                    shell=False,
-                    timeout=timeout,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
+            full_sql = (
+                "\n".join(
+                    self.generate_sqlite_cookie_sql(cookies, domain=dom)
+                    for dom in (".tiktok.com", ".tiktokv.com", ".tiktokv.eu", ".tiktokv.us")
                 )
+                + "\n"
+            )
+            subprocess.run(
+                [*base_argv, "shell", "am", "force-stop", package_name],
+                shell=False,
+                timeout=timeout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            subprocess.run(
+                [*base_argv, "shell", f"sqlite3 {db_path}"],
+                input=full_sql.encode("utf-8"),
+                shell=False,
+                timeout=timeout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            subprocess.run(
+                [*base_argv, "shell", "am", "start", "-n", f"{package_name}/com.ss.android.ugc.aweme.splash.SplashActivity"],
+                shell=False,
+                timeout=timeout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
             return True
         except Exception:
             return False
@@ -771,9 +828,11 @@ class TikTokTokenBeatManager:
         *,
         host: str | None = None,
         ts: int | None = None,
+        inject_cookies: bool = True,
     ) -> dict[str, Any]:
         """Prepare signed wire request for `GET /passport/account/info/v2/` with `TicketGuard v3`."""
-        self.inject_normalized_cookies_into_sdk(cookies)
+        if inject_cookies:
+            self.inject_normalized_cookies_into_sdk(cookies)
         target_host = host or cookies.resolve_target_cluster()
         return self.sdk.prepare_catalog_request(
             "passport_account_info_v2",
@@ -823,7 +882,13 @@ class TikTokTokenBeatManager:
             or 0
         )
 
-        merged_cookies = {**self.sdk.client.export_cookies(), **self.sdk.cookie_jar.export_dict()}
+        client_cookies = _strip_web_only_cookies(self.sdk.client.export_cookies())
+        if client_cookies:
+            for dom in _MOBILE_COOKIE_DOMAINS:
+                self.sdk.cookie_jar.import_dict(client_cookies, domain=dom)
+        merged_cookies = _strip_web_only_cookies(
+            {**self.sdk.cookie_jar.export_dict(), **client_cookies}
+        )
         odin_val = merged_cookies.get("odin_tt") or cookies.odin_tt
         sess_val = merged_cookies.get("sessionid") or cookies.session_id
 
@@ -1019,7 +1084,7 @@ class TikTokTokenBeatManager:
                 return beat_res
 
             # Step 2: Query /passport/account/info/v2/ on the working cluster
-            info_req = self.prepare_account_info_v2_request(cookies, host=cluster)
+            info_req = self.prepare_account_info_v2_request(cookies, host=cluster, inject_cookies=False)
             info_resp = self.sdk.client.execute(info_req)
             low_info_hdrs = {k.lower(): v for k, v in (info_resp.headers or {}).items()}
             if info_resp.status_code in (403, 502) or low_info_hdrs.get("tt_block") == "2022":
@@ -1356,6 +1421,7 @@ class TikTokBrowserToMobileSessionBridge:
         final_xtt = beat_res.x_tt_token or self.sdk._x_tt_token
         final_idc = beat_res.store_idc or norm.store_idc or self.sdk._store_idc
         final_cc = beat_res.store_country or norm.store_country_code or self.sdk._store_country
+        final_session_id = beat_res.session_id or self.sdk.client.export_cookies().get("sessionid") or norm.session_id
 
         if final_uid and not mobile_cookies.get("uid_tt"):
             self.sdk.client.import_cookies({"uid_tt": final_uid, "uid_tt_ss": final_uid})
@@ -1369,7 +1435,29 @@ class TikTokBrowserToMobileSessionBridge:
             self.sdk._store_country = final_cc
             self.sdk.client.import_cookies({"store-country-code": final_cc})
 
-        final_cookies = {**self.sdk.client.export_cookies(), **self.sdk.cookie_jar.export_dict()}
+        fresh_client_cookies = _strip_web_only_cookies(self.sdk.client.export_cookies())
+        if fresh_client_cookies:
+            for dom in _MOBILE_COOKIE_DOMAINS:
+                self.sdk.cookie_jar.import_dict(fresh_client_cookies, domain=dom)
+        target_url = f"{beat_res.cluster_used or norm.resolve_target_cluster()}{Endpoints.PASSPORT_ACCOUNT_INFO_V2}"
+        compiled_hdr = self.sdk.cookie_jar.compile_cookie_header(target_url, inject_ttreq=True)
+        final_cookies = _strip_web_only_cookies(
+            {**self.sdk.cookie_jar.export_dict(), **fresh_client_cookies}
+        )
+        for part in compiled_hdr.split(";"):
+            part = part.strip()
+            if part.startswith("ttreq="):
+                ttreq_val = part.split("=", 1)[1].strip()
+                if ttreq_val:
+                    final_cookies["ttreq"] = ttreq_val
+                break
+        steps["harvested_live_session"] = {
+            "has_x_tt_token": bool(final_xtt),
+            "has_ttreq": bool(final_cookies.get("ttreq")),
+            "has_d_ticket": bool(final_cookies.get("d_ticket")),
+            "cookie_count": len(final_cookies),
+        }
+
         persisted_flag = False
         if self.sdk.store is not None and did:
             self.sdk.store.update_security_keys(
@@ -1381,7 +1469,7 @@ class TikTokBrowserToMobileSessionBridge:
                 store_country=final_cc,
                 cmpl_token=self.sdk._cmpl_token,
                 passport_csrf_token=norm.passport_csrf_token,
-                session_key=norm.session_id,
+                session_key=final_session_id,
                 ttreq_seq_id=self.sdk._ttreq_seq_id,
                 ttreq_prev_url=self.sdk._ttreq_prev_url,
                 cookies=final_cookies,
@@ -1397,15 +1485,13 @@ class TikTokBrowserToMobileSessionBridge:
                     "store_idc": final_idc,
                     "store_country": final_cc,
                     "has_x_tt_token": bool(final_xtt),
+                    "has_ttreq": bool(final_cookies.get("ttreq")),
                 },
                 warmup_stage=3,
-                session_key=norm.session_id,
+                session_key=final_session_id,
                 passport_csrf_token=norm.passport_csrf_token,
             )
             persisted_flag = True
-
-        target_url = f"{beat_res.cluster_used or norm.resolve_target_cluster()}{Endpoints.PASSPORT_ACCOUNT_INFO_V2}"
-        compiled_hdr = self.sdk.cookie_jar.compile_cookie_header(target_url, inject_ttreq=True)
 
         return MobileSessionElevationResult(
             success=True,
@@ -1422,7 +1508,7 @@ class TikTokBrowserToMobileSessionBridge:
             region=self.sdk.profile.region,
             store_idc=final_idc,
             store_country=final_cc,
-            session_id=norm.session_id,
+            session_id=final_session_id,
             x_tt_token=final_xtt,
             device_token=self.sdk._device_token,
             cmpl_token=self.sdk._cmpl_token,

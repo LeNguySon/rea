@@ -63,6 +63,131 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
         ):
             self.assertNotIn(forbidden_web_key, mobile_dict)
 
+    def test_eu_clover_no1a_with_us_eastred_target_matches_mumu_v36_and_strips_web_only_leaks(self) -> None:
+        synthetic_sid = "b2c3d4e5f60718293a4b5c6d7e8f90a1"
+        synthetic_uid = "7716514521204081697"
+        raw_header = (
+            f"sessionid={synthetic_sid}; sessionid_ss={synthetic_sid}; sid_tt={synthetic_sid}; "
+            f"multi_sids={synthetic_uid}%3A{synthetic_sid}; cmpl_token=cmpl_eu_01; "
+            "store-idc=no1a; store-country-code=it; store-country-code-src=uid; "
+            "tt-target-idc=us-eastred; tt_session_tlb_tag=sttt%7C1%7Csynthetic_tlb; "
+            "cookie-consent=%7B%22optional%22:true%7D; last_login_method=email; "
+            "passport-sotl-auth-token-nonce_SynthNonce01=SynthNonce01; "
+            "ttwid=1%7Csynthetic_ttwid_value; tt_csrf_token=csrf_web_01"
+        )
+        norm = TikTokCookieBridgeNormalizer.normalize(raw_header)
+        self.assertEqual(norm.store_idc, "no1a")
+        self.assertEqual(norm.store_country_code, "it")
+        self.assertEqual(norm.resolve_target_cluster(), HOST_EU_CLOVER_NO1A)
+        self.assertEqual(norm.ttwid, "1%7Csynthetic_ttwid_value")
+        self.assertEqual(norm.to_dict().get("ttwid"), "1%7Csynthetic_ttwid_value")
+
+        mobile_dict = norm.to_mobile_dict(strip_conflicting_tlb=True)
+        self.assertEqual(mobile_dict.get("tt-target-idc"), "us-eastred")
+        self.assertEqual(mobile_dict.get("tt_session_tlb_tag"), "sttt%7C1%7Csynthetic_tlb")
+        for web_only_key in (
+            "cookie-consent",
+            "last_login_method",
+            "passport-sotl-auth-token-nonce_SynthNonce01",
+            "ttwid",
+            "tt_csrf_token",
+        ):
+            self.assertNotIn(web_only_key, mobile_dict)
+
+        conflict_norm = TikTokCookieBridgeNormalizer.normalize(
+            f"sessionid={synthetic_sid}; store-idc=no1a; store-country-code=de; "
+            "tt-target-idc=useast1a; tt_session_tlb_tag=tlb_conflict_1"
+        )
+        conflict_mobile = conflict_norm.to_mobile_dict(strip_conflicting_tlb=True)
+        self.assertNotIn("tt-target-idc", conflict_mobile)
+        self.assertNotIn("tt_session_tlb_tag", conflict_mobile)
+
+    def test_live_elevation_harvests_fresh_server_cookies_x_tt_token_and_ttreq(self) -> None:
+        sdk = self._sdk()
+        old_sid = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        fresh_sid = "f0e1d2c3b4a5968778695a4b3c2d1e0f"
+        fresh_xtt = "04f0e1d2c3b4a5968778695a4b3c2d1e0f_live_token"
+        fresh_odin = "fresh_odin_server_value_01"
+        fresh_dticket = "fresh_dticket_server_01"
+        raw_browser_cookie = (
+            f"sessionid={old_sid}; sessionid_ss={old_sid}; sid_tt={old_sid}; "
+            "store-idc=no1a; store-country-code=it; tt-target-idc=us-eastred; "
+            "tt_session_tlb_tag=sttt%7C1%7Csynthetic_tlb; "
+            "cookie-consent=yes; ttwid=1%7Cweb_only_ttwid; "
+            "passport-sotl-auth-token-nonce_xyz=xyz"
+        )
+
+        from src.device_register import DeviceRegistrationResult
+
+        sdk._sync_identity(
+            DeviceRegistrationResult(
+                device_id="7716888645374691000",
+                install_id="7716888645374691094",
+                cdid=sdk.profile.cdid,
+                openudid=sdk.profile.openudid,
+            )
+        )
+
+        def fake_execute(req: dict) -> ApiResponse:
+            url = req.get("url", "")
+            if "/passport/token/beat" in url:
+                sdk.client.import_cookies({
+                    "sessionid": fresh_sid,
+                    "sessionid_ss": fresh_sid,
+                    "sid_tt": fresh_sid,
+                    "odin_tt": fresh_odin,
+                    "d_ticket": fresh_dticket,
+                })
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={
+                        "X-Tt-Token": fresh_xtt,
+                        "Set-Cookie": f"sessionid={fresh_sid}; Path=/; HttpOnly",
+                    },
+                    body=b'{"message":"success","data":{"error_code":0}}',
+                    json_data={"message": "success", "data": {"error_code": 0}},
+                )
+            if "/passport/account/info/v2/" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={"X-Tt-Token": fresh_xtt},
+                    body=b'{"message":"success","data":{"user_id":7716514521204081697,"username":"platostark_synth","sec_user_id":"MS4wLjAB_synth","store_idc":"no1a","store_country":"it"}}',
+                    json_data={
+                        "message": "success",
+                        "data": {
+                            "user_id": 7716514521204081697,
+                            "username": "platostark_synth",
+                            "sec_user_id": "MS4wLjAB_synth",
+                            "store_idc": "no1a",
+                            "store_country": "it",
+                        },
+                    },
+                )
+            return ApiResponse(status_code=200, url=url, headers={}, body=b"{}", json_data={})
+
+        sdk.client.execute = fake_execute
+        res = sdk.cookie_bridge.elevate_browser_cookies_to_mobile_session(
+            raw_browser_cookie,
+            country_code="it",
+            register_device_live=False,
+            execute_network=True,
+            send_dsign=True,
+        )
+        self.assertTrue(res.success)
+        self.assertEqual(res.x_tt_token, fresh_xtt)
+        self.assertEqual(res.session_id, fresh_sid)
+        self.assertEqual(res.mobile_cookies.get("sessionid"), fresh_sid)
+        self.assertEqual(res.mobile_cookies.get("odin_tt"), fresh_odin)
+        self.assertEqual(res.mobile_cookies.get("d_ticket"), fresh_dticket)
+        self.assertTrue(res.mobile_cookies.get("ttreq"), "Live elevation must harvest ttreq")
+        self.assertIn(f"sessionid={fresh_sid}", res.mobile_cookie_header)
+        self.assertIn("ttreq=", res.mobile_cookie_header)
+        for web_key in ("cookie-consent", "ttwid", "passport-sotl-auth-token-nonce_xyz"):
+            self.assertNotIn(web_key, res.mobile_cookies)
+            self.assertNotIn(f"{web_key}=", res.mobile_cookie_header)
+
     def test_webview_sqlite_cookie_sql_includes_top_frame_site_key_column(self) -> None:
         norm = TikTokCookieBridgeNormalizer.normalize(
             [
@@ -81,7 +206,14 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
         mem = sqlite3.connect(":memory:")
         mem.executescript(sql)
         tables = {r[0] for r in mem.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        self.assertEqual(tables, {"cookies"})
+        self.assertEqual(tables, {"cookies", "meta"})
+        meta_map = dict(mem.execute("SELECT key, value FROM meta").fetchall())
+        self.assertEqual(meta_map.get("version"), "18")
+        self.assertEqual(meta_map.get("last_compatible_version"), "18")
+        row = mem.execute("SELECT expires_utc, last_update_utc FROM cookies WHERE name='sessionid'").fetchone()
+        self.assertIsNotNone(row)
+        self.assertGreater(row[0], 13_000_000_000_000_000)
+        self.assertGreater(row[1], 13_000_000_000_000_000)
         with self.assertRaises(ValueError):
             bridge.generate_sqlite_cookie_sql(norm, domain=".tiktok.com'; DROP TABLE cookies; --")
         with self.assertRaises(ValueError):
@@ -242,6 +374,30 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
         auth_req = sdk.prepare_catalog_request("upload_authkey", payload={})
         auth_body = (auth_req.get("body") or b"").decode("utf-8", errors="ignore")
         self.assertNotIn("hw_video_codec", auth_body)
+
+    def test_unidbg_device_profile_syncs_soc_hardware_and_ttencrypt_url_handles_bare_origin(self) -> None:
+        from dataclasses import replace
+        from src.device_register import generate_realistic_device
+        from src.signer import resolve_unidbg_endpoints
+        from src.ttencrypt import resolve_unidbg_ttencrypt_url
+
+        pixel = replace(
+            generate_realistic_device(region="US"),
+            device_brand="google",
+            device_manufacturer="Google",
+            device_model="Pixel 8 Pro",
+            device_code="husky",
+            soc_board="zuma",
+        )
+        prof = pixel.to_unidbg_device_profile(device_id="7716917916013168141", install_id="7716917989807884045")
+        self.assertEqual(prof["hardware"], "husky")
+        self.assertIn("Tensor", prof["cpuHardware"])
+        self.assertEqual(resolve_unidbg_ttencrypt_url("http://127.0.0.1:5099"), "http://127.0.0.1:5099/ttencrypt")
+        self.assertEqual(resolve_unidbg_ttencrypt_url("http://127.0.0.1:5099/sign"), "http://127.0.0.1:5099/ttencrypt")
+        self.assertEqual(
+            resolve_unidbg_endpoints("http://127.0.0.1:5099", suffix="/ttencrypt")[0],
+            "http://127.0.0.1:5099/ttencrypt",
+        )
 
 
 if __name__ == "__main__":

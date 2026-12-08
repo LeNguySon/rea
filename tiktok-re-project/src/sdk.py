@@ -656,9 +656,12 @@ class TikTokSDK:
         """Extract post-registration & runtime security tokens from HTTP response headers/cookies/JSON."""
         low_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
         with self._cookie_lock:
+            client_fresh = self.client.export_cookies()
+            cookies = {**self.cookie_jar.export_dict(), **client_fresh}
+            for dom in (".tiktokv.com", ".tiktokv.eu", ".tiktokv.us", ".tiktok.com"):
+                self.cookie_jar.import_dict(cookies, domain=dom)
             self.cookie_jar.extract_from_headers(resp.url, resp.headers)
-            cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
-            self.cookie_jar.import_dict(cookies)
+            cookies = {**cookies, **self.cookie_jar.export_dict()}
             self.client.import_cookies(cookies)
         data = resp.json_data if isinstance(resp.json_data, dict) else {}
         inner = data.get("data") if isinstance(data.get("data"), dict) else {}

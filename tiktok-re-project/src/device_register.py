@@ -1,0 +1,1040 @@
+"""TikTok v36.5.4 New Device Registration & Realistic Hardware Profile Generator.
+
+Verified against:
+- Bytecode: X/C106595dqo.java, X/C106584dqd.java, X/C106635drS.java, X/C106650drh.java, X/DC1.java, SettingServiceImpl.java, InitModules.java
+- Reference: akitaonrails/tiktok_analysis (identity_and_request_params.md)
+- Live MuMu runtime capture (com.zhiliaoapp.musically v36.5.4)
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass, field
+import json
+import math
+import secrets
+import sys
+import time
+import uuid
+from typing import Any
+
+from .api_catalog import serialize_canonical_headers
+from .signer import DEFAULT_UNIDBG_URL, sign_request
+from .ttencrypt import compute_x_ss_stub, maybe_encrypt_body, tt_decrypt
+from .client import TikTokClient
+from .hardware_dna import (
+    AUTHENTIC_OEM_SPECS,
+    TemporalAnchor,
+    compute_hardware_dna_hash,
+    compute_sim_dna_hash,
+    format_cronet_network_headers,
+    generate_luhn_iccid,
+    generate_luhn_imei,
+    generate_oem_hardware_serial,
+    generate_oem_mac_address,
+    select_authentic_oem_spec,
+)
+
+OFFICIAL_TIKTOK_SIG_HASH = "194326e82c84a639a52e5c023116f12a"
+APK_RELEASE_BUILD = "39de0f2_20240913"
+_EMULATOR_ANDROID_ID = "9774d56d682e549c"
+DEFAULT_LOG_HOST = "https://log-va.tiktokv.com"
+DEFAULT_US_LOG_HOST = "https://api16-normal-useast5.tiktokv.us"
+DEFAULT_EU_LOG_HOST = "https://log16-normal-no1a.tiktokv.eu"
+_US_ENCLAVE_REGIONS = frozenset({"US", "AS", "VI", "mp", "MP", "PR", "GU"})
+_EMEA_LOG_REGIONS = frozenset({
+    "GB", "UK", "DE", "FR", "IT", "ES", "NL", "PL", "SE", "NO", "FI",
+    "TR", "RU", "UA", "CH", "AT", "BE", "CZ", "RO", "IE", "PT", "GR",
+    "HU", "DK", "SK", "BG", "HR", "LT", "LV", "EE", "SI", "LU", "CY", "MT", "IS", "LI",
+})
+
+
+def resolve_log_host(region: str) -> str:
+    """Route USDS territories to .tiktokv.us, EMEA to EU Clover no1a, and ROW to log-va.tiktokv.com."""
+    reg = (region or "").strip().upper()
+    if reg in _EMEA_LOG_REGIONS:
+        return DEFAULT_EU_LOG_HOST
+    return DEFAULT_US_LOG_HOST if reg in _US_ENCLAVE_REGIONS else DEFAULT_LOG_HOST
+
+# Verified real-world Android device templates with consistent geometry & builds
+_REAL_DEVICE_TEMPLATES: tuple[dict[str, Any], ...] = (
+    {
+        "device_brand": "google",
+        "device_manufacturer": "Google",
+        "device_model": "Pixel 7",
+        "os_version": "13",
+        "os_api": 33,
+        "width_px": 1080,
+        "height_px": 2400,
+        "dpi": 420,
+        "rom": "TQ3A.230901.001",
+        "rom_version": "TQ3A.230901.001",
+        "chrome_major": "126.0.6478.134",
+    },
+    {
+        "device_brand": "samsung",
+        "device_manufacturer": "samsung",
+        "device_model": "SM-S928B",
+        "os_version": "14",
+        "os_api": 34,
+        "width_px": 1080,
+        "height_px": 2340,
+        "dpi": 450,
+        "rom": "UP1A.231005.007",
+        "rom_version": "S928BXXU1AXB5",
+        "chrome_major": "127.0.6533.103",
+    },
+    {
+        "device_brand": "Xiaomi",
+        "device_manufacturer": "Xiaomi",
+        "device_model": "2210132G",
+        "os_version": "13",
+        "os_api": 33,
+        "width_px": 1080,
+        "height_px": 2400,
+        "dpi": 440,
+        "rom": "MIUI-V14.0.22.0.TMBEUXM",
+        "rom_version": "miui_FUXIEEAGlobal_V14.0.22.0.TMBEUXM",
+        "chrome_major": "124.0.6367.179",
+    },
+)
+
+# (language, tz_name, tz_offset_s, carrier, mcc_mnc, carrier_mcc)
+_REGION_LOCALE_MAP: dict[str, tuple[str, str, int, str, str, str]] = {
+    "US": ("en", "America/New_York", -18000, "T-Mobile", "310260", "310"),
+    "VN": ("vi", "Asia/Ho_Chi_Minh", 25200, "Viettel", "45204", "452"),
+    "GB": ("en", "Europe/London", 0, "EE", "23430", "234"),
+    "BR": ("pt", "America/Sao_Paulo", -10800, "Claro BR", "72405", "724"),
+    "MX": ("es", "America/Mexico_City", -21600, "Telcel", "334020", "334"),
+    "SG": ("en", "Asia/Singapore", 28800, "Singtel", "52501", "525"),
+    "TH": ("th", "Asia/Bangkok", 25200, "AIS", "52001", "520"),
+    "ID": ("id", "Asia/Jakarta", 25200, "Telkomsel", "51010", "510"),
+    "PH": ("en", "Asia/Manila", 28800, "Globe", "51502", "515"),
+    "MY": ("ms", "Asia/Kuala_Lumpur", 28800, "Maxis", "50212", "502"),
+    "DE": ("de", "Europe/Berlin", 3600, "Deutsche Telekom", "26201", "262"),
+    "FR": ("fr", "Europe/Paris", 3600, "Orange", "20801", "208"),
+    "JP": ("ja", "Asia/Tokyo", 32400, "NTT Docomo", "44010", "440"),
+    "KR": ("ko", "Asia/Seoul", 32400, "SKT", "45005", "450"),
+}
+
+
+def _legacy_density_bucket(dpi: int) -> str:
+    """Mirror DC1.java:27-35 / C106584dqd.java:265-278 (120/240/320 -> ldpi/hdpi/xhdpi, else mdpi)."""
+    if dpi == 120:
+        return "ldpi"
+    if dpi == 240:
+        return "hdpi"
+    if dpi == 320:
+        return "xhdpi"
+    return "mdpi"
+
+
+def _density_v2_bucket(dpi: int) -> str:
+    """Mirror DC1.java:46-60 density_v2 classification."""
+    if dpi <= 120:
+        return "ldpi"
+    if dpi <= 160:
+        return "mdpi"
+    if dpi <= 240:
+        return "hdpi"
+    if dpi <= 320:
+        return "xhdpi"
+    if dpi <= 480:
+        return "xxhdpi"
+    if dpi <= 640:
+        return "xxxhdpi"
+    return "xxxxhdpi"
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceProfile:
+    """Realistic hardware DNA & compliance flags for TikTok v36.5.4 registration."""
+
+    device_brand: str
+    device_manufacturer: str
+    device_model: str
+    os_version: str
+    os_api: int
+    width_px: int
+    height_px: int
+    dpi: int
+    display_density: str
+    display_density_v2: str
+    rom: str
+    rom_version: str
+    openudid: str
+    clientudid: str
+    cdid: str
+    google_aid: str
+    apk_first_install_time: int
+    web_ua: str
+    region: str = "US"
+    carrier_region: str = "US"
+    sim_region: str = "us"
+    carrier: str = "T-Mobile"
+    mcc_mnc: str = "310260"
+    carrier_region_v2: str = "310"
+    language: str = "en"
+    tz_name: str = "America/New_York"
+    tz_offset: int = -18000
+    cpu_abi: str = "arm64-v8a"
+    sig_hash: str = OFFICIAL_TIKTOK_SIG_HASH
+    release_build: str = APK_RELEASE_BUILD
+    # Bytecode compliance flags (X/C106595dqo.java, X/C106635drS.java, X/C106584dqd.java)
+    is_system_app: int = 0
+    guest_mode: int = 0
+    new_user_mode: int = 0
+    gaid_limited: int = 0
+    scene: int = 0
+    not_request_sender: int = 0
+    device_category: int = 0
+    is_pad: int = 0
+    is_foldable: int = 0
+    # Deep Hardware DNA (10-Group Collector Matrix & Anti-Akamai / Anti-BDTuring Attestation)
+    device_product: str = ""
+    device_code: str = ""
+    soc_board: str = ""
+    build_fingerprint: str = ""
+    security_patch: str = ""
+    gl_vendor: str = ""
+    gl_renderer: str = ""
+    gl_version: str = ""
+    ram_total_kb: int = 0
+    storage_total_bytes: int = 0
+    imei: str = ""
+    sim_serial_iccid: str = ""
+    mac_address: str = ""
+    hardware_serial: str = ""
+    widevine_system_id: str = ""
+    refresh_rate: float = 120.0
+    imu_chip_name: str = "LSM6DSV16X"
+    # Mobile Radio & Proxy Network Access Synchronization ("wifi" | "4g" | "5g", ac2: "wifi5g" | "lte" | "nr")
+    access: str = "wifi"
+    ac2: str = "wifi5g"
+    # Veteran / Long-Lived Device Lifecycle Flags (RangersAppLog / bdinstall / PackageManager)
+    # On real aged phones, apk_first_install_time is weeks/months ago while apk_last_update_time is recent,
+    # and user_period=1 marks a returning veteran user beyond initial onboarding.
+    apk_last_update_time: int = 0
+    user_period: int = 0
+    device_age_days: int = 0
+
+    @property
+    def effective_apk_last_update_time(self) -> int:
+        """Return `apk_last_update_time` if explicitly set (>0), else fall back to `apk_first_install_time`."""
+        return self.apk_last_update_time if self.apk_last_update_time > 0 else self.apk_first_install_time
+
+    @classmethod
+    def from_json(cls, raw_json: str) -> Any:
+        """Deserialize a legacy `dna_json` string produced by `SynthesizedLegacyProfile.to_json()`
+        (`D:\\TictokUpload411\\src\\infrastructure\\androiky\\device_factory.py:18`)."""
+        from .legacy_cli_compat import SynthesizedLegacyProfile
+
+        return SynthesizedLegacyProfile.from_json(raw_json)
+
+    @property
+    def resolution_hxw(self) -> str:
+        """JSON body resolution (HxW with 'x', DC1.java:42 & C106584dqd.java:279)."""
+        return f"{self.height_px}x{self.width_px}"
+
+    @property
+    def resolution_wxh_star(self) -> str:
+        """URL query resolution (W*H with '*', C047M.java & MuMu capture)."""
+        return f"{self.width_px}*{self.height_px}"
+
+    @property
+    def resolution(self) -> str:
+        return self.resolution_hxw
+
+    @property
+    def hardware_dna_hash(self) -> str:
+        """Return the immutable 64-char SHA-256 digest of this device's physical silicon identity."""
+        return compute_hardware_dna_hash(self)
+
+    @property
+    def sim_dna_hash(self) -> str:
+        """Return the 64-char SHA-256 digest of this device's removable SIM & mobile radio state."""
+        return compute_sim_dna_hash(self)
+
+    def to_unidbg_device_profile(self, *, device_id: str = "", install_id: str = "") -> dict[str, Any]:
+        """Serialize this `DeviceProfile` into the exact JSON schema consumed by Unidbg `DeviceProfileConfig`
+        so `libmetasec_ov.so` JNI/VFS/Syscall mocks match HTTP query/headers 1:1 with zero split-brain drift."""
+        first_ms = int(self.apk_first_install_time)
+        if 0 < first_ms < 10_000_000_000:
+            first_ms *= 1000
+        update_ms = int(self.effective_apk_last_update_time)
+        if 0 < update_ms < 10_000_000_000:
+            update_ms *= 1000
+        board_low = (self.soc_board or "").strip().lower()
+        mfr_low = (self.device_manufacturer or "").strip().lower()
+        code_low = (self.device_code or "").strip().lower()
+        if "google" in mfr_low or board_low in ("zuma", "zumapro", "gs201", "gs101", "husky", "shiba", "cheetah", "panther"):
+            hw_name = code_low or board_low or "husky"
+            cpu_hw = "Google Tensor G3" if board_low in ("zuma", "husky", "shiba") else "Google Tensor"
+        elif board_low.startswith("mt") or "mediatek" in (self.gl_vendor or "").lower():
+            hw_name = board_low or "mt6989"
+            cpu_hw = (self.soc_board or "MT6989").upper()
+        elif board_low.startswith(("s5e", "exynos")) or "exynos" in board_low:
+            hw_name = board_low or "s5e9945"
+            cpu_hw = f"Samsung {self.soc_board or 'Exynos'}"
+        else:
+            hw_name = "qcom"
+            cpu_hw = "Qualcomm Technologies, Inc SM8650"
+        return {
+            "brand": self.device_brand,
+            "manufacturer": self.device_manufacturer,
+            "model": self.device_model,
+            "device": self.device_code or self.device_model,
+            "product": self.device_product or self.device_model,
+            "hardware": hw_name,
+            "board": self.soc_board or "pineapple",
+            "cpuHardware": cpu_hw,
+            "fingerprint": self.build_fingerprint,
+            "buildId": self.rom,
+            "display": self.rom_version or self.rom,
+            "osRelease": self.os_version,
+            "sdkInt": int(self.os_api),
+            "securityPatch": self.security_patch or "2024-07-01",
+            "hostAbi": self.cpu_abi,
+            "androidId": self.openudid,
+            "deviceId": device_id,
+            "installId": install_id,
+            "simOperator": self.mcc_mnc,
+            "networkOperatorName": self.carrier,
+            "simCountryIso": (self.sim_region or self.region).lower(),
+            "imei": self.imei,
+            "widthPixels": int(self.width_px),
+            "heightPixels": int(self.height_px),
+            "densityDpi": int(self.dpi),
+            "firstInstallTimeMs": first_ms,
+            "lastUpdateTimeMs": update_ms,
+        }
+
+
+def upgrade_legacy_profile_dna(profile: DeviceProfile) -> DeviceProfile:
+    """Deterministically populate any missing 10-group hardware DNA fields on a legacy `DeviceProfile`
+    using `profile.openudid` as the cryptographic PRNG seed so the upgraded fields are 100% immutable."""
+    if (
+        profile.imei
+        and profile.sim_serial_iccid
+        and profile.mac_address
+        and profile.hardware_serial
+        and profile.build_fingerprint
+    ):
+        return profile
+    import hashlib
+    import random as _random
+    from dataclasses import replace
+
+    oem = select_authentic_oem_spec(model=profile.device_model)
+    seed_bytes = hashlib.sha256((profile.openudid or "seed").encode("utf-8")).digest()
+    rng = _random.Random(int.from_bytes(seed_bytes[:8], "big"))
+    tac = rng.choice(oem.gsma_tacs)
+    oui = rng.choice(oem.ieee_oui_prefixes)
+    return replace(
+        profile,
+        device_product=profile.device_product or oem.product,
+        device_code=profile.device_code or oem.device,
+        soc_board=profile.soc_board or oem.soc_board,
+        build_fingerprint=profile.build_fingerprint or oem.build_fingerprint,
+        security_patch=profile.security_patch or oem.security_patch,
+        gl_vendor=profile.gl_vendor or oem.gl_vendor,
+        gl_renderer=profile.gl_renderer or oem.gl_renderer,
+        gl_version=profile.gl_version or oem.gl_version,
+        ram_total_kb=profile.ram_total_kb or oem.ram_total_kb,
+        storage_total_bytes=profile.storage_total_bytes or oem.storage_total_bytes,
+        imei=profile.imei or generate_luhn_imei(tac, rng=rng),
+        sim_serial_iccid=profile.sim_serial_iccid or generate_luhn_iccid(profile.region, profile.mcc_mnc, rng=rng),
+        mac_address=profile.mac_address or generate_oem_mac_address(oui, rng=rng),
+        hardware_serial=profile.hardware_serial or generate_oem_hardware_serial(oem.serial_prefix, rng=rng),
+        widevine_system_id=profile.widevine_system_id or oem.widevine_system_id,
+        refresh_rate=profile.refresh_rate or oem.refresh_rate,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceRegistrationResult:
+    """Parsed credentials & trust flags returned by /service/2/device_register/."""
+
+    device_id: str
+    install_id: str
+    cdid: str
+    openudid: str
+    bd_did: str = ""
+    ssid: str = ""
+    device_token: str = ""
+    klink_egdi: str = ""
+    x_tt_token: str = ""
+    store_idc: str = ""
+    store_country: str = ""
+    cmpl_token: str = ""
+    log_id: str = ""
+    new_user: bool = False
+    new_user_mode: bool = False
+    server_time: int = 0
+    raw_response: dict[str, Any] = field(default_factory=dict)
+
+
+def _imu_chip_from_inventory(sensor_inventory: tuple[str, ...]) -> str:
+    for entry in sensor_inventory:
+        token = (entry or "").split()[0] if entry else ""
+        if token.startswith(("LSM6", "ICM4", "BMI", "MPU", "BMA")):
+            return token
+    return "LSM6DSV16X"
+
+
+def generate_realistic_device(
+    region: str = "US",
+    template_index: int | None = None,
+    new_user_mode: int = 0,
+    guest_mode: int = 0,
+    proxy_url: str | None = None,
+    seed: str | None = None,
+    network_mode: str | None = None,
+    carrier_hint: str | None = None,
+    age_days: int = 0,
+) -> DeviceProfile:
+    """Generate a coherent real-world Android device profile with 10-group OEM Hardware DNA.
+
+    - If `seed` is provided (e.g. account_id or device slot name), all hardware identifiers
+      (`openudid`, `cdid`, `clientudid`, `google_aid`, `imei`, `sim_serial_iccid`, `mac_address`,
+      `hardware_serial`, `apk_first_install_time`) are derived deterministically via SHA-256 PRNG
+      so the exact same physical phone is reproduced every time.
+    - If `proxy_url` contains an embedded ISO country, mobile carrier (`viettel`, `vinaphone`, `verizon`, ...),
+      or mobile radio tag (`4g`, `5g`, `lte`, `mobile`), automatically aligns SIM carrier, MCC/MNC,
+      timezone, language, Luhn ICCID, and radio access (`ac`/`ac2`/`access`) with the proxy.
+    - If `age_days > 0` (e.g. 60 or 120 days), backdates `apk_first_install_time` by `age_days`,
+      sets a realistic recent Google Play update timestamp `apk_last_update_time`, and sets
+      `user_period=1` (`RangersAppLog` returning veteran user flag).
+    """
+    import hashlib
+    import random as _random
+    from .proxy_manager import MobileCarrierProxySynchronizer
+    from .transport_pipeline import extract_region_from_proxy_url
+
+    det_rng: _random.Random | None = None
+    clean_seed = seed.strip() if isinstance(seed, str) else None
+    if clean_seed:
+        digest = hashlib.sha256(clean_seed.encode("utf-8")).digest()
+        det_rng = _random.Random(int.from_bytes(digest[:8], "big"))
+
+    if template_index is not None:
+        oem = select_authentic_oem_spec(template_index=template_index)
+    elif det_rng is not None:
+        oem = AUTHENTIC_OEM_SPECS[det_rng.randint(0, len(AUTHENTIC_OEM_SPECS) - 1)]
+    else:
+        oem = select_authentic_oem_spec()
+
+    reg = extract_region_from_proxy_url(proxy_url, default_region=region) if proxy_url else region.upper()
+    lang, tz_name, tz_offset, carrier, mcc_mnc, carrier_v2 = _REGION_LOCALE_MAP.get(
+        reg, _REGION_LOCALE_MAP["US"]
+    )
+    access_val = "wifi"
+    ac2_val = "wifi5g"
+    if proxy_url or network_mode or carrier_hint:
+        net_prof = MobileCarrierProxySynchronizer.resolve_proxy_network_profile(
+            proxy_url,
+            default_region=reg,
+            network_mode=network_mode,
+            carrier_hint=carrier_hint,
+        )
+        reg = net_prof.region
+        lang = net_prof.language
+        tz_name = net_prof.tz_name
+        tz_offset = net_prof.tz_offset
+        carrier = net_prof.carrier
+        mcc_mnc = net_prof.mcc_mnc
+        carrier_v2 = net_prof.mcc
+        access_val = net_prof.access
+        ac2_val = net_prof.ac2
+
+    # Avoid emulator constant 9774d56d682e549c (AbsDeviceParamsProvider.java:90)
+    while True:
+        if det_rng is not None:
+            openudid = f"{det_rng.getrandbits(64):016x}"
+        else:
+            openudid = secrets.token_hex(8)
+        if openudid != _EMULATOR_ANDROID_ID:
+            break
+
+    if det_rng is not None:
+        clientudid = str(uuid.UUID(int=det_rng.getrandbits(128), version=4))
+        cdid = str(uuid.UUID(int=det_rng.getrandbits(128), version=4))
+        google_aid = str(uuid.UUID(int=det_rng.getrandbits(128), version=4))
+        # Deterministic realistic install timestamp anchored in recent past
+        anchor_now_ms = 1_728_000_000_000 + det_rng.randint(60_000, 3_600_000)
+        if age_days > 0:
+            first_install_ms = anchor_now_ms - int(age_days * 86_400_000) - det_rng.randint(3_600_000, 43_200_000)
+            update_days_ago = min(age_days, max(1, det_rng.randint(2, min(14, max(2, age_days)))))
+            last_update_ms = anchor_now_ms - int(update_days_ago * 86_400_000)
+        else:
+            first_install_ms = anchor_now_ms
+            last_update_ms = anchor_now_ms
+    else:
+        clientudid = str(uuid.uuid4())
+        cdid = str(uuid.uuid4())
+        google_aid = str(uuid.uuid4())
+        now_ms = int(time.time() * 1000)
+        install_delta_ms = secrets.randbelow(3600_000) + 60_000
+        if age_days > 0:
+            first_install_ms = now_ms - int(age_days * 86_400_000) - (secrets.randbelow(43_200_000) + 3_600_000)
+            update_days_ago = min(age_days, max(1, 2 + secrets.randbelow(min(12, max(1, age_days)))))
+            last_update_ms = now_ms - int(update_days_ago * 86_400_000) - secrets.randbelow(3_600_000)
+        else:
+            first_install_ms = now_ms - install_delta_ms
+            last_update_ms = first_install_ms
+
+    user_period_val = 1 if age_days >= 7 else 0
+
+    dpi = int(oem.dpi)
+    web_ua = (
+        f"Mozilla/5.0 (Linux; Android {oem.os_version}; {oem.model} Build/{oem.build_id}; wv) "
+        f"AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/{oem.chrome_major} Mobile Safari/537.36"
+    )
+    tac = det_rng.choice(oem.gsma_tacs) if det_rng is not None else secrets.choice(oem.gsma_tacs)
+    oui = det_rng.choice(oem.ieee_oui_prefixes) if det_rng is not None else secrets.choice(oem.ieee_oui_prefixes)
+    return DeviceProfile(
+        device_brand=oem.brand,
+        device_manufacturer=oem.manufacturer,
+        device_model=oem.model,
+        os_version=oem.os_version,
+        os_api=oem.os_api,
+        width_px=int(oem.width_px),
+        height_px=int(oem.height_px),
+        dpi=dpi,
+        display_density=_legacy_density_bucket(dpi),
+        display_density_v2=_density_v2_bucket(dpi),
+        rom=oem.build_id,
+        rom_version=oem.build_incremental,
+        openudid=openudid,
+        clientudid=clientudid,
+        cdid=cdid,
+        google_aid=google_aid,
+        apk_first_install_time=first_install_ms,
+        web_ua=web_ua,
+        region=reg,
+        carrier_region=reg,
+        sim_region=reg.lower(),
+        carrier=carrier,
+        mcc_mnc=mcc_mnc,
+        carrier_region_v2=carrier_v2,
+        language=lang,
+        tz_name=tz_name,
+        tz_offset=tz_offset,
+        new_user_mode=new_user_mode,
+        guest_mode=guest_mode,
+        device_product=oem.product,
+        device_code=oem.device,
+        soc_board=oem.soc_board,
+        build_fingerprint=oem.build_fingerprint,
+        security_patch=oem.security_patch,
+        gl_vendor=oem.gl_vendor,
+        gl_renderer=oem.gl_renderer,
+        gl_version=oem.gl_version,
+        ram_total_kb=oem.ram_total_kb,
+        storage_total_bytes=oem.storage_total_bytes,
+        imei=generate_luhn_imei(tac, rng=det_rng),
+        sim_serial_iccid=generate_luhn_iccid(reg, mcc_mnc, rng=det_rng),
+        mac_address=generate_oem_mac_address(oui, rng=det_rng),
+        hardware_serial=generate_oem_hardware_serial(oem.serial_prefix, rng=det_rng),
+        widevine_system_id=oem.widevine_system_id,
+        refresh_rate=oem.refresh_rate,
+        imu_chip_name=_imu_chip_from_inventory(oem.sensor_inventory),
+        access=access_val,
+        ac2=ac2_val,
+        apk_last_update_time=last_update_ms,
+        user_period=user_period_val,
+        device_age_days=max(0, int(age_days)),
+    )
+
+
+class TikTokDeviceRegistrar:
+    """Executes /service/2/device_register/ and /service/2/app_alert_check/ with Unidbg."""
+
+    def __init__(
+        self,
+        client: TikTokClient | None = None,
+        log_host: str | None = None,
+        use_unidbg: bool = True,
+        sign_server: str | None = None,
+        fallback_python: bool = True,
+    ) -> None:
+        self.log_host = log_host.rstrip("/") if log_host else None
+        self.use_unidbg = use_unidbg
+        self.sign_server = sign_server
+        self.fallback_python = fallback_python
+        self.client = client or TikTokClient(
+            use_unidbg=use_unidbg,
+            sign_server=sign_server,
+            fallback_python=fallback_python,
+        )
+
+    def _host_for(self, profile: DeviceProfile) -> str:
+        return self.log_host or resolve_log_host(profile.region)
+
+    @staticmethod
+    def _format_ua(profile: DeviceProfile) -> str:
+        return (
+            f"com.zhiliaoapp.musically/2023605040 "
+            f"(Linux; U; Android {profile.os_version}; {profile.language}; "
+            f"{profile.device_model}; Build/{profile.rom};tt-ok/3.12.13.4-tiktok)"
+        )
+
+    def build_register_payload_dict(
+        self,
+        profile: DeviceProfile,
+        now_ms: int | None = None,
+        req_id: str | None = None,
+        engine: str = "bdinstall",
+    ) -> dict[str, Any]:
+        """Build ss_app_log registration JSON matching MuMu bdinstall (X.drS) or OldImpl (X.dqo)."""
+        ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        rid = req_id or str(uuid.uuid4())
+        scale = profile.dpi / 160.0
+        w_dp = round(profile.width_px / scale)
+        h_dp = round(profile.height_px / scale)
+        inches = math.hypot(profile.width_px / profile.dpi, profile.height_px / profile.dpi)
+
+        custom_bundle: dict[str, Any] = {
+            "is_foldable": profile.is_foldable,
+            "screen_height_dp": h_dp,
+            "priority_region": profile.region,
+            "user_period": profile.user_period,
+            "is_kids_mode": 0,
+            "user_mode": -1,
+            "screen_inches": inches,
+            "dark_mode_setting_value": 1,
+            "apk_last_update_time": profile.effective_apk_last_update_time,
+            "filter_warn": 0,
+            "web_ua": profile.web_ua,
+            "screen_inches_v2": inches,
+            "screen_width_dp": w_dp,
+        }
+
+        header: dict[str, Any] = {
+            "os": "Android",
+            "os_version": profile.os_version,
+            "os_api": profile.os_api,
+            "device_model": profile.device_model,
+            "device_brand": profile.device_brand,
+            "device_manufacturer": profile.device_manufacturer,
+            "cpu_abi": profile.cpu_abi,
+            "density_dpi": profile.dpi,
+            "display_density": profile.display_density,
+            "resolution": profile.resolution_hxw,
+            "access": profile.access or "wifi",
+            "rom": profile.rom,
+            "rom_version": profile.rom_version,
+            "language": profile.language,
+            "timezone": profile.tz_offset // 3600,
+            "tz_name": profile.tz_name,
+            "tz_offset": profile.tz_offset,
+            "sim_region": profile.sim_region,
+            "carrier": profile.carrier,
+            "mcc_mnc": profile.mcc_mnc,
+            "clientudid": profile.clientudid,
+            "openudid": profile.openudid,
+            "channel": "googleplay",
+            "not_request_sender": profile.not_request_sender,
+            "aid": self.client.aid,
+            "release_build": profile.release_build,
+            "custom": custom_bundle,
+            "package": "com.zhiliaoapp.musically",
+            "app_version": "36.5.4",
+            "app_version_minor": "",
+            "version_code": 2023605040,
+            "update_version_code": 2023605040,
+            "manifest_version_code": 2023605040,
+            "display_name": "TikTok",
+            "sig_hash": profile.sig_hash,
+            "cdid": profile.cdid,
+            "device_platform": "android",
+            "req_id": rid,
+            "guest_mode": profile.guest_mode,
+            "apk_first_install_time": profile.apk_first_install_time,
+            "is_system_app": profile.is_system_app,
+            "region": profile.region,
+            "app_language": profile.language,
+            "app_region": profile.region,
+            "user_agent": self._format_ua(profile),
+        }
+        if profile.hardware_serial:
+            header["build_serial"] = profile.hardware_serial
+        if profile.sim_serial_iccid:
+            header["sim_serial_number"] = [{"sim_serial_number": profile.sim_serial_iccid}]
+        if profile.mac_address:
+            header["mc"] = profile.mac_address
+        if profile.build_fingerprint:
+            header["rom_fingerprint"] = profile.build_fingerprint
+        if profile.security_patch:
+            header["security_patch"] = profile.security_patch
+        if profile.soc_board:
+            header["hardware"] = profile.soc_board
+
+        if engine == "bdinstall":
+            header.update(
+                {
+                    "display_density_v2": profile.display_density_v2,
+                    "resolution_v2": profile.resolution_hxw,
+                    "ab_version": "36.5.4",
+                    "app_name": "musical_ly",
+                    "tweaked_channel": "googleplay",
+                    "git_hash": "81c34bf",
+                    "sdk_version_code": 2050090,
+                    "sdk_target_version": 30,
+                    "sdk_version": "2.5.0",
+                    "sdk_flavor": "i18nInner",
+                }
+            )
+        else:
+            header.update(
+                {
+                    "git_hash": "78b0c0b",
+                    "sdk_target_version": 29,
+                    "sdk_version": "3.10.3-tiktok.1",
+                    "sdk_flavor": "global",
+                    "device_category": profile.device_category,
+                }
+            )
+
+        if profile.scene:
+            header["scene"] = profile.scene
+        if profile.new_user_mode:
+            header["new_user_mode"] = 1
+        elif not profile.guest_mode:
+            header["gaid_limited"] = profile.gaid_limited
+            header["google_aid"] = profile.google_aid
+
+        return {
+            "magic_tag": "ss_app_log",
+            "header": header,
+            "_gen_time": ts_ms,
+        }
+
+    def _build_query_params(
+        self,
+        profile: DeviceProfile,
+        now_s: int,
+        now_ms: int,
+        req_id: str,
+        device_id: str = "",
+        iid: str = "",
+    ) -> list[tuple[str, str]]:
+        """Build 45+ common query params matching exact MuMu bdinstall/SettingServiceImpl order."""
+        params: list[tuple[str, str]] = [
+            ("req_id", req_id),
+            ("device_platform", "android"),
+            ("os", "android"),
+            ("ssmix", "a"),
+            ("_rticket", str(now_ms)),
+            ("cdid", profile.cdid),
+            ("channel", "googleplay"),
+            ("aid", str(self.client.aid)),
+            ("app_name", "musical_ly"),
+            ("version_code", "360504"),
+            ("version_name", "36.5.4"),
+            ("manifest_version_code", "2023605040"),
+            ("update_version_code", "2023605040"),
+            ("ab_version", "36.5.4"),
+            ("resolution", profile.resolution_wxh_star),
+            ("dpi", str(profile.dpi)),
+            ("device_type", profile.device_model),
+            ("device_brand", profile.device_brand),
+            ("language", profile.language),
+            ("os_api", str(profile.os_api)),
+            ("os_version", profile.os_version),
+            ("ac", profile.access or "wifi"),
+            ("is_pad", str(profile.is_pad)),
+            ("current_region", profile.region),
+            ("app_type", "normal"),
+            ("sys_region", profile.region),
+            ("last_install_time", str(profile.effective_apk_last_update_time // 1000)),
+            ("mcc_mnc", profile.mcc_mnc),
+            ("timezone_name", profile.tz_name),
+            ("carrier_region_v2", profile.carrier_region_v2),
+            ("residence", profile.region),
+            ("app_language", profile.language),
+            ("carrier_region", profile.carrier_region),
+            ("ac2", profile.ac2 or "wifi5g"),
+            ("uoo", str(profile.gaid_limited)),
+            ("op_region", profile.region),
+            ("timezone_offset", str(profile.tz_offset)),
+            ("build_number", "36.5.4"),
+            ("host_abi", profile.cpu_abi),
+            ("locale", profile.language),
+            ("region", profile.region),
+            ("ts", str(now_s)),
+        ]
+        if iid:
+            params.append(("iid", iid))
+        if device_id:
+            params.append(("device_id", device_id))
+        params.extend(
+            [
+                ("openudid", profile.openudid),
+                ("okhttp_version", "4.2.195.8-tiktok"),
+                ("use_store_region_cookie", "1"),
+            ]
+        )
+        return params
+
+    def prepare_register_request(
+        self,
+        profile: DeviceProfile,
+        ts: int | None = None,
+        encrypt_body: bool = False,
+        engine: str = "bdinstall",
+        device_id: str = "",
+        install_id: str = "",
+    ) -> dict[str, Any]:
+        """Build /service/2/device_register/ request, compute X-SS-STUB, and sign via Unidbg."""
+        anchor = TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
+        now_s = anchor.epoch_sec
+        now_ms = anchor.epoch_ms
+        req_id = str(uuid.uuid4())
+        payload_dict = self.build_register_payload_dict(
+            profile, now_ms=now_ms, req_id=req_id, engine=engine
+        )
+        if device_id:
+            payload_dict["header"]["device_id"] = device_id
+        if install_id:
+            payload_dict["header"]["install_id"] = install_id
+        raw_str = json.dumps(payload_dict, separators=(",", ":"))
+        raw_bytes = raw_str.encode("utf-8")
+
+        params = self._build_query_params(
+            profile, now_s, now_ms, req_id=req_id, device_id=device_id, iid=install_id
+        )
+        if encrypt_body:
+            params = [("tt_data", "a"), *params]
+            body_bytes, _ = maybe_encrypt_body(
+                raw_bytes,
+                encrypt=True,
+                use_unidbg=self.use_unidbg,
+                ttencrypt_url=self.client.ttencrypt_url,
+                fallback_python=self.fallback_python,
+            )
+            content_type = "application/octet-stream;tt-data=a"
+            sign_data = ""
+        else:
+            body_bytes = raw_bytes
+            content_type = "application/json; charset=utf-8"
+            sign_data = raw_str
+
+        stub = compute_x_ss_stub(body_bytes)
+        url = self.client.build_url(f"{self._host_for(profile)}/service/2/device_register/", params)
+        ua = self._format_ua(profile)
+        unidbg_prof = profile.to_unidbg_device_profile(device_id=device_id, install_id=install_id)
+        sig_headers = sign_request(
+            url,
+            stub=stub,
+            device_id=device_id,
+            iid=install_id,
+            aid=self.client.aid,
+            khronos=now_s,
+            use_unidbg=self.use_unidbg,
+            sign_server=self.sign_server,
+            fallback_python=self.fallback_python,
+            data=sign_data,
+            user_agent=ua,
+            device_profile=unidbg_prof,
+        )
+        net_hdrs = format_cronet_network_headers(rtt_ms=38, access=profile.access or "wifi")
+        # Verified in C106650drh.java:65 & X/DD6.java:151-156:
+        # z3 = (!isEmpty(device_id) && !isEmpty(install_id)); int n = !z3 ? 1 : 0; -> "t=0;n=" + n
+        has_both_ids = bool(device_id and install_id)
+        req_tag_n = 0 if has_both_ids else 1
+        headers = {
+            "content-type": content_type,
+            "accept": "application/json",
+            "accept-encoding": "gzip",
+            "passport-sdk-version": "6030790",
+            "rpc-persist-pyxis-policy-v-tnc": "1",
+            "sdk-version": "2",
+            "user-agent": ua,
+            "x-bd-client-key": "dzBzEgAjS8_YVF_DEFAULT_PIN",
+            "x-bd-kmsv": "1",
+            "x-metasec-event-source": "native",
+            "x-metasec-pns-event-id": f"pns_v1_{uuid.uuid4().hex}",
+            "x-ss-req-ticket": anchor.rticket_str,
+            "x-ss-stub": stub,
+            "x-tt-dm-status": "login=0;ct=0;rt=7",
+            "x-tt-pba-enable": "1",
+            "x-tt-request-tag": f"t=0;n={req_tag_n}",
+            "x-tt-store-region": profile.region.lower(),
+            "x-tt-store-region-src": "did",
+            "x-vc-bdturing-sdk-version": "2.3.8.i18n",
+            **net_hdrs,
+            **sig_headers,
+        }
+        return {
+            "method": "POST",
+            "url": url,
+            "headers": serialize_canonical_headers(headers),
+            "body": body_bytes,
+            "body_encrypted": encrypt_body,
+            "raw_payload": payload_dict,
+            "unidbg_device_profile": unidbg_prof,
+        }
+
+    def parse_register_response(
+        self,
+        raw_bytes: bytes,
+        fallback_openudid: str = "",
+        response_headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+    ) -> DeviceRegistrationResult:
+        """Decrypt (if tc-framed) and extract device_id, install_id, bd_did, cdid, ssid, device_token, store_idc."""
+        if not raw_bytes:
+            return DeviceRegistrationResult("", "", "", fallback_openudid)
+        if raw_bytes[:2] == b"tc":
+            data = json.loads(tt_decrypt(raw_bytes).decode("utf-8"))
+        else:
+            data = json.loads(raw_bytes.decode("utf-8"))
+
+        low_hdrs = {k.lower(): v for k, v in (response_headers or {}).items()}
+        ck = cookies or {}
+        did = str(data.get("device_id_str") or data.get("device_id") or "")
+        iid = str(data.get("install_id_str") or data.get("install_id") or "")
+        if did == "0":
+            did = ""
+        if iid == "0":
+            iid = ""
+        cdid = str(data.get("cd") or data.get("cdid") or "")
+        ssid = str(data.get("ssid") or ck.get("ssid") or "")
+        store_idc = str(
+            low_hdrs.get("x-tt-store-idc")
+            or ck.get("store-idc")
+            or data.get("store_idc")
+            or ""
+        )
+        store_country = str(
+            low_hdrs.get("x-tt-store-region")
+            or ck.get("store-country-code")
+            or data.get("store_country")
+            or ""
+        )
+        x_tt_token = str(low_hdrs.get("x-tt-token") or data.get("x_tt_token") or "")
+        log_id = str(low_hdrs.get("x-tt-logid") or low_hdrs.get("x-tt-log-id") or "")
+        return DeviceRegistrationResult(
+            device_id=did,
+            install_id=iid,
+            cdid=cdid,
+            openudid=str(data.get("openudid") or fallback_openudid),
+            bd_did=str(data.get("bd_did") or ""),
+            ssid=ssid,
+            device_token=str(data.get("device_token") or ""),
+            klink_egdi=str(data.get("klink_egdi") or ""),
+            x_tt_token=x_tt_token,
+            store_idc=store_idc,
+            store_country=store_country,
+            cmpl_token=str(ck.get("cmpl_token") or data.get("cmpl_token") or ""),
+            log_id=log_id,
+            new_user=bool(data.get("new_user")),
+            new_user_mode=bool(data.get("new_user_mode")),
+            server_time=int(data.get("server_time") or 0),
+            raw_response=data,
+        )
+
+    def activate_device(self, profile: DeviceProfile, device_id: str, install_id: str) -> dict[str, Any]:
+        """Step 2 (C106810duH.java:11): GET /service/2/app_alert_check/ to activate device."""
+        anchor = TemporalAnchor.now()
+        now_s = anchor.epoch_sec
+        now_ms = anchor.epoch_ms
+        params = self._build_query_params(
+            profile, now_s, now_ms, req_id=str(uuid.uuid4()), device_id=device_id, iid=install_id
+        )
+        url = self.client.build_url(f"{self._host_for(profile)}/service/2/app_alert_check/", params)
+        ua = self._format_ua(profile)
+        sig_headers = sign_request(
+            url,
+            device_id=device_id,
+            iid=install_id,
+            aid=self.client.aid,
+            khronos=now_s,
+            use_unidbg=self.use_unidbg,
+            sign_server=self.sign_server,
+            fallback_python=self.fallback_python,
+            user_agent=ua,
+            device_profile=profile.to_unidbg_device_profile(device_id=device_id, install_id=install_id),
+        )
+        headers = {
+            "accept": "application/json",
+            "accept-encoding": "gzip",
+            "x-ss-req-ticket": anchor.rticket_str,
+            "user-agent": self._format_ua(profile),
+            **format_cronet_network_headers(rtt_ms=36, access=profile.access or "wifi"),
+            **sig_headers,
+        }
+        resp = self.client.execute(
+            {
+                "method": "GET",
+                "url": url,
+                "headers": serialize_canonical_headers(headers),
+                "body": b"",
+            }
+        )
+        return resp.json_data if resp.json_data is not None else {"status_code": resp.status_code, "raw": resp.body.decode("utf-8", errors="replace")}
+
+    def register_device(
+        self,
+        profile: DeviceProfile,
+        activate: bool = True,
+        encrypt_body: bool = False,
+    ) -> DeviceRegistrationResult:
+        """Send live /service/2/device_register/ (+ optional /service/2/app_alert_check/) and bind IDs."""
+        req = self.prepare_register_request(profile, encrypt_body=encrypt_body)
+        resp = self.client.execute(req)
+        resp_hdrs = {str(k): str(v) for k, v in (resp.headers or {}).items()}
+        cookies = self.client.export_cookies()
+        result = self.parse_register_response(
+            resp.body,
+            fallback_openudid=profile.openudid,
+            response_headers=resp_hdrs,
+            cookies=cookies,
+        )
+        if result.device_id and result.install_id:
+            self.client.device_id = result.device_id
+            self.client.iid = result.install_id
+            if activate:
+                alert_resp = self.activate_device(profile, result.device_id, result.install_id)
+                result.raw_response["app_alert_check"] = alert_resp
+        return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="TikTok v36.5.4 New Device Registration CLI")
+    parser.add_argument("--region", default="US", help="Region code (US, VN, GB, BR, MX)")
+    parser.add_argument("--engine", default="bdinstall", choices=("bdinstall", "old"))
+    parser.add_argument("--encrypt", action="store_true", help="Encrypt body with native libEncryptor (tt_data=a)")
+    parser.add_argument("--live", action="store_true", help="Send live request to TikTok log-va server")
+    args = parser.parse_args()
+
+    profile = generate_realistic_device(region=args.region)
+    registrar = TikTokDeviceRegistrar()
+    if args.live:
+        res = registrar.register_device(profile, encrypt_body=args.encrypt)
+        print(json.dumps({"profile": asdict(profile), "result": asdict(res)}, indent=2, ensure_ascii=False))
+    else:
+        req = registrar.prepare_register_request(profile, encrypt_body=args.encrypt, engine=args.engine)
+        out = {
+            "url": req["url"],
+            "headers": req["headers"],
+            "body_len": len(req["body"]),
+            "body_encrypted": req["body_encrypted"],
+            "payload_flags": {
+                k: req["raw_payload"]["header"].get(k)
+                for k in (
+                    "sdk_version", "sdk_flavor", "sdk_target_version", "git_hash",
+                    "release_build", "resolution", "display_density", "display_density_v2",
+                    "sig_hash", "carrier", "mcc_mnc", "is_system_app", "guest_mode",
+                    "gaid_limited", "apk_first_install_time", "openudid",
+                )
+            },
+            "custom_keys": sorted(req["raw_payload"]["header"]["custom"].keys()),
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
