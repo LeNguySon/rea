@@ -3063,6 +3063,15 @@ class NetworkPacketAuditEngine:
         # Check 11: W3C OpenTelemetry Trace Context (`x-tt-trace-id`) & ClientKeyManager Dynamic Rotation
         trace_id = req_enc["headers"].get("x-tt-trace-id", "")
         t_parts = trace_id.split("-")
+        client_key_hdr = req_enc["headers"].get("x-bd-client-key", "")
+        kmsv_hdr = req_enc["headers"].get("x-bd-kmsv", "")
+        client_key_clean = (
+            client_key_hdr != "dzBzEgAjS8_YVF_DEFAULT_PIN"
+            and (
+                (not sdk._bd_client_key and not client_key_hdr and not kmsv_hdr)
+                or (bool(sdk._bd_client_key) and client_key_hdr == sdk._bd_client_key and kmsv_hdr == sdk._bd_kmsv)
+            )
+        )
         c11_ok = (
             len(t_parts) == 4
             and t_parts[0] == "00"
@@ -3070,8 +3079,7 @@ class NetworkPacketAuditEngine:
             and len(t_parts[2]) == 16
             and t_parts[1][:16] == t_parts[2]
             and t_parts[3] == "01"
-            and bool(req_enc["headers"].get("x-bd-client-key"))
-            and bool(req_enc["headers"].get("x-bd-kmsv"))
+            and client_key_clean
         )
         checks.append(NetworkAuditCheckResult(
             check_id="W3C_OPENTELEMETRY_TRACE_ID_AND_CLIENT_KEY_ROTATION",

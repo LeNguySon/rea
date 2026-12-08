@@ -851,8 +851,6 @@ class TikTokDeviceRegistrar:
             "rpc-persist-pyxis-policy-v-tnc": "1",
             "sdk-version": "2",
             "user-agent": ua,
-            "x-bd-client-key": "dzBzEgAjS8_YVF_DEFAULT_PIN",
-            "x-bd-kmsv": "1",
             "x-metasec-event-source": "native",
             "x-metasec-pns-event-id": str(uuid.uuid4()),
             "x-ss-req-ticket": anchor.rticket_str,

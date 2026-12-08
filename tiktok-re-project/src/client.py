@@ -1,0 +1,340 @@
+"""Cronet/Android-parity HTTP client for TikTok v36.5.4 using primp (Rust/BoringSSL)."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from typing import Any
+from urllib.parse import urlencode
+
+try:
+    import primp
+except ImportError:  # pragma: no cover - fallback when primp is not installed in a consumer venv
+    primp = None  # type: ignore[assignment]
+
+from .exceptions import TransportError
+from .protocols import ApiResponse
+from .signer import resolve_unidbg_url, sign_request
+from .transport_pipeline import (
+    CurlCffiCronetTransport,
+    PrimpBoringSSLTransport,
+    StandardUrllibTransport,
+    TikTokQuicCronetEngine,
+    TikTokTransportAdapter,
+    normalize_proxy_url_for_remote_dns,
+)
+from .ttencrypt import compute_x_ss_stub, maybe_encrypt_body, resolve_unidbg_ttencrypt_url
+
+DEFAULT_UA = (
+    "com.zhiliaoapp.musically/2023605040 "
+    "(Linux; U; Android 13; en; Pixel 7; Build/TQ3A.230901.001;tt-ok/3.12.13.4-tiktok)"
+)
+
+
+class TikTokClient:
+    """HTTP client using primp (Android/Chrome TLS+HTTP2), native libEncryptor, and Unidbg/MetaSec signing."""
+
+    def __init__(
+        self,
+        device_id: str = "",
+        iid: str = "",
+        aid: int = 1233,
+        user_agent: str = DEFAULT_UA,
+        impersonate: str = "chrome_146",
+        impersonate_os: str = "android",
+        proxy: str | None = None,
+        timeout: float = 15.0,
+        sign_server: str | None = None,
+        use_unidbg: bool = True,
+        fallback_python: bool = True,
+    ) -> None:
+        self.device_id = device_id
+        self.iid = iid
+        self.aid = aid
+        self.user_agent = user_agent
+        eff_sign = resolve_unidbg_url(sign_server)
+        self.sign_server = eff_sign
+        self.ttencrypt_url = resolve_unidbg_ttencrypt_url(eff_sign.rsplit("/", 1)[0] + "/ttencrypt")
+        self.use_unidbg = use_unidbg
+        self.fallback_python = fallback_python
+        self.impersonate = impersonate
+        self.impersonate_os = impersonate_os
+        self.timeout = timeout
+        self.proxy = normalize_proxy_url_for_remote_dns(proxy)
+        self.quic_engine = TikTokQuicCronetEngine()
+        self._cookie_lock = threading.RLock()
+        self._cookie_cache: dict[str, str] = {}
+        self.session: Any = None
+        self._web_transport: TikTokTransportAdapter | None = None
+        self.transport: TikTokTransportAdapter = self._init_transport()
+
+    def _init_transport(self) -> TikTokTransportAdapter:
+        if primp is not None:
+            self.session = primp.Client(
+                impersonate=self.impersonate,
+                impersonate_os=self.impersonate_os,
+                proxy=self.proxy,
+                timeout=self.timeout,
+                cookie_store=True,
+            )
+            self.session.headers = {}
+            return PrimpBoringSSLTransport(
+                self.session,
+                quic_engine=self.quic_engine,
+                proxy_url=self.proxy,
+                impersonate=self.impersonate,
+                impersonate_os=self.impersonate_os,
+                timeout=self.timeout,
+            )
+        cronet = CurlCffiCronetTransport(proxy_url=self.proxy, quic_engine=self.quic_engine)
+        if cronet.has_native_curl_cffi:
+            self.session = cronet._cffi_session
+            return cronet
+        return StandardUrllibTransport(proxy_url=self.proxy)
+
+    def get_web_transport(self) -> TikTokTransportAdapter:
+        """Return a lazy Windows Desktop Chrome BoringSSL transport matching `host_type in ('web', 'webcast_web')`."""
+        with self._cookie_lock:
+            if self._web_transport is not None:
+                return self._web_transport
+            if primp is not None:
+                web_session = primp.Client(
+                    impersonate="chrome_146",
+                    impersonate_os="windows",
+                    proxy=self.proxy,
+                    timeout=self.timeout,
+                    cookie_store=False,
+                )
+                web_session.headers = {}
+                self._web_transport = PrimpBoringSSLTransport(
+                    web_session,
+                    quic_engine=self.quic_engine,
+                    proxy_url=self.proxy,
+                    impersonate="chrome_146",
+                    impersonate_os="windows",
+                    timeout=self.timeout,
+                )
+                return self._web_transport
+            self._web_transport = self.transport
+            return self._web_transport
+
+    def set_proxy(self, proxy: str | None) -> str | None:
+        """Bind or rotate the underlying BoringSSL `primp.Client` proxy while preserving session cookies & QUIC state."""
+        with self._cookie_lock:
+            existing_cookies = self.export_cookies()
+            self.proxy = normalize_proxy_url_for_remote_dns(proxy)
+            self._web_transport = None
+            self.transport = self._init_transport()
+            if existing_cookies:
+                self.import_cookies(existing_cookies)
+            return self.proxy
+
+    def export_cookies(self) -> dict[str, str]:
+        with self._cookie_lock:
+            merged = dict(self._cookie_cache)
+            try:
+                if hasattr(self.session, "get_cookies"):
+                    for dom in (
+                        "https://api16-normal-c-useast1a.tiktokv.com",
+                        "https://api16-normal-c-useast2a.tiktokv.com",
+                        "https://api16-normal-useast5.tiktokv.us",
+                        "https://api16-normal-c-alisg.tiktokv.com",
+                        "https://api16-normal-no1a.tiktokv.eu",
+                        "https://www.tiktok.com",
+                    ):
+                        try:
+                            c_map = self.session.get_cookies(dom)
+                            if isinstance(c_map, dict):
+                                merged.update({str(k): str(v) for k, v in c_map.items() if k and v is not None})
+                        except Exception:
+                            pass
+                elif hasattr(self.session, "cookies"):
+                    merged.update(dict(self.session.cookies))
+            except Exception:
+                pass
+            self._cookie_cache = dict(merged)
+            return merged
+
+    def import_cookies(self, cookies: dict[str, str]) -> None:
+        if not cookies:
+            return
+        with self._cookie_lock:
+            clean = {str(k): str(v) for k, v in cookies.items() if k and v is not None}
+            self._cookie_cache.update(clean)
+            try:
+                if hasattr(self.session, "set_cookies"):
+                    for dom in (
+                        "https://api16-normal-c-useast1a.tiktokv.com",
+                        "https://api16-normal-c-useast2a.tiktokv.com",
+                        "https://api16-normal-useast5.tiktokv.us",
+                        "https://api16-normal-c-alisg.tiktokv.com",
+                        "https://api16-normal-no1a.tiktokv.eu",
+                        "https://www.tiktok.com",
+                    ):
+                        try:
+                            self.session.set_cookies(dom, clean)
+                        except Exception:
+                            pass
+                elif hasattr(self.session, "cookies"):
+                    self.session.cookies.update(clean)
+            except Exception:
+                pass
+
+    def build_url(self, base_url: str, params: list[tuple[str, str]] | dict[str, str]) -> str:
+        """Preserve exact parameter order when building URL before signing."""
+        if not params:
+            return base_url
+        qs = urlencode(params, safe=":/")
+        sep = "&" if "?" in base_url else "?"
+        return f"{base_url}{sep}{qs}"
+
+    def prepare_request(
+        self,
+        method: str,
+        url: str,
+        body: bytes = b"",
+        encrypt_body: bool = True,
+        extra_headers: dict[str, str] | None = None,
+        cookies: str = "",
+        khronos: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare final URL, encrypted body, X-SS-STUB, and MetaSec headers in exact APK order."""
+        ts = int(khronos if khronos is not None else time.time())
+        final_body, encrypted = maybe_encrypt_body(
+            body,
+            encrypt=encrypt_body,
+            use_unidbg=self.use_unidbg,
+            ttencrypt_url=self.ttencrypt_url,
+            fallback_python=self.fallback_python,
+        )
+        stub = compute_x_ss_stub(final_body) if final_body else ""
+        cookie_hdr = cookies or "; ".join(f"{k}={v}" for k, v in self.export_cookies().items())
+        sig_headers = sign_request(
+            url,
+            stub=stub,
+            cookies=cookie_hdr,
+            device_id=self.device_id,
+            iid=self.iid,
+            aid=self.aid,
+            khronos=ts,
+            use_unidbg=self.use_unidbg,
+            sign_server=self.sign_server,
+            fallback_python=self.fallback_python,
+            user_agent=self.user_agent,
+        )
+
+        headers: dict[str, str] = {
+            "x-ss-req-ticket": str(int(ts * 1000)),
+            "x-tt-dm-status": "login=0;ct=0;rt=1",
+            "user-agent": self.user_agent,
+            "accept-encoding": "gzip",
+        }
+        if encrypted:
+            headers["content-type"] = "application/octet-stream;tt-data=a"
+        if stub:
+            headers["x-ss-stub"] = stub
+        if cookie_hdr:
+            headers["cookie"] = cookie_hdr
+        if extra_headers:
+            headers.update(extra_headers)
+        headers.update(sig_headers)
+
+        return {
+            "method": method.upper(),
+            "url": url,
+            "headers": headers,
+            "body": final_body,
+            "body_encrypted": encrypted,
+        }
+
+    @staticmethod
+    def decode_protobuf_feed_response(raw_bytes: bytes) -> dict[str, Any] | None:
+        """Decode binary `application/x-protobuf` `FeedItemList` responses (e.g. `/aweme/v2/feed/`)
+        into a structured dictionary compatible with `/aweme/v1/feed/` (`status_code`, `has_more`, `aweme_list`)."""
+        import re as _re
+
+        if not raw_bytes or len(raw_bytes) < 16:
+            return None
+        # Verify FeedItemList header prefix: field 1 (0x08 status_code), field 2 (0x10 min_cursor)
+        if raw_bytes[0] != 0x08:
+            return None
+        status_code = raw_bytes[1]
+        has_more = 1 if b"\x18\x00 \x01" in raw_bytes[:32] or b" \x01*" in raw_bytes[:32] else 0
+        items: list[dict[str, Any]] = []
+        seen_awemes: set[str] = set()
+        # Match AwemeStruct entries: \n\x13<19-digit aweme_id>\x12<len><desc>
+        for m in _re.finditer(rb"\n\x13([0-9]{19})(?:\x12([\x00-\x7f])([^\x00-\x1f]{0,127}))?", raw_bytes):
+            aid = m.group(1).decode("ascii")
+            if aid in seen_awemes:
+                continue
+            seen_awemes.add(aid)
+            desc = ""
+            if m.group(2) and m.group(3):
+                d_len = m.group(2)[0]
+                desc = m.group(3)[:d_len].decode("utf-8", errors="replace")
+            items.append({"aweme_id": aid, "desc": desc})
+        if not items and status_code != 0:
+            return None
+        return {
+            "status_code": int(status_code),
+            "min_cursor": 0,
+            "max_cursor": 0,
+            "has_more": has_more,
+            "wire_format": "application/x-protobuf",
+            "aweme_count": len(items),
+            "aweme_list": items,
+        }
+
+    def execute(self, prepared: dict[str, Any]) -> ApiResponse:
+        """Execute a prepared signed request through the active In-Process BoringSSL Transport Adapter."""
+        try:
+            active_transport = self.get_web_transport() if prepared.get("use_web_transport") else self.transport
+            resp = active_transport.execute_prepared(prepared, timeout=self.timeout)
+            if resp.json_data is None and resp.body:
+                ct = ""
+                for k, v in (resp.headers or {}).items():
+                    if k.lower() == "content-type":
+                        ct = v.lower()
+                        break
+                if "protobuf" in ct or (resp.body[:2] == b"\x08\x00" and len(resp.body) > 64):
+                    decoded_pb = self.decode_protobuf_feed_response(resp.body)
+                    if decoded_pb is not None:
+                        return ApiResponse(
+                            status_code=resp.status_code,
+                            headers=resp.headers,
+                            body=resp.body,
+                            url=resp.url,
+                            json_data=decoded_pb,
+                            error=resp.error,
+                        )
+            return resp
+        except Exception as exc:
+            raise TransportError(f"HTTP request to {prepared['url']} failed: {exc}") from exc
+
+    def request(
+        self,
+        method: str,
+        base_url: str,
+        params: list[tuple[str, str]] | dict[str, str] | None = None,
+        body: bytes = b"",
+        encrypt_body: bool = True,
+        extra_headers: dict[str, str] | None = None,
+        cookies: str = "",
+        timeout: int = 15,
+    ):
+        url = self.build_url(base_url, params or {})
+        req = self.prepare_request(
+            method,
+            url,
+            body=body,
+            encrypt_body=encrypt_body,
+            extra_headers=extra_headers,
+            cookies=cookies,
+        )
+        return self.session.request(
+            req["method"],
+            req["url"],
+            headers=req["headers"],
+            content=req["body"] if req["body"] else None,
+        )

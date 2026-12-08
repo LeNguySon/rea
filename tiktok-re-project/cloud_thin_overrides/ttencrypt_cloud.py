@@ -20,6 +20,7 @@ MAX_TTENCRYPT_BODY_BYTES: Final[int] = 102400
 MIN_TT_COMPRESS_BODY_BYTES: Final[int] = 100
 MAX_TT_COMPRESS_BODY_BYTES: Final[int] = 1048576
 AOSP_GZIP_HEADER: Final[bytes] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x00"
+ANDROID15_GZIP_HEADER: Final[bytes] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"
 NATIVE_TTENCRYPT_MAGIC: Final[bytes] = b"tc\x05\x10\x00\x00"
 ZSTD_FRAME_MAGIC: Final[bytes] = b"\x28\xb5\x2f\xfd"
 DEFAULT_UNIDBG_TTENCRYPT_URL = ""
@@ -34,7 +35,7 @@ def _require_cloud_mobile_signing() -> None:
         raise PermissionError("Local ttEncrypt is disabled in cloud-thin builds; activate a cloud session.")
 
 
-def aosp_gzip_compress(data: bytes, level: int = 6) -> bytes:
+def aosp_gzip_compress(data: bytes, level: int = 6, *, os_byte: int = 0x00) -> bytes:
     compressor = zlib.compressobj(
         level=level,
         method=zlib.DEFLATED,
@@ -45,7 +46,8 @@ def aosp_gzip_compress(data: bytes, level: int = 6) -> bytes:
     deflated = compressor.compress(data) + compressor.flush(zlib.Z_FINISH)
     crc32_val = zlib.crc32(data) & 0xFFFFFFFF
     isize_val = len(data) & 0xFFFFFFFF
-    return AOSP_GZIP_HEADER + deflated + struct.pack("<II", crc32_val, isize_val)
+    hdr = AOSP_GZIP_HEADER if (os_byte & 0xFF) == 0x00 else (AOSP_GZIP_HEADER[:9] + bytes((os_byte & 0xFF,)))
+    return hdr + deflated + struct.pack("<II", crc32_val, isize_val)
 
 
 def aosp_gzip_decompress(blob: bytes) -> bytes:
@@ -53,7 +55,7 @@ def aosp_gzip_decompress(blob: bytes) -> bytes:
 
 
 def is_aosp_gzip_header(blob: bytes) -> bool:
-    return len(blob) >= 18 and blob[:10] == AOSP_GZIP_HEADER
+    return len(blob) >= 18 and blob[:10] in (AOSP_GZIP_HEADER, ANDROID15_GZIP_HEADER)
 
 
 def inspect_rfc1952_gzip_stream(gz_blob: bytes, expected_plaintext: bytes | None = None) -> dict[str, Any]:
@@ -73,10 +75,10 @@ def inspect_rfc1952_gzip_stream(gz_blob: bytes, expected_plaintext: bytes | None
     calc_isize = len(plain) & 0xFFFFFFFF
     plain_match = True if expected_plaintext is None else (plain == expected_plaintext)
     valid = (
-        hdr == AOSP_GZIP_HEADER
+        hdr in (AOSP_GZIP_HEADER, ANDROID15_GZIP_HEADER)
         and mtime == 0
         and xfl == 0
-        and os_byte == 0
+        and os_byte in (0, 0xFF)
         and btype in (1, 2)
         and crc32_trailer == calc_crc32
         and isize_trailer == calc_isize
@@ -313,15 +315,36 @@ class TTRequestCompressManager:
 DD6_RETAINED_QUERY_KEYS: Final[tuple[str, ...]] = ("aid", "app_version", "tt_data", "device_id", "bd_did")
 
 
-def encode_dd6_tt_info_url(url: str, *, use_gzip: bool = True) -> str:
+def _android_b64_urlsafe_encode(data: bytes, *, wrap: bool = True) -> str:
+    encoded = base64.urlsafe_b64encode(data).decode("ascii")
+    if not wrap:
+        return encoded
+    lines = [encoded[i : i + 76] for i in range(0, len(encoded), 76)]
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def encode_dd6_tt_info_url(
+    url: str,
+    *,
+    use_gzip: bool = True,
+    encrypt: bool = True,
+    use_unidbg: bool = False,
+    ttencrypt_url: str | None = None,
+    fallback_python: bool = True,
+    android_b64_wrap: bool = True,
+    os_byte: int = 0x00,
+) -> str:
     parsed = urllib.parse.urlparse(url)
     if not parsed.query:
         return url
     qmap = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
     retained = [(k, qmap[k]) for k in DD6_RETAINED_QUERY_KEYS if k in qmap and qmap[k]]
     raw_query_bytes = parsed.query.encode("utf-8")
-    packed = aosp_gzip_compress(raw_query_bytes) if use_gzip else raw_query_bytes
-    retained.append(("tt_info", base64.urlsafe_b64encode(packed).decode("ascii")))
+    packed = aosp_gzip_compress(raw_query_bytes, os_byte=os_byte) if use_gzip else raw_query_bytes
+    if encrypt:
+        _require_cloud_mobile_signing()
+        packed = REMOTE_MOBILE_SIGNER.ttencrypt(packed, gzip=False, mode="native")
+    retained.append(("tt_info", _android_b64_urlsafe_encode(packed, wrap=android_b64_wrap)))
     return urllib.parse.urlunparse(
         (parsed.scheme, parsed.netloc, parsed.path, parsed.params, urllib.parse.urlencode(retained), parsed.fragment)
     )
@@ -332,9 +355,11 @@ def decode_dd6_tt_info_query(url: str) -> str:
     qs = urllib.parse.parse_qs(parsed.query)
     if "tt_info" not in qs or not qs["tt_info"]:
         return parsed.query
-    b64_val = qs["tt_info"][0].strip()
+    b64_val = "".join(qs["tt_info"][0].split())
     pad = "=" * ((4 - len(b64_val) % 4) % 4)
     raw = base64.urlsafe_b64decode(b64_val + pad)
+    if raw[:2] == b"tc":
+        raw = tt_decrypt(raw)
     return aosp_gzip_decompress(raw).decode("utf-8") if raw[:2] == b"\x1f\x8b" else raw.decode("utf-8")
 
 

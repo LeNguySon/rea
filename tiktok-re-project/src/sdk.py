@@ -498,8 +498,8 @@ class TikTokSDK:
             or (registration.cmpl_token if registration else "")
         )
         self._bdturing_verify_ticket = persisted_state.bdturing_verify_ticket if persisted_state else ""
-        self._bd_client_key = "dzBzEgAjS8_YVF_DEFAULT_PIN"
-        self._bd_kmsv = "1"
+        self._bd_client_key = ""
+        self._bd_kmsv = ""
         self._aweme_detail_cache: dict[str, dict[str, Any]] = {}
         self._user_unique_id_cache: dict[str, str] = {}
         self.packet_pipeline = PolymorphicPacketPipeline(include_defaults=True)
@@ -1118,13 +1118,11 @@ class TikTokSDK:
         is_logged_in = 1 if (cookies.get("sessionid") or self._x_tt_token) else 0
         hdrs: dict[str, str] = {
             "accept": "application/json",
-            "accept-encoding": "gzip, deflate",
+            "accept-encoding": "gzip",
             "passport-sdk-version": "6030790",
             "rpc-persist-pyxis-policy-v-tnc": "1",
             "sdk-version": "2",
             "user-agent": self.client.user_agent,
-            "x-bd-client-key": self._bd_client_key,
-            "x-bd-kmsv": self._bd_kmsv,
             "x-metasec-event-source": "native",
             "x-metasec-pns-event-id": str(uuid.uuid4()),
             "x-ss-dp": str(self.client.aid),
@@ -1138,6 +1136,9 @@ class TikTokSDK:
             "x-vc-bdturing-sdk-version": "2.3.8.i18n",
             **format_cronet_network_headers(rtt_ms=self.sensor.rtt_ms, access=self.profile.access or "wifi"),
         }
+        if self._bd_client_key and self._bd_kmsv:
+            hdrs["x-bd-client-key"] = self._bd_client_key
+            hdrs["x-bd-kmsv"] = self._bd_kmsv
         if self._x_tt_token:
             hdrs["x-tt-token"] = self._x_tt_token
         if self._cmpl_token:
