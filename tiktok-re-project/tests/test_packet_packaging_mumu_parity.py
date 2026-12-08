@@ -147,6 +147,48 @@ class TestPacketPackagingMuMuParity(unittest.TestCase):
         with self.assertRaises(PermissionError):
             cloud_tte.decode_dd6_tt_info_query(tc_url)
 
+    def test_tt_decrypt_rejects_native_ciphertext_and_audit_network_works_in_cloud_mode(self) -> None:
+        from unittest.mock import patch
+        from src.exceptions import EncryptionError
+        from src.ttencrypt import NATIVE_TTENCRYPT_MAGIC, tt_decrypt
+
+        with self.assertRaises(EncryptionError):
+            tt_decrypt(NATIVE_TTENCRYPT_MAGIC + b"\x00" * 112)
+
+        sdk = TikTokSDK(fallback_python=True)
+        with (
+            patch("src.remote_mobile_signer.is_cloud_mobile_signing_enabled", return_value=True),
+            patch(
+                "src.remote_mobile_signer.REMOTE_MOBILE_SIGNER.ttencrypt",
+                return_value=NATIVE_TTENCRYPT_MAGIC + b"\xaa" * 160,
+            ),
+            patch(
+                "src.remote_mobile_signer.REMOTE_MOBILE_SIGNER.sign_envelope",
+                return_value={
+                    "encrypted_b64": base64.b64encode(NATIVE_TTENCRYPT_MAGIC + b"\xaa" * 160).decode(),
+                    "stub": "0123456789ABCDEF0123456789ABCDEF",
+                    "headers": {
+                        "x-gorgon": "840480980000" + "a" * 40,
+                        "x-khronos": "1796740661",
+                        "x-ladon": "A" * 48,
+                        "x-argus": "B" * 644,
+                    },
+                },
+            ),
+            patch(
+                "src.remote_mobile_signer.REMOTE_MOBILE_SIGNER.sign_http",
+                return_value={
+                    "x-gorgon": "840480980000" + "a" * 40,
+                    "x-khronos": "1796740661",
+                    "x-ladon": "A" * 48,
+                    "x-argus": "B" * 644,
+                },
+            ),
+        ):
+            report = sdk.audit_network()
+            c5 = next(c for c in report.checks if c.check_id == "TTREQUEST_COMPRESS_MANAGER_ZSTD_BROTLI_DD6")
+            self.assertTrue(c5.passed, c5.evidence)
+
 
 if __name__ == "__main__":
     unittest.main()

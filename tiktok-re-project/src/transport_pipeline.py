@@ -2942,7 +2942,8 @@ class NetworkPacketAuditEngine:
         zstd_body, zstd_ce = TTRequestCompressManager.compress_body(sample_json, compress_type="zstd")
         br_body, br_ce = TTRequestCompressManager.compress_body(sample_json, compress_type="br")
         dd6_url = encode_dd6_tt_info_url(
-            "https://log-va.tiktokv.com/service/2/app_alert_check/?aid=1233&app_version=36.5.4&device_id=7712&region=VN&mcc_mnc=45204"
+            "https://log-va.tiktokv.com/service/2/app_alert_check/?aid=1233&app_version=36.5.4&device_id=7712&region=VN&mcc_mnc=45204",
+            encrypt=False,
         )
         dd6_roundtrip = decode_dd6_tt_info_query(dd6_url)
         c5_ok = (

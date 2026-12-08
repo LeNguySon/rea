@@ -200,9 +200,10 @@ def tt_encrypt(data: bytes, compress: bool = True, key: bytes | None = None) -> 
 
 
 def tt_decrypt(blob: bytes) -> bytes:
-    """Decrypt a 'tc\\x05\\x00' reference ttEncrypt payload."""
     if len(blob) < 20 or blob[:2] != b"tc":
         raise EncryptionError("Invalid ttEncrypt magic header (expected 'tc')")
+    if blob.startswith(NATIVE_TTENCRYPT_MAGIC):
+        raise EncryptionError("Native libEncryptor.so ciphertext cannot be decrypted locally")
     seed = blob[4:20]
     ciphertext = blob[20:]
     digest = hashlib.sha512(seed).digest()
@@ -518,13 +519,13 @@ def encode_dd6_tt_info_url(
     raw_query_bytes = parsed.query.encode("utf-8")
     packed = aosp_gzip_compress(raw_query_bytes, os_byte=os_byte) if use_gzip else raw_query_bytes
     if encrypt:
-        from .remote_mobile_signer import REMOTE_MOBILE_SIGNER, is_cloud_mobile_signing_enabled, is_remote_sign_only
+        from .remote_mobile_signer import REMOTE_MOBILE_SIGNER, is_cloud_mobile_signing_enabled
+        from .signer import is_strict_signing
 
+        strict = is_strict_signing(fallback_python)
         if is_cloud_mobile_signing_enabled():
             packed = REMOTE_MOBILE_SIGNER.ttencrypt(packed, gzip=False, mode="native")
-        elif is_remote_sign_only():
-            raise PermissionError("Local ttEncrypt is disabled in cloud-thin builds; activate a cloud session.")
-        elif use_unidbg:
+        elif use_unidbg or strict:
             try:
                 packed = unidbg_tt_encrypt(
                     packed,
@@ -532,7 +533,7 @@ def encode_dd6_tt_info_url(
                     endpoint=resolve_unidbg_ttencrypt_url(ttencrypt_url),
                 )
             except Exception:
-                if not fallback_python:
+                if strict:
                     raise
                 packed = tt_encrypt(packed, compress=False)
         else:
