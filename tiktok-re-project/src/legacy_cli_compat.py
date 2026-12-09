@@ -2016,23 +2016,67 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             handle = (m_url.group(1) if m_url else tgt).lstrip("@").strip()
             return "", sec, handle
 
+        def _extract_uid_sec(u_obj: Any) -> tuple[str, str]:
+            if not isinstance(u_obj, dict):
+                return "", ""
+            return (
+                str(u_obj.get("uid") or u_obj.get("id") or "").strip(),
+                str(u_obj.get("sec_uid") or u_obj.get("secUid") or "").strip(),
+            )
+
         def _resolve_follow_target(sdk_inst: Any, uid: str, sec: str, handle: str, *, dry_run: bool) -> tuple[str, str, str]:
             if uid and not sec:
                 sec = sdk_inst.packet_pipeline.sec_uid_cache.get(uid, "")
             if handle and (not uid or not sec) and not dry_run:
-                prof = sdk_inst.call_web_mirror("user_profile", params={"unique_id": handle})
-                pdata = prof.json_data if isinstance(prof.json_data, dict) else {}
-                u_obj = pdata.get("user") or ((pdata.get("userInfo") or {}).get("user") if isinstance(pdata.get("userInfo"), dict) else None)
-                if isinstance(u_obj, dict):
-                    uid = uid or str(u_obj.get("uid") or u_obj.get("id") or "").strip()
-                    sec = sec or str(u_obj.get("sec_uid") or u_obj.get("secUid") or "").strip()
+                uid, sec = _resolve_follow_by_handle(sdk_inst, uid, sec, handle)
             elif uid and not sec and not dry_run:
                 prof = sdk_inst.call_catalog("user_profile", params={"user_id": uid})
                 pdata = prof.json_data if isinstance(prof.json_data, dict) else {}
-                u_obj = pdata.get("user")
-                if isinstance(u_obj, dict):
-                    sec = str(u_obj.get("sec_uid") or u_obj.get("secUid") or "").strip()
+                _, found_sec = _extract_uid_sec(pdata.get("user"))
+                sec = found_sec or sec
+            if uid and sec and hasattr(sdk_inst, "bind_sec_uid"):
+                sdk_inst.bind_sec_uid(uid, sec)
             return uid, sec, handle
+
+        def _resolve_follow_by_handle(sdk_inst: Any, uid: str, sec: str, handle: str) -> tuple[str, str]:
+            target_low = handle.lstrip("@").strip().lower()
+            try:
+                su = sdk_inst.call_catalog("search_users", params={"keyword": handle, "cursor": "0", "count": "10", "type": "1"})
+                sdata = su.json_data if isinstance(su.json_data, dict) else {}
+                for item in sdata.get("user_list") or []:
+                    u_info = item.get("user_info") if isinstance(item, dict) else None
+                    if isinstance(u_info, dict) and str(u_info.get("unique_id") or u_info.get("uniqueId") or "").strip().lower() == target_low:
+                        f_uid, f_sec = _extract_uid_sec(u_info)
+                        uid = uid or f_uid
+                        sec = sec or f_sec
+                        if uid and sec:
+                            return uid, sec
+            except Exception:
+                pass
+            try:
+                sv = sdk_inst.call_catalog("search_videos", payload={"keyword": handle, "count": "10", "offset": "0"})
+                vdata = sv.json_data if isinstance(sv.json_data, dict) else {}
+                for entry in vdata.get("search_item_list") or vdata.get("aweme_list") or []:
+                    aw = entry.get("aweme_info") if isinstance(entry, dict) and isinstance(entry.get("aweme_info"), dict) else entry
+                    auth = aw.get("author") if isinstance(aw, dict) else None
+                    if isinstance(auth, dict) and str(auth.get("unique_id") or "").strip().lower() == target_low:
+                        f_uid, f_sec = _extract_uid_sec(auth)
+                        uid = uid or f_uid
+                        sec = sec or f_sec
+                        if uid and sec:
+                            return uid, sec
+            except Exception:
+                pass
+            try:
+                prof = sdk_inst.call_web_mirror("user_profile", params={"unique_id": handle})
+                pdata = prof.json_data if isinstance(prof.json_data, dict) else {}
+                u_obj = pdata.get("user") or ((pdata.get("userInfo") or {}).get("user") if isinstance(pdata.get("userInfo"), dict) else None)
+                f_uid, f_sec = _extract_uid_sec(u_obj)
+                uid = uid or f_uid
+                sec = sec or f_sec
+            except Exception:
+                pass
+            return uid, sec
 
         sdk = _resolve_sdk_for_args(args)
         subact = getattr(args, "interact_subaction", "")
