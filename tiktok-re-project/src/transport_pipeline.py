@@ -2505,6 +2505,19 @@ class UnidbgDaemonSupervisor:
 
         java_bin = self._find_java_binary()
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+        spawn_env = dict(os.environ)
+        if not spawn_env.get("METASEC_INTERNAL_SECRET") and spawn_env.get("METASEC_ALLOW_INSECURE_NO_SECRET", "").lower() != "true":
+            import secrets as _secrets
+            import tempfile
+
+            sec_file = Path(tempfile.gettempdir()) / f"reatictok_unidbg_{self.port}.secret"
+            if sec_file.exists():
+                generated_secret = sec_file.read_text(encoding="utf-8").strip()
+            else:
+                generated_secret = _secrets.token_hex(16)
+                sec_file.write_text(generated_secret, encoding="utf-8")
+            os.environ["METASEC_INTERNAL_SECRET"] = generated_secret
+            spawn_env["METASEC_INTERNAL_SECRET"] = generated_secret
         subprocess.Popen(
             [
                 java_bin,
@@ -2519,6 +2532,7 @@ class UnidbgDaemonSupervisor:
                 str(self.port),
             ],
             cwd=str(self.jar_path.parent),
+            env=spawn_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=creation_flags,

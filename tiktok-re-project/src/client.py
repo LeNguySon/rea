@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import uuid
 from typing import Any
 from urllib.parse import urlencode
 
@@ -13,6 +14,7 @@ try:
 except ImportError:  # pragma: no cover - fallback when primp is not installed in a consumer venv
     primp = None  # type: ignore[assignment]
 
+from .api_catalog import serialize_canonical_headers
 from .exceptions import TransportError
 from .protocols import ApiResponse
 from .signer import resolve_unidbg_url, sign_request
@@ -224,11 +226,26 @@ class TikTokClient:
             user_agent=self.user_agent,
         )
 
+        cookies_map = self.export_cookies()
+        is_logged_in = 1 if cookies_map.get("sessionid") else 0
+        has_did = bool(self.device_id and self.iid)
         headers: dict[str, str] = {
-            "x-ss-req-ticket": str(int(ts * 1000)),
-            "x-tt-dm-status": "login=0;ct=0;rt=1",
-            "user-agent": self.user_agent,
+            "accept": "application/json",
             "accept-encoding": "gzip",
+            "passport-sdk-version": "6030790",
+            "rpc-persist-pyxis-policy-v-tnc": "1",
+            "sdk-version": "2",
+            "user-agent": self.user_agent,
+            "x-metasec-event-source": "native",
+            "x-metasec-pns-event-id": str(uuid.uuid4()),
+            "x-ss-dp": str(self.aid),
+            "x-ss-req-ticket": str(int(ts * 1000)),
+            "x-tt-dm-status": f"login={is_logged_in};ct=1;rt=7",
+            "x-tt-pba-enable": "1",
+            "x-tt-request-tag": f"t=0;n={0 if has_did else 1}",
+            "x-tt-store-region": (cookies_map.get("store-country-code") or "us").lower(),
+            "x-tt-store-region-src": "uid" if is_logged_in else "did",
+            "x-vc-bdturing-sdk-version": "2.3.8.i18n",
         }
         if encrypted:
             headers["content-type"] = "application/octet-stream;tt-data=a"
@@ -239,6 +256,7 @@ class TikTokClient:
         if extra_headers:
             headers.update(extra_headers)
         headers.update(sig_headers)
+        headers = serialize_canonical_headers(headers)
 
         return {
             "method": method.upper(),

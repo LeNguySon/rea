@@ -777,6 +777,70 @@ class TikTokDeviceRegistrar:
         )
         return params
 
+    def _build_api_query_params(
+        self,
+        profile: DeviceProfile,
+        now_s: int,
+        now_ms: int,
+        device_id: str = "",
+        iid: str = "",
+        account_region: str = "",
+    ) -> list[tuple[str, str]]:
+        """Build 43 common query params in exact MuMu v36.5.4 TTNet API order."""
+        eff_region = profile.region
+        eff_account_region = account_region or eff_region
+        params: list[tuple[str, str]] = []
+        if iid:
+            params.append(("iid", iid))
+        if device_id:
+            params.append(("device_id", device_id))
+        params.extend(
+            [
+                ("ac", profile.access or "wifi"),
+                ("channel", "googleplay"),
+                ("aid", str(self.client.aid)),
+                ("app_name", "musical_ly"),
+                ("version_code", "360504"),
+                ("version_name", "36.5.4"),
+                ("device_platform", "android"),
+                ("os", "android"),
+                ("ab_version", "36.5.4"),
+                ("ssmix", "a"),
+                ("device_type", profile.device_model),
+                ("device_brand", profile.device_brand),
+                ("language", profile.language),
+                ("os_api", str(profile.os_api)),
+                ("os_version", profile.os_version),
+                ("openudid", profile.openudid),
+                ("manifest_version_code", "2023605040"),
+                ("resolution", profile.resolution_wxh_star),
+                ("dpi", str(profile.dpi)),
+                ("update_version_code", "2023605040"),
+                ("_rticket", str(now_ms)),
+                ("is_pad", str(profile.is_pad)),
+                ("app_type", "normal"),
+                ("sys_region", eff_region),
+                ("last_install_time", str(profile.effective_apk_last_update_time // 1000)),
+                ("mcc_mnc", profile.mcc_mnc),
+                ("timezone_name", profile.tz_name),
+                ("carrier_region_v2", profile.carrier_region_v2),
+                ("account_region", eff_account_region),
+                ("app_language", profile.language),
+                ("carrier_region", profile.carrier_region),
+                ("ac2", profile.ac2 or "wifi5g"),
+                ("uoo", str(profile.gaid_limited)),
+                ("op_region", eff_region),
+                ("timezone_offset", str(profile.tz_offset)),
+                ("build_number", "36.5.4"),
+                ("host_abi", profile.cpu_abi),
+                ("locale", profile.language),
+                ("region", eff_region),
+                ("ts", str(now_s)),
+                ("cdid", profile.cdid),
+            ]
+        )
+        return params
+
     def prepare_register_request(
         self,
         profile: DeviceProfile,

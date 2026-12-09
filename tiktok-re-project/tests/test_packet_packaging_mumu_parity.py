@@ -247,6 +247,35 @@ class TestPacketPackagingMuMuParity(unittest.TestCase):
         self.assertEqual(appeal_req["method"], "POST")
         self.assertIn("/aweme/v2/appeal/commit/", appeal_req["url"])
 
+    def test_regular_api_and_lookup_use_mumu_43_param_order(self) -> None:
+        from src.lookup import TikTokLookup
+
+        expected_43 = [
+            "iid", "device_id", "ac", "channel", "aid", "app_name", "version_code",
+            "version_name", "device_platform", "os", "ab_version", "ssmix",
+            "device_type", "device_brand", "language", "os_api", "os_version",
+            "openudid", "manifest_version_code", "resolution", "dpi",
+            "update_version_code", "_rticket", "is_pad", "app_type", "sys_region",
+            "last_install_time", "mcc_mnc", "timezone_name", "carrier_region_v2",
+            "account_region", "app_language", "carrier_region", "ac2", "uoo",
+            "op_region", "timezone_offset", "build_number", "host_abi", "locale",
+            "region", "ts", "cdid",
+        ]
+        sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        sdk.client.device_id = "7716881565980624397"
+        sdk.client.iid = "7716881629197010702"
+        like_req = sdk.prepare_like_video("7400000000000000001", ts=1796825089)
+        qkeys = [k for k, _ in urllib.parse.parse_qsl(urllib.parse.urlparse(like_req["url"]).query)]
+        self.assertEqual(qkeys[:43], expected_43)
+        self.assertNotIn("req_id", qkeys)
+        self.assertNotIn("okhttp_version", qkeys)
+        self.assertNotIn("use_store_region_cookie", qkeys)
+        self.assertEqual(like_req["headers"].get("x-tt-request-tag"), "t=0;n=0")
+
+        lk = TikTokLookup(device_id="7716881565980624397", iid="7716881629197010702")
+        lk_keys = [k for k, _ in lk.common_params(ts=1796825089)]
+        self.assertEqual(lk_keys, expected_43)
+
 
 if __name__ == "__main__":
     unittest.main()

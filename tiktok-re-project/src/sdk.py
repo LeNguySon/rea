@@ -1101,15 +1101,15 @@ class TikTokSDK:
         req_id: str | None = None,
         anchor: TemporalAnchor | None = None,
     ) -> list[tuple[str, str]]:
-        """Return full MuMu-verified APK query params bound to the active DeviceProfile & DID/IID (Δt = 0ms)."""
+        """Return full MuMu-verified 43-param APK query params bound to the active DeviceProfile & DID/IID (Δt = 0ms)."""
         ta = anchor or TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
-        return self.registrar._build_query_params(
+        return self.registrar._build_api_query_params(
             self.profile,
             now_s=ta.epoch_sec,
             now_ms=ta.epoch_ms,
-            req_id=req_id or str(uuid.uuid4()),
             device_id=self.device_id,
             iid=self.install_id,
+            account_region=(self._store_country or self.profile.region).upper(),
         )
 
     def apk_headers(self, *, req_ticket_ms: int, has_did: bool = True) -> dict[str, str]:
@@ -1231,6 +1231,7 @@ class TikTokSDK:
             )
 
         query_items: list[tuple[str, str]] = []
+        endpoint_items: list[tuple[str, str]] = []
         trailing_sig_items: list[tuple[str, str]] = []
         if encrypted:
             query_items.append(("tt_data", "a"))
@@ -1240,12 +1241,18 @@ class TikTokSDK:
                 if k in ("X-Bogus", "_signature"):
                     trailing_sig_items.append((k, v))
                 else:
-                    query_items.append((k, v))
+                    endpoint_items.append((k, v))
         if include_common_params:
-            existing_keys = {k for k, _ in query_items}
-            for k, v in self.common_params(anchor=active_anchor):
-                if k not in existing_keys:
+            common_pairs = self.common_params(anchor=active_anchor)
+            common_keys = {k for k, _ in common_pairs}
+            endpoint_override = {k: v for k, v in endpoint_items if k in common_keys}
+            for k, v in common_pairs:
+                query_items.append((k, endpoint_override.get(k, v)))
+            for k, v in endpoint_items:
+                if k not in common_keys:
                     query_items.append((k, v))
+        else:
+            query_items.extend(endpoint_items)
         if trailing_sig_items:
             query_items.extend(trailing_sig_items)
 

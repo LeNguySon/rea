@@ -288,6 +288,16 @@ class UnidbgKeepAliveClient:
             "Connection": "keep-alive",
             "Accept": "application/json",
         }
+        internal_secret = os.environ.get("METASEC_INTERNAL_SECRET", "").strip()
+        if not internal_secret:
+            import tempfile
+            from pathlib import Path
+
+            sec_file = Path(tempfile.gettempdir()) / f"reatictok_unidbg_{port}.secret"
+            if sec_file.exists():
+                internal_secret = sec_file.read_text(encoding="utf-8").strip()
+        if internal_secret:
+            headers["X-Internal-Secret"] = internal_secret
         if payload is not None:
             headers["Content-Type"] = "application/json"
             headers["Content-Length"] = str(len(body_bytes))
