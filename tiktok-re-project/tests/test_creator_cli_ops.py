@@ -981,3 +981,105 @@ def test_set_remote_video_visibility_cli_fails_closed_on_empty_or_missing_status
     assert "Video restricted" in res_err["message"]
 
 
+def test_build_full_creator_stats_cloud_thin_fails_closed_on_empty_200_and_login_expired() -> None:
+    import os
+    from src.sdk import TikTokSDK
+
+    for label, payload in (
+        ("empty_200", {}),
+        ("login_expired", {"status_code": 8, "status_msg": "Login expired"}),
+    ):
+        sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        sdk.payout_wallet_suite = SimpleNamespace(  # type: ignore[assignment]
+            fetch_payout_wallet_status=lambda include_pipo_details=False: (_ for _ in ()).throw(
+                RuntimeError("wallet empty")
+            )
+        )
+        sdk.call_catalog = lambda _name, **_kw: SimpleNamespace(  # type: ignore[method-assign]
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            body=b"{}",
+            json_data=dict(payload),
+            error="",
+        )
+        with patch.dict(os.environ, {"TIKTOK_REMOTE_SIGN_ONLY": "1"}, clear=False):
+            stats = build_full_creator_stats(sdk, account_id="100998877")
+
+        assert stats["analytics"]["available"] is False, label
+        assert stats["analytics"]["has_profile_counts"] is False, label
+        assert stats["monetization"]["available"] is False, label
+        assert stats["monetization"]["has_balance"] is False, label
+        assert stats["monetization"]["has_earnings"] is False, label
+        assert stats["health"]["available"] is False, label
+        if label == "login_expired":
+            combined = " ".join(
+                str(x or "")
+                for x in (
+                    stats["analytics"].get("error"),
+                    stats["monetization"].get("message"),
+                    stats["health"].get("message"),
+                )
+            )
+            assert "Login expired" in combined
+
+
+def test_build_full_creator_stats_emits_verified_zero_flags_when_endpoints_succeed_with_zero() -> None:
+    import os
+    from src.sdk import TikTokSDK
+
+    sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+    sdk.payout_wallet_suite = SimpleNamespace(  # type: ignore[assignment]
+        fetch_payout_wallet_status=lambda include_pipo_details=False: None
+    )
+
+    def fake_catalog(name: str, **_kw):
+        responses = {
+            "user_profile_self_v1": {
+                "status_code": 0,
+                "user": {
+                    "follower_count": 0,
+                    "total_favorited": 0,
+                    "aweme_count": 0,
+                    "unique_id": "zero_creator",
+                },
+            },
+            "mobile_m10n_balance_details": {
+                "status_code": 0,
+                "total_balance": {"units": "0", "nanos": 0},
+            },
+            "mobile_m10n_reward_analytics": {
+                "status_code": 0,
+                "thirty_d_income": "0.00",
+                "total_income": "0.00",
+                "rpm": "0.00",
+            },
+            "mobile_m10n_all_programs": {"status_code": 0, "programs": []},
+            "mobile_m10n_settings": {"status_code": 0},
+            "mobile_moderation_penalties": {"status_code": 0, "posts_with_penalties": []},
+            "violation_list_v1": {"status_code": 0, "violation_list": []},
+            "creator_monetization_violations": {"status_code": 0, "violation_infos": []},
+        }
+        return SimpleNamespace(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            body=b"{}",
+            json_data=responses.get(name, {"status_code": 0}),
+            error="",
+        )
+
+    sdk.call_catalog = fake_catalog  # type: ignore[method-assign]
+    with patch.dict(os.environ, {"TIKTOK_REMOTE_SIGN_ONLY": "1"}, clear=False):
+        stats = build_full_creator_stats(sdk, account_id="100998877")
+
+    assert stats["analytics"]["available"] is True
+    assert stats["analytics"]["has_profile_counts"] is True
+    assert stats["analytics"]["followers"] == 0
+    assert stats["analytics"]["total_videos"] == 0
+    assert stats["monetization"]["available"] is True
+    assert stats["monetization"]["has_balance"] is True
+    assert stats["monetization"]["has_earnings"] is True
+    assert stats["monetization"]["balance_cents"] == 0
+    assert stats["monetization"]["earned_cents"] == 0
+
+
+

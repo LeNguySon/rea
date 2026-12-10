@@ -7166,10 +7166,26 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
                 "is_dark_mode": "false",
             },
         )
-        raw_studio = resp.json_data if isinstance(resp.json_data, dict) else {}
-        if resp.status_code not in (0, 200, 201) and not raw_studio:
-            raise RuntimeError(f"studio_analytics_insights_v1 failed: HTTP {resp.status_code} {getattr(resp, 'error', '')}")
-        parsed = parse_studio_insights_overview(raw_studio, tz_offset=tz_offset)
+        def _valid_overview_payload(r: Any) -> tuple[bool, dict[str, Any], str]:
+            data = r.json_data if isinstance(getattr(r, "json_data", None), dict) else {}
+            http_code = getattr(r, "status_code", 0)
+            if http_code not in (0, 200, 201):
+                msg = str(data.get("status_msg") or getattr(r, "error", "") or f"HTTP {http_code}")
+                return False, {}, msg
+            if not data:
+                return False, {}, str(getattr(r, "error", "") or "empty JSON response")
+            st_raw = data.get("status_code")
+            if isinstance(st_raw, int) and not isinstance(st_raw, bool) and st_raw != 0:
+                msg = str(data.get("status_msg") or data.get("message") or f"TikTok status_code={st_raw}")
+                return False, {}, msg
+            err_raw = data.get("error_code")
+            if isinstance(err_raw, int) and not isinstance(err_raw, bool) and err_raw != 0:
+                msg = str(data.get("description") or data.get("status_msg") or f"TikTok error_code={err_raw}")
+                return False, {}, msg
+            return True, data, ""
+
+        studio_ok, raw_studio, studio_err = _valid_overview_payload(resp)
+        parsed = parse_studio_insights_overview(raw_studio, tz_offset=tz_offset) if studio_ok else {}
 
         days_val = 7 if "7D" in str(date_range).upper() else 28
         aweme_reqs = [
@@ -7186,18 +7202,16 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
                 "type_requests": json.dumps(aweme_reqs, separators=(",", ":")),
             },
         )
-        if r_aweme.status_code in (0, 200, 201) and isinstance(r_aweme.json_data, dict):
-            aw_parsed = parse_studio_insights_overview(r_aweme.json_data, tz_offset=tz_offset)
+        aweme_ok, raw_aweme, aweme_err = _valid_overview_payload(r_aweme)
+        if aweme_ok:
+            aw_parsed = parse_studio_insights_overview(raw_aweme, tz_offset=tz_offset)
             for k, v in aw_parsed.items():
                 if v and (k not in parsed or not parsed.get(k)):
                     parsed[k] = v
                 elif k not in parsed:
                     parsed[k] = v
-        elif resp.status_code not in (0, 200, 201) or (isinstance(raw_studio, dict) and int(raw_studio.get("status_code") or 0) != 0):
-            raise RuntimeError(
-                f"studio overview failed: studio HTTP {resp.status_code} status={raw_studio.get('status_code')}, "
-                f"aweme HTTP {r_aweme.status_code}"
-            )
+        if not studio_ok and not aweme_ok:
+            raise RuntimeError(f"studio overview failed: {studio_err or aweme_err}")
         return parsed
 
     def _audience_insight_specs(

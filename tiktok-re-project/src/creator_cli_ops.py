@@ -83,6 +83,8 @@ def _safe_catalog_dict(
         err = _extract_api_error_msg(resp, data)
         if err:
             return data, err
+        if not data:
+            return {}, f"TikTok trả về phản hồi rỗng ({endpoint_name})"
         return data, ""
     except Exception as exc:
         return {}, str(exc)
@@ -270,6 +272,8 @@ def build_full_creator_stats(
 
     analytics_data: dict[str, Any] = {
         "available": True,
+        "has_profile_counts": False,
+        "has_overview_views": False,
         "account_country": str(sdk.profile.region or "US").upper(),
         "followers": 0,
         "views_30d": 0,
@@ -380,9 +384,15 @@ def build_full_creator_stats(
             analytics_data["nickname"] = str(studio_meta["nickname"])
         analytics_data["total_views"] = int(analytics_data.get("views_30d") or 0)
 
-    if ov_err and prof_err and studio_err:
-        analytics_data["available"] = False
-        analytics_data["error"] = ov_err or prof_err or studio_err
+    has_overview_views = not bool(ov_err) and bool(ov_merged)
+    has_profile_counts = (not bool(prof_err) and bool(user_obj)) or bool(hc)
+    has_studio_meta = (not mobile_only) and (not bool(studio_err)) and bool(studio_meta)
+    analytics_available = has_overview_views or has_profile_counts or has_studio_meta
+    analytics_data["available"] = analytics_available
+    analytics_data["has_profile_counts"] = has_profile_counts
+    analytics_data["has_overview_views"] = has_overview_views
+    if not analytics_available:
+        analytics_data["error"] = ov_err or prof_err or studio_err or "analytics endpoints unavailable"
 
     m10n_region_params = {"region": analytics_data["account_country"]}
     m10n_prefix = "mobile_m10n_" if mobile_only else "creator_m10n_"
@@ -518,9 +528,21 @@ def build_full_creator_stats(
         or progs.ineligible_programs
         or wallet_obj is not None
     )
+    has_balance = (not bool(bal_err) and bool(bal_json)) or (wallet_obj is not None)
+    has_earnings = not bool(rew_err) and bool(rew_json)
+    has_programs = not bool(prog_err) and bool(all_prog_json)
+    has_settings = not bool(set_err) and bool(settings_json)
+    monetization_available = has_balance or has_earnings or has_programs or has_settings or m10n_has_data
+    m10n_msg = (
+        ""
+        if (monetization_available and not bal_err and not rew_err)
+        else (bal_err or rew_err or prog_err or set_err)
+    )
     monetization_data: dict[str, Any] = {
-        "available": (not (bal_err and rew_err and prog_err and set_err) and not (bal_err and rew_err)) or m10n_has_data,
-        "message": bal_err or rew_err or prog_err or set_err,
+        "available": monetization_available,
+        "has_balance": has_balance,
+        "has_earnings": has_earnings,
+        "message": m10n_msg,
         "account_country": analytics_data["account_country"],
         "earned_cents": earned_cents,
         "lifetime_earned_cents": max(lifetime_earned_cents, 0),
