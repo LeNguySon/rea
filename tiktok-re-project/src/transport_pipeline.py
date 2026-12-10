@@ -348,6 +348,8 @@ class CommonParamTimestampEnricher:
         "/service/2/app_log_test",
         "/service/2/app_alert_check",
         "/v1/resolve",
+        "/webcast/api/money/tt_wallet_gateway/v1/home_page/asset",
+        "/webcast/api/money/tt_wallet_gateway/v1/home_page/valuable",
     })
 
     def matches(self, ctx: MutablePacketContext) -> bool:
@@ -797,6 +799,12 @@ class BtmEcommerceJsonEnricher:
             body.setdefault("bcm_chain", bcm_str)
 
 
+_MOBILE_WALLET_WEBCAST_PREFIXES: Final[tuple[str, ...]] = (
+    "/webcast/api/money/tt_wallet_gateway/",
+    "/webcast/wallet_api_tiktok/",
+)
+
+
 class LiveWebcastTelemetryEnricher:
     """`ResponseInterceptorV2.java:33-64` (`classes12.dex`) + `X/C62965OnA.java:82-146` (`classes12.dex`)
     + `X/AnonymousClass728.java:9` (`tt_live_sdk_version=3560`, `classes4.dex`)
@@ -816,6 +824,8 @@ class LiveWebcastTelemetryEnricher:
     priority: int = 75
 
     def matches(self, ctx: MutablePacketContext) -> bool:
+        if ctx.normalized_path.startswith(_MOBILE_WALLET_WEBCAST_PREFIXES):
+            return False
         return ctx.category == "live" or ctx.normalized_path.startswith("/webcast/")
 
     def enrich(self, ctx: MutablePacketContext) -> None:
@@ -1104,6 +1114,8 @@ class WebAndStudioBogusEnricher:
 
     def matches(self, ctx: MutablePacketContext) -> bool:
         norm = ctx.normalized_path
+        if norm.startswith(_MOBILE_WALLET_WEBCAST_PREFIXES):
+            return False
         return any(norm.startswith(p) for p in self._WEB_SIGNED_PREFIXES)
 
     def enrich(self, ctx: MutablePacketContext) -> None:
@@ -1622,7 +1634,11 @@ class TTNetInterceptorPipeline:
         has_post_body_contract = method.upper() == "POST" and (
             raw_body is not None or json_body is not None or form is not None or sensitive_form_fields is not None
         )
-        stub = compute_x_ss_stub(final_body) if (final_body or has_post_body_contract) else ""
+        stub = (
+            compute_x_ss_stub(final_body)
+            if final_body
+            else ("D41D8CD98F00B204E9800998ECF8427E" if has_post_body_contract else "")
+        )
         cookie_hdr = cookie_jar.compile_cookie_header(
             url,
             extra_cookies=extra_cookies,
