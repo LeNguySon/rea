@@ -161,6 +161,50 @@ def generate_tiktok_trace_id(device_id: str = "", aid: int = 1233) -> str:
     return f"00-{trace_32}-{trace_32[:16]}-01"
 
 
+_TIKTOK_ALLOWED_HOST_SUFFIXES: Final[tuple[str, ...]] = (
+    ".tiktokv.com",
+    ".tiktokv.eu",
+    ".tiktokv.us",
+    ".tiktok.com",
+    ".tiktokcdn.com",
+    ".tiktokcdn-eu.com",
+    ".tiktokw.eu",
+    ".byteoversea.com",
+    ".byteoversea.net",
+    ".ibytedtos.com",
+    ".muscdn.com",
+)
+
+
+def is_allowed_tiktok_hostname(hostname: str, *, allow_loopback: bool = False) -> bool:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if allow_loopback and host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    bare_allowed = {"tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokv.us", "byteoversea.com"}
+    return host in bare_allowed or host.endswith(_TIKTOK_ALLOWED_HOST_SUFFIXES)
+
+
+def validate_tiktok_https_base_url(url: str, *, allow_loopback: bool = False) -> str:
+    import urllib.parse
+
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("Base URL cannot be empty")
+    parsed = urllib.parse.urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme == "https":
+        if not is_allowed_tiktok_hostname(host, allow_loopback=allow_loopback):
+            raise ValueError(f"Disallowed TikTok host: {host!r}")
+    elif allow_loopback and scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        pass
+    else:
+        raise ValueError(f"Unsafe URL scheme/host for TikTok transport: {raw!r}")
+    return f"{scheme}://{parsed.netloc}".rstrip("/")
+
+
 class WafCircuitBreaker:
     """Tracks Akamai Edge WAF (tt_block=2022) & TLB 502 blocks and cools down regional hosts."""
 
@@ -221,6 +265,7 @@ class ApiEndpointSpec:
     web_mirror_path: str = ""
     dex_sources: tuple[str, ...] = ()
     description: str = ""
+    compress_type: str | None = None
 
     @property
     def bytecode_verified(self) -> bool:
@@ -421,8 +466,15 @@ class Endpoints:
     MUSIC_AWEME_LIST = "/aweme/v1/music/aweme/"
     MUSIC_RECOMMEND_BY_VIDEO = "/aweme/v1/music/recommend/by/video/"
     COMMERCE_MUSIC_CHOICES = "/aweme/v1/commerce/music/choices/"
+    PRIVACY_UNIFIED_CONFIG = "/tiktok/privacy/unified_config/v1"
+    PRIVACY_USER_SETTINGS_V2 = "/tiktok/privacy/user/settings/v2"
+    PRIVACY_SETTING_RESTRICTION = "/tiktok/privacy/setting/restriction/v1"
+    PRIVACY_ITEM_RESTRICTION = "/tiktok/privacy/item/restriction/v1"
     NOTICE_COUNT = "/aweme/v1/notice/count/"
     NOTICE_MULTI = "/aweme/v1/notice/multi/"
+    NOTICE_JANUS_MULTI = "/aweme/janus/v1/notice/multi/"
+    NOTICE_SKYLIGHT_V1 = "/tiktok/notice/skylight/v1/"
+    NOTICE_ENTRANCE_LIST_V1 = "/tiktok/notice/entrance/list/v1/"
     NOTICE_LIST = "/aweme/v1/notice/list/"
     NOTICE_DELETE = "/aweme/v1/notice/del/"
 
@@ -517,6 +569,10 @@ class Endpoints:
     WEBCAST_MYWALLET_V2 = "/webcast/wallet_api_tiktok/v2/mywallet/"
     WEBCAST_COMPLIANCE_KYC_DETAIL = "/webcast/api/compliance/kyc/v1/info/detail"
     WEBCAST_KYC_INCENTIVE = "/webcast/wallet_api/kyc_incentive/"
+    WALLET_GATEWAY_HOME_ASSET = "/webcast/api/money/tt_wallet_gateway/v1/home_page/asset"
+    WALLET_GATEWAY_HOME_VALUABLE = "/webcast/api/money/tt_wallet_gateway/v1/home_page/valuable"
+    WALLET_GATEWAY_TOP_NOTICES = "/webcast/api/money/tt_wallet_gateway/v1/top_notices"
+    WALLET_ABS_STATUS = "/webcast/wallet_api_tiktok/get_abs_status"
     STUDIO_COUNTER_GET_HASH_COUNT = "/tiktokstudio/api/web/counter/getHashCount"
     STUDIO_MANAGE_ITEM_LIST_V1 = "/tiktok/creator/manage/item_list/v1/"
     STUDIO_ANALYTICS_INSIGHTS_V1 = "/tiktok/v1/analytics/insights/"
@@ -664,7 +720,7 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("follow_request_approve", "interaction", "POST", Endpoints.COMMIT_FOLLOW_REQUEST_APPROVE, "api", _FORM_CT, False, True, True, 2, dex_sources=("classes18.dex",), description="Approve a follower request on private account"),
         ApiEndpointSpec("follow_request_reject", "interaction", "POST", Endpoints.COMMIT_FOLLOW_REQUEST_REJECT, "api", _FORM_CT, False, True, True, 2, dex_sources=("classes18.dex",), description="Reject a follower request on private account"),
         ApiEndpointSpec("comment_list_v1", "interaction", "GET", Endpoints.COMMENT_LIST_V1, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20", "user_avatar_shrink": "64_64", "ad_price_type": "0", "offline_pin_comment": "1"}, web_mirror_path="/api/comment/list/", dex_sources=("classes9.dex",), description="Fetch video comments (v1)"),
-        ApiEndpointSpec("comment_list", "interaction", "GET", Endpoints.COMMENT_LIST_V2, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20", "load_type": "0", "user_avatar_shrink": "64_64", "ad_price_type": "0", "offline_pin_comment": "1"}, web_mirror_path="/api/comment/list/", dex_sources=("classes9.dex", "classes12.dex"), description="Fetch video comments (v2)"),
+        ApiEndpointSpec("comment_list", "interaction", "GET", Endpoints.COMMENT_LIST_V2, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20", "load_type": "0", "user_avatar_shrink": "64_64", "ad_pricing_type": "0", "forward_page_type": "1", "ad_creative_id": "0", "scenario": "0", "offline_pin_comment": "1"}, web_mirror_path="/api/comment/list/", dex_sources=("classes9.dex", "classes12.dex"), description="Fetch video comments (v2)"),
         ApiEndpointSpec("comment_replies", "interaction", "GET", Endpoints.COMMENT_LIST_REPLY, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20", "user_avatar_shrink": "64_64"}, dex_sources=("classes9.dex",), description="Fetch replies to a comment"),
         ApiEndpointSpec("post_comment", "interaction", "POST", Endpoints.COMMENT_PUBLISH, "api", _FORM_CT, False, True, True, 2, default_payload={"reply_id": "", "text_extra": "[]", "image_extra": "[]", "sticker_info": "", "is_self_see": "0", "reply_to_reply_id": "", "channel_id": "0", "action_type": "0", "ad_info": "", "publish_scenario": "0", "skip_rethink": "0", "current_shown_count": "0"}, web_mirror_path="/api/comment/publish/", dex_sources=("classes9.dex", "classes12.dex", "classes15.dex"), description="Publish a comment on a video (CommentApi.java:113 & CommentApiV2.java:56)"),
         ApiEndpointSpec("delete_comment", "interaction", "POST", Endpoints.COMMENT_DELETE, "api", _FORM_CT, False, True, True, 2, default_payload={"channel_id": "0", "scenario": "0"}, dex_sources=("classes9.dex", "classes12.dex"), description="Delete own comment by cid (CommentApiV2.java:29)"),
@@ -701,8 +757,9 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("upload_contacts", "upload", "POST", Endpoints.UPLOAD_CONTACTS, "api", _FORM_CT, False, True, True, 2, dex_sources=("classes12.dex",), description="Sync address book contacts"),
         ApiEndpointSpec("upload_hashcontacts", "upload", "POST", Endpoints.UPLOAD_HASHCONTACTS, "api", _FORM_CT, False, True, True, 2, dex_sources=("classes12.dex", "classes15.dex"), description="Sync SHA-256 hashed address book contacts"),
         ApiEndpointSpec("vod_top_v1", "upload", "GET", Endpoints.VOD_TOP_V1, "api", None, False, True, False, 3, default_params={"Version": "2020-11-19"}, description="ByteDance VOD OpenAPI (ApplyUploadInner / CommitUploadInner)"),
-        ApiEndpointSpec("create_aweme", "upload", "POST", Endpoints.CREATE_AWEME, "api", _FORM_CT, False, True, True, 3, default_payload={"new_sdk": "1", "text_extra": "[]", "is_private": "0", "item_comment": "0", "item_duet": "0", "item_stitch": "0"}, dex_sources=("classes10.dex", "classes12.dex", "classes15.dex"), description="Publish uploaded TOS video to TikTok feed"),
+        ApiEndpointSpec("create_aweme", "upload", "POST", Endpoints.CREATE_AWEME, "api", _FORM_CT, False, True, True, 3, default_payload={"new_sdk": "1", "text_extra": "[]", "is_private": "0", "item_comment": "0", "item_duet": "0", "item_stitch": "0"}, dex_sources=("classes10.dex", "classes12.dex", "classes15.dex"), description="Publish uploaded TOS video to TikTok feed", compress_type="gzip"),
         ApiEndpointSpec("delete_aweme", "upload", "GET", Endpoints.AWEME_DELETE, "api", None, False, True, True, 3, default_params={"delete_type": "1"}, dex_sources=("classes9.dex", "classes12.dex"), description="Delete a published video by aweme_id (FeedActionApi.java:40)"),
+        ApiEndpointSpec("delete_aweme_post", "upload", "POST", Endpoints.AWEME_DELETE, "api", _FORM_CT, False, True, True, 3, default_params={"delete_type": "1"}, dex_sources=("classes9.dex", "classes12.dex"), description="Delete a published video by aweme_id via real-phone POST + body=null + TicketGuard v3"),
         ApiEndpointSpec("modify_visibility", "upload", "POST", Endpoints.AWEME_MODIFY_VISIBILITY, "api", _FORM_CT, False, True, True, 3, dex_sources=("classes9.dex", "classes15.dex"), description="Change video privacy setting"),
 
         # --- 6. Direct Messaging (DM) & Frontier IM ---
@@ -724,8 +781,15 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("commerce_music_choices", "music", "GET", Endpoints.COMMERCE_MUSIC_CHOICES, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20"}, dex_sources=("classes18.dex",), description="List commercial royalty-free music tracks"),
         ApiEndpointSpec("notice_count", "notification", "GET", Endpoints.NOTICE_COUNT, "api", None, False, True, False, 1, default_params={"notice_group_type": "0"}, dex_sources=("classes6.dex", "classes12.dex"), description="Fetch unread notification counts across categories"),
         ApiEndpointSpec("notice_multi", "notification", "GET", Endpoints.NOTICE_MULTI, "api", None, False, True, False, 1, default_params={"count": "20", "max_time": "0", "min_time": "0"}, dex_sources=("classes18.dex",), description="Fetch multi-category activity notifications"),
+        ApiEndpointSpec("notice_janus_multi", "social", "GET", Endpoints.NOTICE_JANUS_MULTI, "api", None, False, True, False, 1, default_params={"live_entrance": "5", "req_from": "tiktok_message", "is_draw": "0", "content_type": "3", "channel_id": "81", "count": "0", "scenario": "2", "has_shown_following_popup": "false", "clean_count_type": "1", "disable_live": "1"}, description="Fetch inbox multi-stream notice summary (real phone Janus route)"),
+        ApiEndpointSpec("notice_skylight_v1", "social", "GET", Endpoints.NOTICE_SKYLIGHT_V1, "api", None, False, True, False, 1, description="Fetch inbox active skylight / top notices strip"),
+        ApiEndpointSpec("notice_entrance_list_v1", "social", "GET", Endpoints.NOTICE_ENTRANCE_LIST_V1, "api", None, False, True, False, 1, default_params={"scenario": "1", "need_mark_read": "false", "need_latest_notice_time": "false", "need_latest_unread_notice_time": "false"}, description="Fetch inbox notification entrance buckets & unread counts"),
         ApiEndpointSpec("notice_list", "notification", "GET", Endpoints.NOTICE_LIST, "api", None, False, True, False, 1, default_params={"count": "20", "max_time": "0"}, description="Fetch notification inbox list"),
         ApiEndpointSpec("notice_delete", "notification", "POST", Endpoints.NOTICE_DELETE, "api", _FORM_CT, False, True, True, 2, dex_sources=("classes18.dex",), description="Delete a notification entry"),
+        ApiEndpointSpec("privacy_unified_config", "account", "GET", Endpoints.PRIVACY_UNIFIED_CONFIG, "api", None, False, True, True, 2, description="Fetch unified account privacy configuration"),
+        ApiEndpointSpec("privacy_user_settings_v2", "account", "GET", Endpoints.PRIVACY_USER_SETTINGS_V2, "api", None, False, True, True, 2, description="Fetch account privacy settings v2 (comment/duet/stitch/download/DM)"),
+        ApiEndpointSpec("privacy_setting_restriction", "account", "GET", Endpoints.PRIVACY_SETTING_RESTRICTION, "api", None, False, True, True, 2, description="Fetch account-level privacy restrictions"),
+        ApiEndpointSpec("privacy_item_restriction", "video_manage", "GET", Endpoints.PRIVACY_ITEM_RESTRICTION, "api", None, False, True, True, 2, description="Fetch per-video privacy and feature restrictions"),
 
         # --- 8. Live Streaming (Webcast) ---
         ApiEndpointSpec("live_enter_room", "live", "POST", Endpoints.WEBCAST_ROOM_ENTER, "webcast", _FORM_CT, False, True, False, 2, default_payload={"pack_level": "4"}, dex_sources=("classes4.dex", "classes6.dex", "classes12.dex"), description="Enter a TikTok Live streaming room"),
@@ -837,6 +901,10 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("mobile_wallet_total_balance", "creator", "GET", Endpoints.WEBCAST_WALLET_TOTAL_BALANCE, "webcast", None, False, True, False, 2, default_params={"webcast_sdk_version": "3560", "es_version": "3"}, description="Native mobile Webcast total wallet balance"),
         ApiEndpointSpec("mobile_studio_platform_page", "creator", "GET", Endpoints.STUDIO_PLATFORM_PAGE, "api", None, False, True, False, 2, default_params={"has_studio_installed": "false", "ui_schema_version": "v1", "scene": "1"}, description="Native mobile TikTok Studio platform page"),
         ApiEndpointSpec("mobile_webcast_violation_multi_status", "creator", "GET", Endpoints.WEBCAST_VIOLATION_MULTI_STATUS, "webcast", None, False, True, False, 2, default_params={"webcast_sdk_version": "3560", "es_version": "3"}, description="Native mobile Webcast violation multi-status"),
+        ApiEndpointSpec("wallet_gateway_home_asset", "monetization", "POST", Endpoints.WALLET_GATEWAY_HOME_ASSET, "webcast", _JSON_CT, False, True, False, 2, default_params={"request_tag_from": "h5"}, description="Mobile wallet gateway home page asset balances (coins/diamonds)"),
+        ApiEndpointSpec("wallet_gateway_home_valuable", "monetization", "POST", Endpoints.WALLET_GATEWAY_HOME_VALUABLE, "webcast", _JSON_CT, False, True, False, 2, default_params={"request_tag_from": "h5"}, description="Mobile wallet gateway valuable instruments & reward summary"),
+        ApiEndpointSpec("wallet_gateway_top_notices", "monetization", "GET", Endpoints.WALLET_GATEWAY_TOP_NOTICES, "webcast", None, False, True, False, 2, default_params={"request_tag_from": "h5", "view_name": "wallet_home"}, description="Mobile wallet gateway top banner notices"),
+        ApiEndpointSpec("wallet_abs_status", "monetization", "GET", Endpoints.WALLET_ABS_STATUS, "webcast", None, False, True, False, 2, default_params={"iap_currency": "USD", "request_tag_from": "h5"}, description="Mobile wallet Apple/Android Billing Service eligibility status"),
     ]
     catalog: dict[str, ApiEndpointSpec] = {}
     for s in specs:
@@ -906,36 +974,22 @@ def list_api_catalog(category: str | None = None, *, bytecode_only: bool = False
 # ============================================================================
 
 CRONET_CANONICAL_HEADER_ORDER: Final[tuple[str, ...]] = (
-    "sdk-version",
-    "passport-sdk-version",
-    "rpc-persist-pyxis-policy-v-tnc",
-    "x-ss-req-ticket",
-    "x-vc-bdturing-sdk-version",
-    "x-vc-bdturing-verify-ticket",
-    "x-tt-dm-status",
+    "cookie",
+    "x-ttnet-bypass-to",
+    "x-metasec-content-type",
     "x-tt-pba-enable",
-    "x-tt-request-tag",
-    "x-tt-trace-id",
-    "traceparent",
-    "x-net-info",
-    "x-tt-network-quality",
-    "x-tt-store-region",
-    "x-tt-store-region-src",
-    "x-tt-passport-csrf-token",
+    "sdk-version",
+    "x-tt-dm-status",
     "x-tt-token",
+    "x-ss-req-ticket",
+    "x-bd-client-key",
+    "x-bd-kmsv",
+    "passport-sdk-version",
+    "x-tt-passport-csrf-token",
     "x-metasec-event-source",
     "x-metasec-pns-event-id",
-    "user-agent",
-    "accept",
-    "accept-encoding",
-    "content-type",
-    "cookie",
-    "x-ss-stub",
-    "x-gorgon",
-    "x-khronos",
-    "x-ladon",
-    "x-tython",
-    "x-argus",
+    "x-vc-bdturing-sdk-version",
+    "x-vc-bdturing-verify-ticket",
     "tt-ticket-guard-version",
     "tt-ticket-guard-iteration-version",
     "tt-ticket-guard-public-key",
@@ -944,7 +998,27 @@ CRONET_CANONICAL_HEADER_ORDER: Final[tuple[str, ...]] = (
     "tt-device-guard-version",
     "tt-device-guard-iteration-version",
     "tt-device-guard-client-data",
+    "content-type",
+    "x-ss-stub",
+    "x-bd-content-encoding",
+    "x-tt-store-region",
+    "x-tt-store-region-src",
+    "rpc-persist-pyxis-policy-v-tnc",
     "x-ss-dp",
+    "x-tt-request-tag",
+    "x-tt-trace-id",
+    "traceparent",
+    "x-net-info",
+    "x-tt-network-quality",
+    "user-agent",
+    "accept",
+    "accept-encoding",
+    "x-argus",
+    "x-gorgon",
+    "x-khronos",
+    "x-ladon",
+    "x-tython",
+    "x-common-params-v2",
 )
 
 
@@ -1143,6 +1217,8 @@ TOKEN_GUARD_CONFIG_PATHS: Final[frozenset[str]] = frozenset({
     "/tiktok/v1/upvote/digg",
     "/aweme/v3/f2f/follow",
     "/aweme/v1/remove/follower",
+    "/aweme/v1/aweme/delete",
+    "/aweme/v1/commit/user",
 })
 
 

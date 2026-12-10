@@ -443,10 +443,16 @@ class RemoteMobileSignerClient:
     def _guard_device_handle(seed: bytes) -> str:
         return "seed_" + hashlib.sha256(seed).hexdigest()[:32]
 
+    @staticmethod
+    def _allow_wire_seed() -> bool:
+        return (not bool(getattr(sys, "frozen", False))) and (
+            os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1"
+        )
+
     @classmethod
     def _prepare_guard_dict(cls, spec: dict[str, Any]) -> dict[str, Any]:
         out = dict(spec)
-        if not bool(getattr(sys, "frozen", False)) and os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1":
+        if cls._allow_wire_seed():
             return out
         raw_seed_hex = str(out.pop("private_key_seed_hex", "") or "").strip()
         if not str(out.get("device_id") or "").strip() and raw_seed_hex:
@@ -467,7 +473,7 @@ class RemoteMobileSignerClient:
             "device_id": self._guard_device_handle(seed),
             "public_key_only": True,
         }
-        if os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1":
+        if self._allow_wire_seed():
             payload["private_key_seed_hex"] = seed.hex()
         res = self.request_mobile("/ticket-guard", payload, timeout=timeout)
         pk = str(res.get("public_key_b64") or "")
@@ -497,7 +503,7 @@ class RemoteMobileSignerClient:
             "iteration_version": iteration_version,
             "public_key_only": False,
         }
-        if os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1":
+        if self._allow_wire_seed():
             payload["private_key_seed_hex"] = seed.hex()
         res = self.request_mobile("/ticket-guard", payload, timeout=timeout)
         hdrs = res.get("headers")
@@ -525,7 +531,7 @@ class RemoteMobileSignerClient:
             "iteration_version": iteration_version,
             "public_key_only": False,
         }
-        if os.environ.get("TUP_CLOUD_ALLOW_WIRE_SEED", "").strip() == "1":
+        if self._allow_wire_seed():
             payload["private_key_seed_hex"] = seed.hex()
         res = self.request_mobile("/device-guard", payload, timeout=timeout)
         hdrs = res.get("headers")

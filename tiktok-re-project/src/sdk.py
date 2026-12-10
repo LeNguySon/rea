@@ -57,12 +57,15 @@ from .api_catalog import (
     ViolationDetailSpec,
     ViolationType,
     WafCircuitBreaker,
+    _APAC_COUNTRIES,
+    _EMEA_COUNTRIES,
     calculate_ttreq_token,
     generate_tiktok_trace_id,
     get_api_spec,
     list_api_catalog,
     resolve_regional_host,
     serialize_canonical_headers,
+    validate_tiktok_https_base_url,
 )
 from .client import TikTokClient
 from .cookie_bridge import (
@@ -622,6 +625,9 @@ class TikTokSDK:
         if auto_start:
             return self.daemon_supervisor.ensure_running(auto_start=True)
         health_url = self.sign_server.rsplit("/", 1)[0] + "/health"
+        parsed_health = urllib.parse.urlparse(health_url)
+        if parsed_health.scheme not in ("http", "https") or (parsed_health.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+            raise SignatureError("health", f"Refusing non-loopback Unidbg health URL: {health_url}", None)
         try:
             with urllib.request.urlopen(health_url, timeout=3.0) as resp:
                 return json.loads(resp.read().decode("utf-8"))
@@ -958,6 +964,19 @@ class TikTokSDK:
         idc = self._store_idc or cookies.get("store-idc", "")
         return resolve_regional_host(region=self.profile.region, store_idc=idc, host_type="log")
 
+    def _resolve_fallback_cluster_host(self, primary_host: str, host_type: str) -> str | None:
+        """Select region-matched fallback cluster when primary TLB/CDN returns 502/503 or `tt-idc-switch`."""
+        cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+        country = (cookies.get("store-country-code") or self._store_country or self.profile.region or "").strip().lower()
+        if country in _EMEA_COUNTRIES:
+            fb_idc = "no1a"
+        elif country in _APAC_COUNTRIES:
+            fb_idc = "alisg"
+        else:
+            fb_idc = "useast1a"
+        fb_host = resolve_regional_host(region=country or self.profile.region, store_idc=fb_idc, host_type=host_type)
+        return fb_host if fb_host.rstrip("/") != primary_host.rstrip("/") else None
+
     def sync_device_guard_dsign(self) -> ApiResponse:
         """Step 4 (`TikTokDeviceGuardManager.build_dsign_request`): Synchronize pinned ECDSA P-256 public key & device_token via `/service/2/dsign/`."""
         import hashlib
@@ -1127,7 +1146,7 @@ class TikTokSDK:
             "x-metasec-pns-event-id": str(uuid.uuid4()),
             "x-ss-dp": str(self.client.aid),
             "x-ss-req-ticket": str(req_ticket_ms),
-            "x-tt-dm-status": f"login={is_logged_in};ct=1;rt=7",
+            "x-tt-dm-status": f"login={is_logged_in};ct=1;rt={1 if is_logged_in else 7}",
             "x-tt-pba-enable": "1",
             "x-tt-request-tag": f"t=0;n={0 if has_did else 1}",
             "x-tt-store-region": (self._store_country or self.profile.region).lower(),
@@ -1208,12 +1227,16 @@ class TikTokSDK:
         use_cloud_envelope = bool(
             use_cloud
             and (encrypt or ticket_guard_spec is not None or bool(self._device_token))
-            and (compress_type is None or encrypt)
         )
 
         if use_cloud_envelope:
             encrypted = bool(encrypt and body_bytes and len(body_bytes) <= MAX_TTENCRYPT_BODY_BYTES)
             final_body = body_bytes
+            if not encrypted and compress_type is not None and final_body:
+                final_body, content_encoding = TTRequestCompressManager.compress_body(
+                    final_body,
+                    compress_type=compress_type,
+                )
         else:
             final_body, encrypted = maybe_encrypt_body(
                 body_bytes,
@@ -1224,7 +1247,7 @@ class TikTokSDK:
             )
         if encrypted:
             content_type = "application/octet-stream;tt-data=a"
-        elif compress_type is not None and final_body:
+        elif not use_cloud_envelope and compress_type is not None and final_body:
             final_body, content_encoding = TTRequestCompressManager.compress_body(
                 final_body,
                 compress_type=compress_type,
@@ -1332,6 +1355,14 @@ class TikTokSDK:
                 device_profile=unidbg_profile,
                 mode=eff_cloud_mode,
             )
+            if ticket_guard_spec is not None:
+                headers.update(
+                    self.ticket_guard.build_ticket_guard_v3_headers(
+                        ticket=str(ticket_guard_spec.get("ticket") or ""),
+                        request_path=str(ticket_guard_spec.get("request_path") or norm_path),
+                        timestamp_sec=int(ticket_guard_spec.get("timestamp_sec") or now_s),
+                    )
+                )
             if self._device_token:
                 headers.update(
                     self.ticket_guard.build_device_guard_headers(
@@ -1808,6 +1839,7 @@ class TikTokSDK:
         enter_from: str = "homepage_hot",
         friends_upvote: bool = False,
         use_dex_get: bool = True,
+        post_null_body: bool = False,
         ts: int | None = None,
     ) -> dict[str, Any]:
         """Prepare signed Video Like (`digg_type=1`) or Unlike (`digg_type=0`) request matching
@@ -1822,9 +1854,24 @@ class TikTokSDK:
             "type": str(int(digg_type)),
             "channel_id": str(resolve_channel_id(enter_from)),
         }
+        if post_null_body:
+            return self.prepare_catalog_request(
+                "like_video",
+                params=fields,
+                raw_body=b"body=null",
+                extra_headers={"content-type": "application/x-www-form-urlencoded; charset=UTF-8"},
+                ts=ts,
+            )
         if use_dex_get:
             return self.prepare_catalog_request("dex_like_video_get", params=fields, ts=ts)
         return self.prepare_catalog_request("like_video", payload=fields, ts=ts)
+
+    def _should_fallback_to_post_null_body(self, resp: ApiResponse) -> bool:
+        if self.challenge_suite.inspect_response(resp).is_challenge:
+            return False
+        if resp.status_code == 405:
+            return True
+        return resp.status_code == 200 and (not resp.body or not isinstance(resp.json_data, dict))
 
     def like_video(
         self,
@@ -1834,18 +1881,36 @@ class TikTokSDK:
         enter_from: str = "homepage_hot",
         friends_upvote: bool = False,
         use_dex_get: bool = True,
+        post_null_body: bool = False,
     ) -> ApiResponse:
         """Execute Video Like (`digg_type=1`) or Unlike (`digg_type=0`) on `/aweme/v1/commit/item/digg/`."""
-        req = self.prepare_like_video(
-            aweme_id,
-            digg_type=digg_type,
-            enter_from=enter_from,
-            friends_upvote=friends_upvote,
-            use_dex_get=use_dex_get,
-        )
-        resp = self.client.execute(req)
-        self._harvest_response_security_keys(resp)
-        return resp
+        from .api_catalog import resolve_channel_id
+
+        fields = {
+            "aweme_id": str(aweme_id),
+            "enter_from": enter_from,
+            "friends_upvote": "true" if friends_upvote else "false",
+            "type": str(int(digg_type)),
+            "channel_id": str(resolve_channel_id(enter_from)),
+        }
+        if post_null_body:
+            return self.call_catalog(
+                "like_video",
+                params=fields,
+                raw_body=b"body=null",
+                extra_headers={"content-type": "application/x-www-form-urlencoded; charset=UTF-8"},
+            )
+        if use_dex_get:
+            resp = self.call_catalog("dex_like_video_get", params=fields)
+            if self._should_fallback_to_post_null_body(resp):
+                return self.call_catalog(
+                    "like_video",
+                    params=fields,
+                    raw_body=b"body=null",
+                    extra_headers={"content-type": "application/x-www-form-urlencoded; charset=UTF-8"},
+                )
+            return resp
+        return self.call_catalog("like_video", payload=fields)
 
     def prepare_like_comment(
         self,
@@ -2094,15 +2159,14 @@ class TikTokSDK:
         use_dex_get: bool = True,
     ) -> ApiResponse:
         """Execute Collect/Favorite (`action=1`) or Uncollect (`action=0`) on `/aweme/v1/aweme/collect/`."""
-        req = self.prepare_collect_video(
-            aweme_id,
-            action=action,
-            collect_privacy_setting=collect_privacy_setting,
-            use_dex_get=use_dex_get,
-        )
-        resp = self.client.execute(req)
-        self._harvest_response_security_keys(resp)
-        return resp
+        fields = {
+            "aweme_id": str(aweme_id),
+            "action": str(int(action)),
+            "collect_privacy_setting": str(int(collect_privacy_setting)),
+        }
+        if use_dex_get:
+            return self.call_catalog("dex_collect_video_get", params=fields)
+        return self.call_catalog("collect_video", payload=fields)
 
     def prepare_repost_video(
         self,
@@ -2501,11 +2565,12 @@ class TikTokSDK:
             }
 
         if dry_run:
-            commit_payload: dict[str, str] = {"page_from": "0"}
+            commit_payload: dict[str, str] = {"page_from": "1"}
             if clean_nick is not None:
                 commit_payload["nickname"] = clean_nick
             if clean_bio is not None:
                 commit_payload["signature"] = clean_bio
+                commit_payload["signature_extra"] = "[]"
             if clean_avatar is not None:
                 commit_payload["avatar_uri"] = "dry_run_avatar_uri"
             self.prepare_catalog_request("commit_user", payload=commit_payload)
@@ -2617,13 +2682,7 @@ class TikTokSDK:
         if avatar_uri:
             commit_payload["avatar_uri"] = avatar_uri
 
-        commit_req = self.prepare_catalog_request("commit_user", payload=commit_payload)
-        commit_resp = self.client.execute(commit_req)
-        if hasattr(self, "_harvest_response_security_keys"):
-            try:
-                self._harvest_response_security_keys(commit_resp)
-            except Exception:
-                pass
+        commit_resp = self.call_catalog("commit_user", payload=commit_payload)
         commit_ch = self.challenge_suite.inspect_response(commit_resp)
         c_json = _extract_json(commit_resp)
         if not isinstance(c_json, dict):
@@ -2662,6 +2721,7 @@ class TikTokSDK:
         params: dict[str, str] | list[tuple[str, str]] | None = None,
         payload: dict[str, Any] | None = None,
         raw_body: bytes | None = None,
+        compress_type: TTCompressType | str | None = None,
         host: str | None = None,
         extra_headers: dict[str, str] | None = None,
         bdturing_verify_ticket: str = "",
@@ -2762,6 +2822,11 @@ class TikTokSDK:
         final_form = pkt_ctx.form_body if (spec.method.upper() == "POST" and raw_body is None and not is_json_ct and pkt_ctx.form_body) else None
         final_json = pkt_ctx.json_body if (spec.method.upper() == "POST" and raw_body is None and is_json_ct and pkt_ctx.json_body) else None
 
+        eff_compress = (
+            spec.compress_type
+            if compress_type is None
+            else (None if compress_type in ("", "none", TTCompressType.NONE) else compress_type)
+        )
         prepared = self.prepare_api_request(
             spec.method,
             spec.path,
@@ -2770,6 +2835,7 @@ class TikTokSDK:
             json_body=final_json,
             raw_body=raw_body,
             encrypt=spec.encrypt_body,
+            compress_type=eff_compress,
             host=resolved_host,
             extra_headers=pkt_ctx.headers,
             ts=ts,
@@ -2886,6 +2952,7 @@ class TikTokSDK:
         params: dict[str, str] | list[tuple[str, str]] | None = None,
         payload: dict[str, Any] | None = None,
         raw_body: bytes | None = None,
+        compress_type: TTCompressType | str | None = None,
         host: str | None = None,
         extra_headers: dict[str, str] | None = None,
         bdturing_verify_ticket: str = "",
@@ -2901,6 +2968,7 @@ class TikTokSDK:
             params=params,
             payload=payload,
             raw_body=raw_body,
+            compress_type=compress_type,
             host=host,
             extra_headers=extra_headers,
             bdturing_verify_ticket=bdturing_verify_ticket,
@@ -2927,6 +2995,7 @@ class TikTokSDK:
         while (
             not is_non_idempotent
             and retry_attempt < 2
+            and not (host is None and low_resp_hdrs.get("tt-idc-switch"))
             and resp.status_code == 200
             and not resp.body
             and (
@@ -2947,12 +3016,39 @@ class TikTokSDK:
                 params=params,
                 payload=payload,
                 raw_body=raw_body,
+                compress_type=compress_type,
                 host=host,
                 extra_headers=retry_hdrs,
                 bdturing_verify_ticket=bdturing_verify_ticket,
             )
             resp = self.client.execute(req)
             low_resp_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
+
+        if (
+            host is None
+            and not is_non_idempotent
+            and (
+                resp.status_code in (502, 503, 504)
+                or (spec.host_type == "search" and resp.status_code == 403)
+                or (resp.status_code == 200 and not resp.body and bool(low_resp_hdrs.get("tt-idc-switch")))
+            )
+        ):
+            parsed_primary = urllib.parse.urlparse(req["url"])
+            primary_base = f"{parsed_primary.scheme}://{parsed_primary.netloc}"
+            fb_host = self._resolve_fallback_cluster_host(primary_base, spec.host_type)
+            if fb_host:
+                req = self.prepare_catalog_request(
+                    name_or_path,
+                    params=params,
+                    payload=payload,
+                    raw_body=raw_body,
+                    compress_type=compress_type,
+                    host=fb_host,
+                    extra_headers=extra_headers,
+                    bdturing_verify_ticket=bdturing_verify_ticket,
+                )
+                resp = self.client.execute(req)
+                low_resp_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
 
         self._harvest_response_security_keys(resp)
         self._index_response_entities(resp)
@@ -4002,8 +4098,9 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             proxy=call_proxy,
             seed=getattr(args, "seed", None),
         )
+        validated_host = validate_tiktok_https_base_url(args.host, allow_loopback=True) if args.host else None
         if args.dry_run:
-            req = sdk.prepare_api_request(args.method, args.path, encrypt=args.encrypt, host=args.host)
+            req = sdk.prepare_api_request(args.method, args.path, encrypt=args.encrypt, host=validated_host)
             out: dict[str, Any] = {
                 "dry_run": True,
                 "status_code": 200,
@@ -4018,7 +4115,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     out[k] = v
             print(json.dumps(out, indent=2, ensure_ascii=False))
         else:
-            resp = sdk.call(args.method, args.path, encrypt=args.encrypt, host=args.host)
+            resp = sdk.call(args.method, args.path, encrypt=args.encrypt, host=validated_host)
             print(json.dumps({"status_code": resp.status_code, "ok": resp.ok, "json": resp.json_data or resp.body[:300].decode("utf-8", "replace")}, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "token-beat":

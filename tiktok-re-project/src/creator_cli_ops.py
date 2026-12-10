@@ -397,6 +397,23 @@ def build_full_creator_stats(
         all_prog_json, prog_err = fut_prog.result()
         settings_json, set_err = fut_set.result()
 
+    if not mobile_only:
+        m10n_results = {
+            "balance_details": [bal_json, bal_err],
+            "reward_analytics": [rew_json, rew_err],
+            "all_programs": [all_prog_json, prog_err],
+            "settings": [settings_json, set_err],
+        }
+        for ep_key, pair in m10n_results.items():
+            if pair[1]:
+                fb_json, fb_err = _safe_catalog_dict(sdk, f"mobile_m10n_{ep_key}", params=m10n_region_params)
+                if not fb_err or fb_json:
+                    pair[0], pair[1] = fb_json, fb_err
+        bal_json, bal_err = m10n_results["balance_details"]
+        rew_json, rew_err = m10n_results["reward_analytics"]
+        all_prog_json, prog_err = m10n_results["all_programs"]
+        settings_json, set_err = m10n_results["settings"]
+
     rew_parsed = parse_m10n_center_payload("reward_analytics", rew_json)
     settings_parsed = parse_m10n_center_payload("settings", settings_json)
 
@@ -1142,12 +1159,263 @@ def delete_remote_video_cli(
         }
     resp = sdk.advanced_video_manager.delete_video(aweme_id)
     raw = resp.json_data if isinstance(resp.json_data, dict) else {}
-    st = int(raw.get("status_code", 0 if resp.status_code == 200 else resp.status_code) or 0)
+    if not raw:
+        st = int(getattr(resp, "status_code", 0) or -1)
+        if st in (200, 201):
+            st = -1
+        return {
+            "ok": False,
+            "aweme_id": aweme_id,
+            "status_code": st,
+            "message": "TikTok trả về phản hồi rỗng khi xóa video",
+        }
+    st = int(raw.get("status_code", 0 if resp.status_code in (200, 201) else resp.status_code) or 0)
+    ok = resp.status_code in (200, 201) and st == 0
     return {
-        "ok": resp.status_code in (200, 201) and st == 0,
+        "ok": ok,
         "aweme_id": aweme_id,
         "status_code": st,
-        "message": str(raw.get("status_msg") or "Đã xóa video trên TikTok"),
+        "message": str(raw.get("status_msg") or ("Đã xóa video trên TikTok" if ok else "Xóa video thất bại")),
+    }
+
+
+def _privacy_perm_label(val: Any, *, dm_mode: bool = False) -> str:
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("everyone", "friends", "no_one", "unknown"):
+            return low
+        if low.isdigit():
+            val = int(low)
+        else:
+            return "unknown" if not low else low
+    if not isinstance(val, int):
+        return "unknown"
+    if dm_mode:
+        return {1: "everyone", 2: "friends", 3: "no_one", 4: "suggested_friends"}.get(val, f"code_{val}")
+    return {0: "everyone", 1: "friends", 3: "no_one", 2: "friends"}.get(val, f"code_{val}")
+
+
+def _extract_restriction_items(raw: Any) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    if not isinstance(raw, dict):
+        return items
+    candidates = (
+        raw.get("restriction_info")
+        or raw.get("restrictions")
+        or raw.get("settings")
+        or raw.get("popup_agreement_results")
+        or raw.get("privacy_settings")
+    )
+    if isinstance(candidates, list):
+        for idx, entry in enumerate(candidates):
+            if not isinstance(entry, dict):
+                continue
+            key = str(entry.get("key") or entry.get("setting_key") or entry.get("name") or f"item_{idx}")
+            label = str(entry.get("desc") or entry.get("title") or entry.get("reason") or key)
+            res_type = entry.get("res_type") if entry.get("res_type") is not None else entry.get("show_type")
+            status = str(entry.get("status") or (f"restricted:{res_type}" if res_type not in (None, 0, "0") else "ok"))
+            items.append({"key": key, "label": label, "status": status})
+    elif isinstance(candidates, dict):
+        for key, val in candidates.items():
+            if isinstance(val, dict):
+                res_type = val.get("res_type") if val.get("res_type") is not None else val.get("show_type")
+                if res_type in (None, 0, "0") and not val.get("restricted"):
+                    continue
+                label = str(val.get("desc") or val.get("reason") or key)
+                items.append({"key": str(key), "label": label, "status": f"restricted:{res_type}"})
+    return items
+
+
+def fetch_account_privacy_inbox(sdk: TikTokSDK) -> dict[str, Any]:
+    tasks: dict[str, tuple[str, dict[str, Any] | None, dict[str, Any] | None]] = {
+        "privacy_unified": ("privacy_unified_config", None, None),
+        "privacy_v2": ("privacy_user_settings_v2", None, None),
+        "privacy_restr": ("privacy_setting_restriction", None, None),
+        "notice_count": ("notice_count", None, None),
+        "notice_janus": ("notice_janus_multi", None, None),
+        "notice_skylight": ("notice_skylight_v1", None, None),
+        "notice_entrance": ("notice_entrance_list_v1", None, None),
+        "wallet_asset": ("wallet_gateway_home_asset", None, {}),
+        "wallet_valuable": ("wallet_gateway_home_valuable", None, {}),
+        "wallet_notices": ("wallet_gateway_top_notices", None, None),
+        "wallet_abs": ("wallet_abs_status", None, None),
+    }
+    results: dict[str, tuple[dict[str, Any], str]] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {
+            name: pool.submit(_safe_catalog_dict, sdk, ep, params=p, payload=pl)
+            for name, (ep, p, pl) in tasks.items()
+        }
+        for name, fut in futs.items():
+            results[name] = fut.result()
+
+    errors = [f"{k}: {err}" for k, (_, err) in results.items() if err]
+    any_ok = any(not err and isinstance(data, dict) and bool(data) for data, err in results.values())
+
+    priv_v2 = results["privacy_v2"][0]
+    priv_uni = results["privacy_unified"][0]
+    priv_rest = results["privacy_restr"][0]
+    priv_src: dict[str, Any] = {}
+    for src_dict in (priv_uni, priv_v2):
+        if isinstance(src_dict, dict):
+            priv_src.update(src_dict)
+            nested = src_dict.get("privacy_settings")
+            if isinstance(nested, dict):
+                priv_src.update(nested)
+    restrictions = _extract_restriction_items(priv_rest) or _extract_restriction_items(priv_uni)
+    private_flag = bool(
+        priv_src.get("is_private_account")
+        or priv_src.get("private_account")
+        or int(priv_src.get("secret", 0) or 0) == 1
+    )
+
+    nc_raw = results["notice_count"][0]
+    unread = TikTokAudioNotificationAndHealthSuite.parse_unread_notice_count(nc_raw)
+    janus_raw = results["notice_janus"][0]
+    sky_raw = results["notice_skylight"][0]
+    ent_raw = results["notice_entrance"][0]
+
+    entrances: list[dict[str, Any]] = []
+    ent_list = ent_raw.get("entrance_list") or ent_raw.get("entrances") or (
+        ent_raw.get("data", {}).get("entrance_list") if isinstance(ent_raw.get("data"), dict) else []
+    )
+    if isinstance(ent_list, list):
+        for e in ent_list[:12]:
+            if isinstance(e, dict):
+                entrances.append(
+                    {
+                        "id": str(e.get("entrance_id") or e.get("id") or e.get("key") or ""),
+                        "name": str(e.get("name") or e.get("title") or e.get("key") or "Hộp thư"),
+                        "unread_count": int(e.get("unread_count") or e.get("count") or 0),
+                    }
+                )
+
+    sky_items = sky_raw.get("skylight_items") or sky_raw.get("items") or sky_raw.get("data")
+    skylight_count = len(sky_items) if isinstance(sky_items, list) else int(sky_raw.get("count") or 0)
+
+    recent_notices: list[dict[str, Any]] = []
+    janus_list = janus_raw.get("notice_lists") or janus_raw.get("notices") or []
+    if isinstance(janus_list, list):
+        for grp in janus_list:
+            if not isinstance(grp, dict):
+                continue
+            sub = grp.get("notice_list") if isinstance(grp.get("notice_list"), list) else [grp]
+            for n in sub:
+                if not isinstance(n, dict):
+                    continue
+                recent_notices.append(
+                    {
+                        "notice_id": str(n.get("nid") or n.get("notice_id") or n.get("id") or ""),
+                        "kind": str(n.get("type") or n.get("notice_type") or "inbox"),
+                        "title": str(n.get("title") or n.get("name") or "Thông báo hộp thư"),
+                        "body": str(n.get("content") or n.get("desc") or n.get("message") or ""),
+                        "aweme_id": str(n.get("aweme_id") or n.get("object_id") or ""),
+                        "is_read": bool(n.get("has_read", False)),
+                        "created_ts": int(n.get("create_time") or n.get("created_at") or 0),
+                    }
+                )
+
+    w_asset = results["wallet_asset"][0]
+    w_val = results["wallet_valuable"][0]
+    w_top = results["wallet_notices"][0]
+    w_abs = results["wallet_abs"][0]
+    w_asset_data = w_asset.get("data") if isinstance(w_asset.get("data"), dict) else w_asset
+    w_val_data = w_val.get("data") if isinstance(w_val.get("data"), dict) else w_val
+    w_abs_data = w_abs.get("data") if isinstance(w_abs.get("data"), dict) else w_abs
+    w_top_data = w_top.get("data") if isinstance(w_top.get("data"), dict) else w_top
+
+    wallet_notices: list[dict[str, str]] = []
+    raw_wn = (w_top_data.get("notices") or w_top_data.get("notice_list") or w_top.get("notices") or [])
+    if isinstance(raw_wn, list):
+        for wn in raw_wn[:8]:
+            if isinstance(wn, dict):
+                wallet_notices.append(
+                    {
+                        "id": str(wn.get("id") or wn.get("notice_id") or ""),
+                        "title": str(wn.get("title") or "Thông báo Ví"),
+                        "body": str(wn.get("content") or wn.get("desc") or wn.get("message") or ""),
+                    }
+                )
+
+    coin_bal = int(
+        w_asset_data.get("coin_balance")
+        or w_asset_data.get("coins")
+        or (w_asset_data.get("wallet") or {}).get("coins", 0)
+        or 0
+    )
+    diamond_bal = int(
+        w_asset_data.get("diamond_balance")
+        or w_asset_data.get("diamonds")
+        or (w_asset_data.get("wallet") or {}).get("diamonds", 0)
+        or 0
+    )
+    live_cents = int(
+        round(float(w_val_data.get("live_reward_usd") or w_val_data.get("available_amount") or 0.0) * 100)
+    )
+    abs_elig = bool(w_abs_data.get("is_abs_user") or w_abs_data.get("eligible") or w_abs_data.get("enable"))
+    abs_status = str(w_abs_data.get("abs_status") or w_abs_data.get("status") or ("ready" if abs_elig else ""))
+    wallet_ok = not bool(results["wallet_asset"][1] and results["wallet_valuable"][1] and results["wallet_abs"][1])
+
+    return {
+        "available": any_ok,
+        "message": "" if not errors else "; ".join(errors[:3]),
+        "privacy": {
+            "private_account": private_flag,
+            "comment_filter": _privacy_perm_label(priv_src.get("comment")),
+            "duet_setting": _privacy_perm_label(priv_src.get("duet")),
+            "stitch_setting": _privacy_perm_label(priv_src.get("stitch")),
+            "download_setting": _privacy_perm_label(priv_src.get("download")),
+            "direct_message_setting": _privacy_perm_label(priv_src.get("direct_message") or priv_src.get("chat"), dm_mode=True),
+            "restriction_count": len(restrictions),
+            "restrictions": restrictions,
+        },
+        "inbox": {
+            "unread_all": unread.unread_all,
+            "unread_likes": unread.unread_digg or int(nc_raw.get("like_count") or 0),
+            "unread_comments": unread.unread_comment,
+            "unread_mentions": unread.unread_mention,
+            "unread_followers": unread.unread_follower or int(nc_raw.get("follower_count") or nc_raw.get("fans_count") or 0),
+            "unread_messages": int(nc_raw.get("dm_count") or nc_raw.get("message_count") or 0),
+            "skylight_count": skylight_count,
+            "entrances": entrances,
+            "recent_notices": recent_notices[:25],
+        },
+        "wallet": {
+            "available": wallet_ok,
+            "currency": str(w_asset_data.get("currency") or w_abs_data.get("currency") or "USD"),
+            "coin_balance": coin_bal,
+            "diamonds_balance": diamond_bal,
+            "live_reward_cents": live_cents,
+            "abs_eligible": abs_elig,
+            "abs_status": abs_status,
+            "top_notices": wallet_notices,
+        },
+    }
+
+
+def fetch_video_restriction_cli(sdk: TikTokSDK, *, aweme_id: str) -> dict[str, Any]:
+    clean_id = str(aweme_id or "").strip()
+    if not clean_id:
+        return {
+            "ok": False,
+            "aweme_id": "",
+            "status_code": 400,
+            "message": "Thiếu aweme_id",
+            "restrictions": [],
+        }
+    data, err = _safe_catalog_dict(
+        sdk,
+        "privacy_item_restriction",
+        params={"aweme_id": clean_id},
+    )
+    restrictions = _extract_restriction_items(data)
+    st = int(data.get("status_code", 0 if not err else -1) or 0)
+    return {
+        "ok": (not err) and bool(data),
+        "aweme_id": clean_id,
+        "status_code": st,
+        "message": err or str(data.get("status_msg") or ("Không phát hiện hạn chế" if not restrictions else f"Có {len(restrictions)} mục hạn chế")),
+        "restrictions": restrictions,
     }
 
 

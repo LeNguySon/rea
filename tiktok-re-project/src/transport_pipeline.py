@@ -1766,47 +1766,62 @@ class TikTokHttpDnsResolver:
         "https://cloudflare-dns.com/dns-query",
     )
 
-    def __init__(self, cache: HttpDnsCache | None = None, timeout: float = 3.0) -> None:
+    def __init__(
+        self,
+        cache: HttpDnsCache | None = None,
+        timeout: float = 3.0,
+        proxy_url: str | None = None,
+    ) -> None:
         self.cache = cache or HttpDnsCache()
         self.timeout = timeout
+        self.proxy_url = normalize_proxy_url_for_remote_dns(proxy_url)
 
-    def resolve(self, domain: str) -> tuple[str, ...]:
+    def resolve(self, domain: str, *, proxy_url: str | None = None) -> tuple[str, ...]:
         cached = self.cache.get(domain)
         if cached is not None and cached.ips:
             return cached.ips
 
+        eff_proxy = normalize_proxy_url_for_remote_dns(proxy_url) if proxy_url else self.proxy_url
+        require_proxy = os.environ.get("TIKTOK_REQUIRE_PROXY", "").strip() == "1"
         ips: list[str] = []
         ttl = 300.0
         provider = "bytedance_httpdns"
-        try:
-            qs = urllib.parse.urlencode({"host": domain, "aid": "1233"})
-            req = urllib.request.Request(
-                f"{self.HTTPDNS_ENDPOINTS[0]}?{qs}",
-                headers={"User-Agent": "TTNet/Cronet HTTPDNS", "Accept": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = json.loads(resp.read().decode("utf-8", errors="replace"))
-                for rec in raw.get("dns", []):
-                    if rec.get("host") == domain and rec.get("ips"):
-                        ips.extend(rec["ips"])
-                        ttl = float(rec.get("ttl", 300.0))
-                        break
-        except Exception:
-            pass
-
-        if not ips:
+        if not (require_proxy and not eff_proxy):
+            opener = urllib.request.OpenerDirector()
+            if eff_proxy:
+                opener.add_handler(urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy}))
+            opener.add_handler(urllib.request.UnknownHandler())
+            opener.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+            opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
             try:
-                qs = urllib.parse.urlencode({"name": domain, "type": "A"})
+                qs = urllib.parse.urlencode({"host": domain, "aid": "1233"})
                 req = urllib.request.Request(
-                    f"{self.DOH_ENDPOINTS[0]}?{qs}",
-                    headers={"Accept": "application/dns-json"},
+                    f"{self.HTTPDNS_ENDPOINTS[0]}?{qs}",
+                    headers={"User-Agent": "TTNet/Cronet HTTPDNS", "Accept": "application/json"},
                 )
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    ips = [ans["data"] for ans in data.get("Answer", []) if ans.get("type") == 1]
-                    provider = "alidns_doh"
+                with opener.open(req, timeout=self.timeout) as resp:
+                    raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    for rec in raw.get("dns", []):
+                        if rec.get("host") == domain and rec.get("ips"):
+                            ips.extend(rec["ips"])
+                            ttl = float(rec.get("ttl", 300.0))
+                            break
             except Exception:
                 pass
+
+            if not ips:
+                try:
+                    qs = urllib.parse.urlencode({"name": domain, "type": "A"})
+                    req = urllib.request.Request(
+                        f"{self.DOH_ENDPOINTS[0]}?{qs}",
+                        headers={"Accept": "application/dns-json"},
+                    )
+                    with opener.open(req, timeout=self.timeout) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        ips = [ans["data"] for ans in data.get("Answer", []) if ans.get("type") == 1]
+                        provider = "alidns_doh"
+                except Exception:
+                    pass
 
         if not ips:
             ips = ["161.117.70.145"]
@@ -1997,6 +2012,7 @@ class PrimpBoringSSLTransport(TikTokTransportAdapter):
                 proxy=self.proxy_url,
                 timeout=float(bucket),
                 cookie_store=False,
+                follow_redirects=False,
             )
             extended.headers = {}
             with self._lock:
@@ -2016,6 +2032,7 @@ class PrimpBoringSSLTransport(TikTokTransportAdapter):
                 proxy=self.proxy_url,
                 timeout=eff_timeout,
                 cookie_store=False,
+                follow_redirects=False,
             )
             worker_session.headers = {}
             return PrimpBoringSSLTransport(
@@ -2173,6 +2190,7 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
                 headers=headers,
                 data=body if body else None,
                 timeout=timeout,
+                allow_redirects=False,
             )
             self.quic_engine.store_session_ticket(host)
             parsed_json: dict[str, Any] | list[Any] | None = None
@@ -2212,10 +2230,18 @@ class StandardUrllibTransport(TikTokTransportAdapter):
         body: bytes | None = None,
         timeout: float = 15.0,
     ) -> ApiResponse:
-        opener = urllib.request.build_opener()
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req: Any, fp: Any, code: int, msg: str, hdrs: Any, newurl: str) -> Any:
+                return None
+
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(urllib.request.UnknownHandler())
         if self.proxy_url:
             opener.add_handler(urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url}))
+        opener.add_handler(urllib.request.HTTPHandler())
         opener.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        opener.add_handler(_NoRedirectHandler())
+        opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
         req = urllib.request.Request(url=url, data=body if body else None, headers=headers, method=method.upper())
         try:
             with opener.open(req, timeout=timeout) as resp:
@@ -2426,10 +2452,7 @@ class ResilientExecutionRunner:
 class UnidbgDaemonSupervisor:
     """Zero-config supervisor that probes `127.0.0.1:5099/health` and auto-spawns `unidbg-signer/app.jar`."""
 
-    DEFAULT_JDK_PATHS: Final[tuple[str, ...]] = (
-        r"C:\Users\sonson\AppData\Local\Programs\toolchain\jdk-21.0.13+9\bin\java.exe",
-        "java",
-    )
+    DEFAULT_JDK_PATHS: Final[tuple[str, ...]] = ("java",)
 
     def __init__(
         self,
@@ -2510,7 +2533,10 @@ class UnidbgDaemonSupervisor:
             import secrets as _secrets
             import tempfile
 
-            sec_file = Path(tempfile.gettempdir()) / f"reatictok_unidbg_{self.port}.secret"
+            local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            sec_dir = Path(local_app_data) / "TictokUpPhone" / "run" if local_app_data else Path(tempfile.gettempdir())
+            sec_dir.mkdir(parents=True, exist_ok=True)
+            sec_file = sec_dir / f"reatictok_unidbg_{self.port}.secret"
             if sec_file.exists():
                 generated_secret = sec_file.read_text(encoding="utf-8").strip()
             else:
@@ -3140,7 +3166,10 @@ class NetworkPacketAuditEngine:
         profile_req = sdk.prepare_catalog_request("user_profile", params={"user_id": "6800112233445566778"})
         live_req = sdk.prepare_catalog_request("live_enter_room", payload={"room_id": "73999111222", "anchor_id": "6800112233445566778"})
         create_req = sdk.prepare_catalog_request("create_aweme", payload={"video_id": "v09044g40000test"})
-        create_body_str = create_req["body"].decode("utf-8", errors="ignore")
+        raw_create_body = create_req["body"]
+        if create_req["headers"].get("content-encoding") == "gzip" or raw_create_body[:2] == b"\x1f\x8b":
+            raw_create_body = gzip.decompress(raw_create_body)
+        create_body_str = raw_create_body.decode("utf-8", errors="ignore")
         dm_req = sdk.prepare_catalog_request("im_send_message", payload={"conversation_id": "0:1:100:200", "text": "hello"})
         search_req = sdk.prepare_catalog_request("search_videos", payload={"keyword": "tiktok"})
         search_body_str = search_req["body"].decode("utf-8", errors="ignore")

@@ -79,6 +79,7 @@ class TikTokClient:
                 proxy=self.proxy,
                 timeout=self.timeout,
                 cookie_store=True,
+                follow_redirects=False,
             )
             self.session.headers = {}
             return PrimpBoringSSLTransport(
@@ -107,6 +108,7 @@ class TikTokClient:
                     proxy=self.proxy,
                     timeout=self.timeout,
                     cookie_store=False,
+                    follow_redirects=False,
                 )
                 web_session.headers = {}
                 self._web_transport = PrimpBoringSSLTransport(
@@ -240,7 +242,7 @@ class TikTokClient:
             "x-metasec-pns-event-id": str(uuid.uuid4()),
             "x-ss-dp": str(self.aid),
             "x-ss-req-ticket": str(int(ts * 1000)),
-            "x-tt-dm-status": f"login={is_logged_in};ct=1;rt=7",
+            "x-tt-dm-status": f"login={is_logged_in};ct=1;rt={1 if is_logged_in else 7}",
             "x-tt-pba-enable": "1",
             "x-tt-request-tag": f"t=0;n={0 if has_did else 1}",
             "x-tt-store-region": (cookies_map.get("store-country-code") or "us").lower(),

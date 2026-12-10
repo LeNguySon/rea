@@ -12,6 +12,8 @@ import argparse
 from dataclasses import asdict, dataclass, field
 import json
 import math
+import os
+from pathlib import Path
 import secrets
 import sys
 import time
@@ -1067,12 +1069,29 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="TikTok v36.5.4 New Device Registration CLI")
     parser.add_argument("--region", default="US", help="Region code (US, VN, GB, BR, MX)")
     parser.add_argument("--engine", default="bdinstall", choices=("bdinstall", "old"))
-    parser.add_argument("--encrypt", action="store_true", help="Encrypt body with native libEncryptor (tt_data=a)")
+    parser.add_argument("--encrypt", action="store_true", default=True, help="Encrypt body with native libEncryptor (tt_data=a)")
+    parser.add_argument("--no-encrypt", dest="encrypt", action="store_false", help="Disable libEncryptor (dev testing only)")
+    parser.add_argument("--proxy-file", default="", help="Path to UTF-8 file containing single-line proxy URL")
+    parser.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
     parser.add_argument("--live", action="store_true", help="Send live request to TikTok log-va server")
     args = parser.parse_args()
 
-    profile = generate_realistic_device(region=args.region)
+    raw_proxy: str | None = None
+    if str(getattr(args, "proxy_file", "") or "").strip():
+        pf = Path(str(args.proxy_file))
+        raw_proxy = pf.read_text(encoding="utf-8-sig").strip()
+        if not raw_proxy:
+            raise SystemExit(f"proxy-file is empty: {pf}")
+    require_proxy = bool(getattr(args, "require_proxy", False)) or (
+        os.environ.get("TIKTOK_REQUIRE_PROXY", "").strip() == "1"
+    )
+    if args.live and require_proxy and not raw_proxy:
+        raise SystemExit("Proxy required (--proxy-file) for live registration when --require-proxy or TIKTOK_REQUIRE_PROXY=1 is set")
+
+    profile = generate_realistic_device(region=args.region, proxy_url=raw_proxy)
     registrar = TikTokDeviceRegistrar()
+    if raw_proxy:
+        registrar.client.set_proxy(raw_proxy)
     if args.live:
         res = registrar.register_device(profile, encrypt_body=args.encrypt)
         print(json.dumps({"profile": asdict(profile), "result": asdict(res)}, indent=2, ensure_ascii=False))

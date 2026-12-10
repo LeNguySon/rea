@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from pathlib import Path
 import sys
 import time
 import uuid
 from typing import Any
 from urllib.parse import urlencode
 
+from .api_catalog import _EMEA_COUNTRIES, resolve_regional_host, validate_tiktok_https_base_url
 from .client import TikTokClient
 
 DEFAULT_BASE_URL = "https://api16-normal-c-useast1a.tiktokv.com"
@@ -27,14 +30,37 @@ class TikTokLookup:
         cdid: str | None = None,
         region: str = "US",
         language: str = "en",
+        search_base_url: str | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_tiktok_https_base_url(base_url, allow_loopback=True)
         self.device_id = device_id
         self.iid = iid
         self.cdid = cdid or str(uuid.uuid4())
         self.region = region
         self.language = language
         self.client = client or TikTokClient(device_id=device_id, iid=iid)
+        self._pinned_search_base_url = (
+            validate_tiktok_https_base_url(search_base_url, allow_loopback=True)
+            if search_base_url
+            else None
+        )
+
+    @property
+    def search_base_url(self) -> str:
+        if self._pinned_search_base_url:
+            return self._pinned_search_base_url
+        idc_hint = "no1a" if (self.region or "").strip().lower() in _EMEA_COUNTRIES else ""
+        return resolve_regional_host(
+            region=self.region,
+            store_idc=idc_hint,
+            host_type="search",
+        ).rstrip("/")
+
+    @search_base_url.setter
+    def search_base_url(self, value: str | None) -> None:
+        self._pinned_search_base_url = (
+            validate_tiktok_https_base_url(value, allow_loopback=True) if value else None
+        )
 
     def common_params(self, ts: int | None = None) -> list[tuple[str, str]]:
         """Ordered 43 common query params matching MuMu v36.5.4 TTNet API order."""
@@ -95,10 +121,12 @@ class TikTokLookup:
         form_body: dict[str, Any] | None = None,
         encrypt_body: bool = False,
         ts: int | None = None,
+        base_url_override: str | None = None,
     ) -> dict[str, Any]:
         now = int(ts if ts is not None else time.time())
         params = list(query_extra or []) + self.common_params(ts=now)
-        url = self.client.build_url(f"{self.base_url}{path}", params)
+        target_base = (base_url_override or self.base_url).rstrip("/")
+        url = self.client.build_url(f"{target_base}{path}", params)
         body = urlencode(form_body).encode("utf-8") if form_body else b""
         extra_headers = (
             {"content-type": "application/x-www-form-urlencoded; charset=UTF-8"}
@@ -198,6 +226,7 @@ class TikTokLookup:
                 "search_source": "normal_search",
             },
             ts=ts,
+            base_url_override=self.search_base_url,
         )
 
     def search_videos(
@@ -220,6 +249,7 @@ class TikTokLookup:
                 "search_source": "normal_search",
             },
             ts=ts,
+            base_url_override=self.search_base_url,
         )
 
     def search_general(self, keyword: str, offset: int = 0, count: int = 20) -> dict[str, Any]:
@@ -254,6 +284,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="TikTok v36.5.4 Full Lookup CLI")
     parser.add_argument("--dry-run", action="store_true", help="Print prepared signed request without sending")
     parser.add_argument("--proxy-file", default="", help="Path to UTF-8 file containing single-line proxy URL")
+    parser.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_vid = sub.add_parser("video", help="Lookup single video detail")
@@ -279,13 +310,17 @@ def main() -> int:
     args = parser.parse_args()
     try:
         lk = TikTokLookup()
+        raw_proxy = ""
         if str(getattr(args, "proxy_file", "") or "").strip():
-            from pathlib import Path
-
             raw_proxy = Path(str(args.proxy_file)).read_text(encoding="utf-8-sig").strip()
             if not raw_proxy:
                 raise ValueError("proxy_file is empty")
             lk.client.set_proxy(raw_proxy)
+        require_proxy = bool(getattr(args, "require_proxy", False)) or (
+            os.environ.get("TIKTOK_REQUIRE_PROXY", "").strip() == "1"
+        )
+        if require_proxy and not bool(getattr(args, "dry_run", False)) and not raw_proxy:
+            raise ValueError("Proxy required (--proxy-file) when --require-proxy or TIKTOK_REQUIRE_PROXY=1 is set")
 
         prep_map = {
             "video": lambda: lk.prepare_video_detail(args.aweme_id),

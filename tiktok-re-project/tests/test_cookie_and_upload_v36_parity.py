@@ -366,8 +366,12 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
         self.assertNotIn("video_duration_ms", form)
         self.assertNotIn("new_post_flow", form)
 
+        import gzip as _gzip
+
         pub_req = sdk.prepare_catalog_request("create_aweme", payload={"video_id": "v15044gf0000synth"})
-        pub_body = pub_req["body"].decode("utf-8")
+        self.assertEqual(pub_req["headers"].get("content-encoding"), "gzip")
+        self.assertEqual(pub_req["body"][:2], b"\x1f\x8b")
+        pub_body = _gzip.decompress(pub_req["body"]).decode("utf-8")
         self.assertIn("is_hard_code=1", pub_body)
         self.assertNotIn("is_hardcode=", pub_body)
 
@@ -400,10 +404,14 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
         )
 
     def test_mumu_wave2_and_wave3_dm_status_and_applog_schema_parity(self) -> None:
+        sdk_out = self._sdk()
+        hdrs_out = sdk_out.apk_headers(req_ticket_ms=1796736859848, has_did=True)
+        self.assertEqual(hdrs_out.get("x-tt-dm-status"), "login=0;ct=1;rt=7")
+
         sdk = self._sdk()
         sdk.client.import_cookies({"sessionid": "11223344556677889900aabbccddeeff"})
         hdrs = sdk.apk_headers(req_ticket_ms=1796736859848, has_did=True)
-        self.assertEqual(hdrs.get("x-tt-dm-status"), "login=1;ct=1;rt=7")
+        self.assertEqual(hdrs.get("x-tt-dm-status"), "login=1;ct=1;rt=1")
         self.assertEqual(hdrs.get("passport-sdk-version"), "6030790")
         self.assertEqual(hdrs.get("sdk-version"), "2")
         self.assertEqual(hdrs.get("x-vc-bdturing-sdk-version"), "2.3.8.i18n")

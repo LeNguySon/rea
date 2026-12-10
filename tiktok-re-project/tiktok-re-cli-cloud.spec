@@ -2,7 +2,19 @@
 import os
 
 os.environ.setdefault("TIKTOK_REMOTE_SIGN_ONLY", "1")
+from pathlib import Path
 import importlib.util
+
+_spec_root = Path(SPECPATH)
+for _forbidden_rel in ("src/_local_crypto_fallback.py", "src/crypto_utils.py"):
+    if (_spec_root / _forbidden_rel).exists():
+        raise RuntimeError(f"Fail-closed Cloud-Thin build violation: forbidden file {_forbidden_rel!r} present in {_spec_root}")
+_signer_text = (_spec_root / "src" / "signer.py").read_text(encoding="utf-8", errors="ignore")
+_ttencrypt_text = (_spec_root / "src" / "ttencrypt.py").read_text(encoding="utf-8", errors="ignore")
+if "Cloud-Thin Signer Override" not in _signer_text or "_argus_mix" in _signer_text or "_ladon_keys" in _signer_text:
+    raise RuntimeError("Fail-closed Cloud-Thin build violation: src/signer.py is not the Cloud-Thin override")
+if "Cloud-Thin TTEncrypt" not in _ttencrypt_text:
+    raise RuntimeError("Fail-closed Cloud-Thin build violation: src/ttencrypt.py is not the Cloud-Thin override")
 hotmail_sdk_src = os.environ.get("HOTMAIL_OTP_SDK_PATH", r"D:\otpHotmail\src")
 cli_pathex = ['.']
 if os.path.isdir(hotmail_sdk_src):

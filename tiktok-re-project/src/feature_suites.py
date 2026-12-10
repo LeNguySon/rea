@@ -66,6 +66,7 @@ from .api_catalog import (
     VideoPrivacy,
     format_mobile_for_bytecode,
     get_api_spec,
+    is_allowed_tiktok_hostname,
     xor5_hex_encode,
 )
 from .cookie_bridge import TikTokCookieBridgeNormalizer
@@ -4578,19 +4579,57 @@ class TikTokAdvancedVideoManager:
     def modify_visibility(self, aweme_id: str, privacy: VideoPrivacy | int | str) -> ApiResponse:
         return self.sdk.client.execute(self.prepare_modify_visibility(aweme_id, privacy))
 
-    def prepare_delete_video(self, aweme_id: str, *, delete_type: int = 1, ts: int | None = None) -> dict[str, Any]:
-        """Prepare `GET /aweme/v1/aweme/delete/` permanent video deletion request (`FeedActionApi.java:40`)."""
+    def prepare_delete_video(
+        self,
+        aweme_id: str,
+        *,
+        delete_type: int = 1,
+        use_post_null_body: bool = False,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Prepare `/aweme/v1/aweme/delete/` permanent video deletion request (`GET` v36.5.4 or `POST`+`body=null` v40.1.4)."""
+        params = {"aweme_id": str(aweme_id), "delete_type": str(int(delete_type))}
+        if use_post_null_body:
+            return self.sdk.prepare_catalog_request(
+                "delete_aweme_post",
+                params=params,
+                raw_body=b"body=null",
+                extra_headers={"content-type": "application/x-www-form-urlencoded; charset=UTF-8"},
+                ts=ts,
+            )
         return self.sdk.prepare_catalog_request(
             "delete_aweme",
-            params={"aweme_id": str(aweme_id), "delete_type": str(int(delete_type))},
+            params=params,
             ts=ts,
         )
 
-    def delete_video(self, aweme_id: str, *, delete_type: int = 1) -> ApiResponse:
-        return self.sdk.call_catalog(
-            "delete_aweme",
-            params={"aweme_id": str(aweme_id), "delete_type": str(int(delete_type))},
-        )
+    def delete_video(
+        self,
+        aweme_id: str,
+        *,
+        delete_type: int = 1,
+        use_post_null_body: bool = False,
+    ) -> ApiResponse:
+        params = {"aweme_id": str(aweme_id), "delete_type": str(int(delete_type))}
+        if use_post_null_body:
+            return self.sdk.call_catalog(
+                "delete_aweme_post",
+                params=params,
+                raw_body=b"body=null",
+                extra_headers={"content-type": "application/x-www-form-urlencoded; charset=UTF-8"},
+            )
+        resp = self.sdk.call_catalog("delete_aweme", params=params)
+        if not self.sdk.challenge_suite.inspect_response(resp).is_challenge and (
+            resp.status_code == 405
+            or (resp.status_code == 200 and (not resp.body or not isinstance(resp.json_data, dict)))
+        ):
+            return self.sdk.call_catalog(
+                "delete_aweme_post",
+                params=params,
+                raw_body=b"body=null",
+                extra_headers={"content-type": "application/x-www-form-urlencoded; charset=UTF-8"},
+            )
+        return resp
 
     def prepare_spark_ads_auth(
         self,
@@ -6753,13 +6792,32 @@ def parse_competitor_intelligence(
     return {"top_creators": creators, "top_videos": videos}
 
 
-def parse_audience_demographics(raw_insights: dict[str, Any] | None) -> dict[str, Any]:
+def _extract_insight_v2_kv(obj: Any) -> list[dict[str, Any]]:
+    if not isinstance(obj, dict):
+        return []
+    val = obj.get("value")
+    if isinstance(val, list):
+        return [it for it in val if isinstance(it, dict) and "key" in it]
+    if isinstance(val, dict) and isinstance(val.get("key_value"), list):
+        return [it for it in val["key_value"] if isinstance(it, dict) and "key" in it]
+    if isinstance(obj.get("key_value"), list):
+        return [it for it in obj["key_value"] if isinstance(it, dict) and "key" in it]
+    return []
+
+
+def parse_audience_demographics(
+    raw_insights: dict[str, Any] | None,
+    *,
+    fallback_insight: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Parse audience demographics (countries, cities, age ranges, gender, 7d total viewers)
-    from `/tiktok/v1/analytics/insights/`."""
-    if not raw_insights or not isinstance(raw_insights, dict):
+    from `/tiktok/v1/analytics/insights/` with native mobile fallback from `/aweme/v2/data/insight/`."""
+    src = raw_insights if isinstance(raw_insights, dict) else {}
+    fb = fallback_insight if isinstance(fallback_insight, dict) else src
+    if not src and not fb:
         return {}
     countries: list[dict[str, Any]] = []
-    f_country_obj = raw_insights.get("analytics_follower_country_city_percent") or {}
+    f_country_obj = src.get("analytics_follower_country_city_percent") or {}
     for c in f_country_obj.get("key_value") or []:
         if not isinstance(c, dict):
             continue
@@ -6776,24 +6834,49 @@ def parse_audience_demographics(raw_insights: dict[str, Any] | None) -> dict[str
                         })
         countries.append({"country": c_name, "percentage": c_pct, "cities": cities})
 
+    if not countries:
+        raw_cities = _extract_insight_v2_kv(fb.get("follower_city_percent"))
+        city_list = [
+            {"city": str(ci.get("key")), "percentage": round(float(ci.get("value") or 0.0) * 100.0, 1)}
+            for ci in raw_cities
+        ]
+        for idx, reg in enumerate(_extract_insight_v2_kv(fb.get("follower_region_percent"))):
+            countries.append({
+                "country": str(reg.get("key") or "Other"),
+                "percentage": round(float(reg.get("value") or 0.0) * 100.0, 1),
+                "cities": city_list if idx == 0 else [],
+            })
+
     ages: list[dict[str, Any]] = []
-    for a in (raw_insights.get("analytics_follower_age_percent") or {}).get("key_value") or []:
+    for a in (src.get("analytics_follower_age_percent") or {}).get("key_value") or []:
         if isinstance(a, dict) and "key" in a:
+            ages.append({
+                "range": str(a.get("key")),
+                "percentage": round(float(a.get("value") or 0.0) * 100.0, 1),
+            })
+    if not ages:
+        for a in _extract_insight_v2_kv(fb.get("follower_age_distribution")):
             ages.append({
                 "range": str(a.get("key")),
                 "percentage": round(float(a.get("value") or 0.0) * 100.0, 1),
             })
 
     genders: list[dict[str, Any]] = []
-    for g in (raw_insights.get("analytics_follower_gender_percent") or {}).get("key_value") or []:
+    for g in (src.get("analytics_follower_gender_percent") or {}).get("key_value") or []:
         if isinstance(g, dict) and "key" in g:
+            genders.append({
+                "gender": str(g.get("key")),
+                "percentage": round(float(g.get("value") or 0.0) * 100.0, 1),
+            })
+    if not genders:
+        for g in _extract_insight_v2_kv(fb.get("follower_gender_percent")):
             genders.append({
                 "gender": str(g.get("key")),
                 "percentage": round(float(g.get("value") or 0.0) * 100.0, 1),
             })
 
     viewer_total = 0
-    v_total_obj = raw_insights.get("analytics_viewer_total_viewer")
+    v_total_obj = src.get("analytics_viewer_total_viewer")
     if isinstance(v_total_obj, dict) and isinstance(v_total_obj.get("total"), dict):
         viewer_total = int(v_total_obj["total"].get("value") or 0)
 
@@ -7004,7 +7087,10 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
 
     def fetch_studio_manage_items(self, *, cursor: int = 0, size: int = 50) -> dict[str, Any]:
         """Fetch creator video management list from `/tiktok/creator/manage/item_list/v1/` and compute 30-day views."""
-        resp = self.sdk.client.execute(self.prepare_studio_manage_items(cursor=cursor, size=size))
+        resp = self.sdk.call_catalog(
+            "studio_manage_item_list_v1",
+            payload={"cursor": int(cursor), "size": int(size), "query": {}},
+        )
         data = resp.json_data if isinstance(resp.json_data, dict) else {}
         items = data.get("item_list") or data.get("creator_item_list") or data.get("items") or []
         cutoff_30d = int(time.time()) - (30 * 86400)
@@ -7068,8 +7154,18 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
     ) -> dict[str, Any]:
         """Execute `/tiktok/v1/analytics/insights/` + `/aweme/v2/data/insight/` and return parsed overview
         including FYF shadowban verdict and optimal posting hour."""
-        req = self.prepare_studio_overview_insights(date_range=date_range, tz_offset=tz_offset)
-        resp = self.sdk.client.execute(req)
+        from .remote_mobile_signer import is_cloud_mobile_signing_enabled, is_remote_sign_only
+
+        type_reqs = [{"insight_type": t, "data_date_range": date_range} for t in self.OVERVIEW_INSIGHT_TYPES]
+        spec_name = "mobile_analytics_insights_v1" if (is_cloud_mobile_signing_enabled() or is_remote_sign_only()) else "studio_analytics_insights_v1"
+        resp = self.sdk.call_catalog(
+            spec_name,
+            params={
+                "type_requests": json.dumps(type_reqs, separators=(",", ":")),
+                "time_offset": str(int(tz_offset)),
+                "is_dark_mode": "false",
+            },
+        )
         raw_studio = resp.json_data if isinstance(resp.json_data, dict) else {}
         if resp.status_code not in (0, 200, 201) and not raw_studio:
             raise RuntimeError(f"studio_analytics_insights_v1 failed: HTTP {resp.status_code} {getattr(resp, 'error', '')}")
@@ -7104,6 +7200,38 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
             )
         return parsed
 
+    def _audience_insight_specs(
+        self,
+        *,
+        date_range: str = "DATA_DATE_RANGE_7D",
+        tz_offset: int = 0,
+    ) -> tuple[str, dict[str, str], dict[str, str]]:
+        from .remote_mobile_signer import is_cloud_mobile_signing_enabled, is_remote_sign_only
+
+        demo_reqs = [{"insight_type": t, "data_date_range": date_range} for t in self.DEMOGRAPHIC_INSIGHT_TYPES]
+        spec_name = "mobile_analytics_insights_v1" if (is_cloud_mobile_signing_enabled() or is_remote_sign_only()) else "studio_analytics_insights_v1"
+        aweme_reqs = [
+            {"insigh_type": "follower_city_percent"},
+            {"insigh_type": "follower_age_distribution"},
+            {"insigh_type": "follower_gender_percent"},
+            {"insigh_type": "follower_region_percent"},
+            {"insigh_type": "follower_active_history_hours", "days": 8, "end_days": 1},
+            {"insigh_type": "follower_active_history_days", "days": 8, "end_days": 1},
+            {"insigh_type": "top10_other_creators_recommendation"},
+            {"insigh_type": "top10_other_videos_recommendation"},
+        ]
+        demo_params = {
+            "type_requests": json.dumps(demo_reqs, separators=(",", ":")),
+            "time_offset": str(int(tz_offset)),
+            "is_dark_mode": "false",
+        }
+        aweme_params = {
+            "tz_offset": str(int(tz_offset)),
+            "app_language": self.sdk.profile.language,
+            "type_requests": json.dumps(aweme_reqs, separators=(",", ":")),
+        }
+        return spec_name, demo_params, aweme_params
+
     def prepare_audience_intelligence(
         self,
         *,
@@ -7111,48 +7239,23 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
         tz_offset: int = 0,
         ts: int | None = None,
     ) -> dict[str, Any]:
-        """Prepare both demographics (`/tiktok/v1/analytics/insights/`) and active-hours/competitors (`/aweme/v2/data/insight/`) requests."""
-        from .remote_mobile_signer import is_cloud_mobile_signing_enabled, is_remote_sign_only
-
-        demo_reqs = [{"insight_type": t, "data_date_range": date_range} for t in self.DEMOGRAPHIC_INSIGHT_TYPES]
-        spec_name = "mobile_analytics_insights_v1" if (is_cloud_mobile_signing_enabled() or is_remote_sign_only()) else "studio_analytics_insights_v1"
-        aweme_reqs = [
-            {"insigh_type": "follower_active_history_hours", "days": 8, "end_days": 1},
-            {"insigh_type": "follower_active_history_days", "days": 8, "end_days": 1},
-            {"insigh_type": "top10_other_creators_recommendation"},
-            {"insigh_type": "top10_other_videos_recommendation"},
-        ]
+        """Prepare both demographics (`/tiktok/v1/analytics/insights/`) and mobile demographics/active-hours/competitors (`/aweme/v2/data/insight/`) requests."""
+        spec_name, demo_params, aweme_params = self._audience_insight_specs(date_range=date_range, tz_offset=tz_offset)
         return {
-            "demographics_request": self.sdk.prepare_catalog_request(
-                spec_name,
-                params={
-                    "type_requests": json.dumps(demo_reqs, separators=(",", ":")),
-                    "time_offset": str(int(tz_offset)),
-                    "is_dark_mode": "false",
-                },
-                ts=ts,
-            ),
-            "active_hours_and_competitors_request": self.sdk.prepare_catalog_request(
-                "data_insight_v2",
-                params={
-                    "tz_offset": str(int(tz_offset)),
-                    "app_language": self.sdk.profile.language,
-                    "type_requests": json.dumps(aweme_reqs, separators=(",", ":")),
-                },
-                ts=ts,
-            ),
+            "demographics_request": self.sdk.prepare_catalog_request(spec_name, params=demo_params, ts=ts),
+            "active_hours_and_competitors_request": self.sdk.prepare_catalog_request("data_insight_v2", params=aweme_params, ts=ts),
         }
 
     def fetch_audience_intelligence(self, *, tz_offset: int = 0) -> dict[str, Any]:
         """Fetch audience demographics (countries, cities, age, gender), optimal posting hours,
         and peer competitor intelligence."""
-        reqs = self.prepare_audience_intelligence(tz_offset=tz_offset)
-        r_demo = self.sdk.client.execute(reqs["demographics_request"])
-        r_aweme = self.sdk.client.execute(reqs["active_hours_and_competitors_request"])
+        spec_name, demo_params, aweme_params = self._audience_insight_specs(tz_offset=tz_offset)
+        r_demo = self.sdk.call_catalog(spec_name, params=demo_params)
+        r_aweme = self.sdk.call_catalog("data_insight_v2", params=aweme_params)
         demo_data = r_demo.json_data if isinstance(r_demo.json_data, dict) else {}
         aweme_data = r_aweme.json_data if isinstance(r_aweme.json_data, dict) else {}
 
-        demographics = parse_audience_demographics(demo_data)
+        demographics = parse_audience_demographics(demo_data, fallback_insight=aweme_data)
         raw_hours = aweme_data.get("follower_active_history_hours")
         optimal_hours = calculate_optimal_post_hours(raw_hours if isinstance(raw_hours, list) else [])
         optimal_hours["tz_offset"] = int(tz_offset)
@@ -7193,7 +7296,22 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
 
     def fetch_video_deep_analytics(self, aweme_id: str, *, tz_offset: int = 0) -> dict[str, Any]:
         """Fetch SEO search terms, retention drop-off curve, finish rate, traffic sources, and AI comment summary for a video."""
-        resp = self.sdk.client.execute(self.prepare_video_deep_analytics(aweme_id, tz_offset=tz_offset))
+        item_str = str(aweme_id)
+        video_reqs = [
+            {"insigh_type": "video_info", "aweme_id": item_str},
+            {"insigh_type": "item_search_terms", "aweme_id": item_str},
+            {"insigh_type": "video_traffic_source_percent_realtime", "aweme_id": item_str},
+            {"insigh_type": "video_retention_rate_realtime", "aweme_id": item_str},
+            {"insigh_type": "video_finish_rate_realtime", "aweme_id": item_str},
+        ]
+        resp = self.sdk.call_catalog(
+            "data_insight_v2",
+            params={
+                "tz_offset": str(int(tz_offset)),
+                "app_language": self.sdk.profile.language,
+                "type_requests": json.dumps(video_reqs, separators=(",", ":")),
+            },
+        )
         res = resp.json_data if isinstance(resp.json_data, dict) else {}
         search_terms = parse_search_terms(res.get("item_search_terms"))
         traffic_matrix = parse_traffic_source_matrix(res.get("video_traffic_source_percent_realtime"))
@@ -7239,7 +7357,11 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
         )
 
     def fetch_ai_comment_overview(self, aweme_id: str) -> dict[str, Any]:
-        resp = self.sdk.client.execute(self.prepare_ai_comment_overview(aweme_id))
+        item_str = str(aweme_id)
+        resp = self.sdk.call_catalog(
+            "creator_ai_comment_overview",
+            payload={"item_id": int(item_str) if item_str.isdigit() else item_str, "item_id_str": item_str},
+        )
         return parse_ai_comments(resp.json_data if isinstance(resp.json_data, dict) else {})
 
     def prepare_content_precheck_create(
@@ -8749,10 +8871,16 @@ class TikTokVideoUploadOrchestrator:
             from urllib.parse import urlsplit as _urlsplit
 
             candidate_vod_hosts: list[str] = list(sts2_auth.upload_hosts)
-            auth_resp_host = _urlsplit(
+            auth_resp_parsed = _urlsplit(
                 str(getattr(auth_resp, "url", "") or self.sdk.effective_api_host or "")
-            ).netloc.strip()
-            if auth_resp_host and auth_resp_host not in candidate_vod_hosts:
+            )
+            auth_resp_host = auth_resp_parsed.netloc.strip()
+            auth_hostname = (auth_resp_parsed.hostname or "").strip()
+            if (
+                auth_resp_host
+                and is_allowed_tiktok_hostname(auth_hostname)
+                and auth_resp_host not in candidate_vod_hosts
+            ):
                 is_enclave_auth = any(
                     tok in auth_resp_host.lower()
                     for tok in (".tiktokv.eu", "useastred", "no1a", "useast5", "useast8")

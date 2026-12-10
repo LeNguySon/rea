@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+import unittest
+from unittest.mock import MagicMock
+
+from src.api_catalog import AppLogPreconditionBuilder, TikTokVideoUploadEngine
+from src.feature_suites import (
+    TikTokAdvancedVideoManager,
+    TikTokVideoUploadOrchestrator,
+    VideoUploadTask,
+    build_sanitize_command,
+)
+from src.sdk import TikTokSDK
+from src.transport_pipeline import ApiResponse, PrimpBoringSSLTransport
+
+
+class UploadHardeningGuardsTest(unittest.TestCase):
+    def test_applog_chain_uses_upload_shoot_way_and_non_fixed_jitter(self) -> None:
+        builder = AppLogPreconditionBuilder()
+        events = builder.build_video_publish_chain(video_id="v24044test", creation_id="cid-1")
+        self.assertEqual(len(events), 4)
+        self.assertEqual(events[0]["params"]["shoot_way"], "upload")
+        ts_list = [e["local_time_ms"] for e in events]
+        self.assertEqual(ts_list, sorted(ts_list))
+
+    def test_upload_calls_real_send_app_log_never_phantom_method(self) -> None:
+        sdk = TikTokSDK.from_store(auto_register=False)
+        called: list[tuple[Any, bool]] = []
+        sdk.send_app_log = lambda events, encrypt=True: called.append((events, encrypt))  # type: ignore[method-assign]
+
+        def fake_call_catalog(name: str, **kwargs: Any) -> ApiResponse:
+            if name == "upload_authkey":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/upload/authkey/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "video_config": {
+                            "fileHostName": "api16-core-no1a.tiktokv.eu",
+                            "uploadRegion": "DE",
+                            "authorization2": {
+                                "access_key_id": "AK",
+                                "secret_access_key": "SK",
+                                "session_token": "ST",
+                                "space_name": "musical.ly",
+                            },
+                        }
+                    },
+                )
+            if name == "create_aweme":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/create/aweme/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "status_code": 0,
+                        "aweme": {
+                            "aweme_id": "7715441304599039999",
+                            "share_url": "https://www.tiktok.com/@test/video/7715441304599039999",
+                            "status": {"in_reviewing": True},
+                        },
+                    },
+                )
+            raise AssertionError(f"unexpected catalog call {name}")
+
+        sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+        orch = TikTokVideoUploadOrchestrator(sdk)
+
+        vod_uas: list[str] = []
+
+        def fake_raw(*, method: str, url: str, headers: dict[str, str], body: bytes = b"", timeout_sec: float = 20.0) -> ApiResponse:
+            merged = orch._mobile_vod_headers(headers)
+            vod_uas.append(merged.get("User-Agent", ""))
+            if "ApplyUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "Result": {
+                            "InnerUploadAddress": {
+                                "UploadNodes": [{
+                                    "Vid": "v24044abc123",
+                                    "UploadHost": "tos-no1a16-up.tiktokcdn-eu.com",
+                                    "SessionKey": "skey",
+                                    "StoreInfos": [{"StoreUri": "tos-no1a-v-0037/abc", "Auth": "a"}],
+                                }]
+                            }
+                        }
+                    },
+                )
+            if "CommitUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={"Result": {"Results": [{"Vid": "v24044abc123", "VideoMeta": {"Width": 720, "Height": 1280}}]}},
+                )
+            return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+
+        orch._dispatch_raw_request = fake_raw  # type: ignore[method-assign]
+        res = orch.execute_upload(
+            VideoUploadTask(video_bytes=b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 2048, caption="hello #fyp"),
+            dry_run=False,
+        )
+        self.assertTrue(res.success, res.error_message)
+        self.assertEqual(len(called), 1)
+        self.assertTrue(called[0][1])
+        self.assertTrue(res.in_reviewing)
+        self.assertTrue(all(ua for ua in vod_uas))
+
+    def test_create_aweme_empty_200_never_retries(self) -> None:
+        sdk = TikTokSDK.from_store(auto_register=False)
+        calls = 0
+
+        def fake_exec(req: dict[str, Any]) -> ApiResponse:
+            nonlocal calls
+            calls += 1
+            return ApiResponse(
+                status_code=200,
+                url=req["url"],
+                headers={"content-length": "0", "x-tt-logid": "log-1"},
+                body=b"",
+                json_data=None,
+            )
+
+        sdk.client.execute = fake_exec  # type: ignore[method-assign]
+        resp = sdk.call_catalog("create_aweme", payload={"text": "hi"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(calls, 1)
+
+    def test_mobile_upload_never_silently_falls_back_to_studio_web(self) -> None:
+        sdk = TikTokSDK.from_store(auto_register=False)
+        seen: list[str] = []
+
+        def fake_call_catalog(name: str, **kwargs: Any) -> ApiResponse:
+            seen.append(name)
+            return ApiResponse(
+                status_code=200,
+                url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/upload/authkey/",
+                headers={},
+                body=b"{}",
+                json_data={"status_code": 8, "status_msg": "Login expired"},
+            )
+
+        sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+        orch = TikTokVideoUploadOrchestrator(sdk)
+        res = orch.execute_upload(
+            VideoUploadTask(video_bytes=b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 2048, caption="test"),
+            dry_run=False,
+        )
+        self.assertFalse(res.success)
+        self.assertEqual(seen, ["upload_authkey"])
+        self.assertTrue(res.session_expired)
+        self.assertEqual(res.error_code, 8)
+
+    def test_utf16_text_extra_offsets_with_emoji(self) -> None:
+        caption = "🔥 #fyp @alice"
+        spans = TikTokAdvancedVideoManager.parse_caption_text_extra(caption)
+        # '🔥' is 2 UTF-16 code units + ' ' is 1 -> '#fyp' starts at 3, ends at 7
+        self.assertEqual(spans[0]["hashtag_name"], "fyp")
+        self.assertEqual(spans[0]["start"], 3)
+        self.assertEqual(spans[0]["end"], 7)
+        self.assertEqual(spans[1]["user_id"], "alice")
+        self.assertEqual(spans[1]["start"], 8)
+        self.assertEqual(spans[1]["end"], 14)
+
+    def test_48khz_audio_filter_normalizes_before_asetrate_and_unique_dna_encodes(self) -> None:
+        cmd_audio = build_sanitize_command("ffmpeg", "in.mp4", "out.mp4", reencode_audio=True)
+        af_idx = cmd_audio.index("-af")
+        self.assertTrue(cmd_audio[af_idx + 1].startswith("aresample=44100,asetrate=44100*1.003"))
+
+        cmd_dna = build_sanitize_command("ffmpeg", "in.mp4", "out.mp4", unique_dna=True)
+        self.assertIn("-vf", cmd_dna)
+        self.assertIn("libx264", cmd_dna)
+
+    def test_eu_region_covers_full_eea_and_eu_ttp(self) -> None:
+        for reg in ("PT", "BE", "AT", "CH", "CZ", "RO", "eu-ttp", "eu-ttp2"):
+            auth = TikTokVideoUploadEngine.parse_authkey_response({
+                "video_config": {
+                    "uploadRegion": reg,
+                    "fileHostName": "api16-core-no1a.tiktokv.eu",
+                    "videoHostName": "api16-normal-c-useast1a.tiktokv.com",
+                    "authorization2": {"access_key_id": "A", "secret_access_key": "S", "session_token": "T"},
+                }
+            })
+            self.assertEqual(auth.upload_hosts[0], "api16-core-no1a.tiktokv.eu", f"failed for {reg}")
+
+    def test_primp_transport_uses_extended_timeout_session(self) -> None:
+        base_session = MagicMock()
+        transport = PrimpBoringSSLTransport(base_session, enable_radio_jitter=False, timeout=15.0)
+        ext_session = MagicMock()
+        ext_resp = MagicMock(status_code=200, headers={}, content=b'{"code":2000}', text='{"code":2000}')
+        ext_resp.json.return_value = {"code": 2000}
+        ext_session.request.return_value = ext_resp
+        transport._timeout_sessions[60] = ext_session
+        res = transport.send("POST", "https://tos-no1a16-up.tiktokcdn-eu.com/upload/v1/x", {}, b"123", timeout=55.0)
+        self.assertEqual(res.status_code, 200)
+        ext_session.request.assert_called_once()
+        base_session.request.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

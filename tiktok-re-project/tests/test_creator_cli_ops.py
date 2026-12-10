@@ -812,3 +812,99 @@ def test_fetch_violations_and_health_cloud_thin_uses_mobile_endpoints_without_we
     assert res["violations_complete"] is True
     assert res["message"] == ""
     assert res["violation_count"] == 0
+
+
+def test_build_full_creator_stats_falls_back_to_mobile_m10n_on_web_html_checkpoint() -> None:
+    seen_calls: list[str] = []
+
+    class _HtmlWebM10nSdk(_FakeSdk):
+        def call_catalog(self, name: str, **kw):
+            seen_calls.append(name)
+            if name in ("creator_m10n_balance_details", "creator_m10n_reward_analytics"):
+                return SimpleNamespace(
+                    status_code=200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    body=b"<!doctype html><html><body>TikTok</body></html>",
+                    json_data={},
+                    error="",
+                )
+            if name == "mobile_m10n_balance_details":
+                return super().call_catalog("creator_m10n_balance_details", **kw)
+            if name == "mobile_m10n_reward_analytics":
+                return super().call_catalog("creator_m10n_reward_analytics", **kw)
+            return super().call_catalog(name, **kw)
+
+    sdk = _HtmlWebM10nSdk()
+    stats = build_full_creator_stats(sdk, account_id="100998877")  # type: ignore[arg-type]
+
+    assert "creator_m10n_balance_details" in seen_calls
+    assert "mobile_m10n_balance_details" in seen_calls
+    assert "mobile_m10n_reward_analytics" in seen_calls
+    assert stats["monetization"]["available"] is True
+    assert stats["monetization"]["message"] == ""
+    assert stats["monetization"]["base_reward_cents"] == 7000
+    assert stats["monetization"]["balance_cents"] == 8450
+
+
+def test_audience_intelligence_uses_call_catalog_and_data_insight_v2_demographics_when_v1_invalid() -> None:
+    from src.feature_suites import TikTokStudioAnalyticsAndShadowbanSuite
+    from src.sdk import TikTokSDK
+
+    sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+    suite = TikTokStudioAnalyticsAndShadowbanSuite(sdk)
+
+    reqs = suite.prepare_audience_intelligence()
+    v2_url = reqs["active_hours_and_competitors_request"]["url"]
+    assert "follower_age_distribution" in v2_url
+    assert "follower_gender_percent" in v2_url
+    assert "follower_region_percent" in v2_url
+    assert "follower_city_percent" in v2_url
+
+    called: list[str] = []
+
+    def fake_call_catalog(name: str, **_kw):
+        called.append(name)
+        if name in ("studio_analytics_insights_v1", "mobile_analytics_insights_v1"):
+            return SimpleNamespace(
+                status_code=200,
+                json_data={"status_code": 5, "status_msg": "Invalid parameters"},
+                body=b'{"status_code":5}',
+                headers={},
+            )
+        if name == "data_insight_v2":
+            return SimpleNamespace(
+                status_code=200,
+                json_data={
+                    "status_code": 0,
+                    "follower_region_percent": {
+                        "status": 0,
+                        "value": [{"key": "MX", "value": 0.65}, {"key": "US", "value": 0.35}],
+                    },
+                    "follower_city_percent": {
+                        "status": 0,
+                        "value": [{"key": "Mexico City", "value": 0.40}],
+                    },
+                    "follower_age_distribution": {
+                        "status": 0,
+                        "value": [{"key": "18-24", "value": 0.55}, {"key": "25-34", "value": 0.30}],
+                    },
+                    "follower_gender_percent": {
+                        "status": 0,
+                        "value": [{"key": "Male", "value": 0.60}, {"key": "Female", "value": 0.40}],
+                    },
+                    "follower_active_history_hours": [],
+                },
+                body=b"{}",
+                headers={},
+            )
+        return SimpleNamespace(status_code=200, json_data={}, body=b"{}", headers={})
+
+    sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+    aud = suite.fetch_audience_intelligence()
+    assert "data_insight_v2" in called
+    demo = aud["demographics"]
+    assert demo["follower_countries"][0]["country"] == "MX"
+    assert demo["follower_countries"][0]["percentage"] == 65.0
+    assert demo["follower_ages"][0] == {"range": "18-24", "percentage": 55.0}
+    assert demo["follower_genders"][0] == {"gender": "Male", "percentage": 60.0}
+

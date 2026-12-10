@@ -45,6 +45,7 @@ from .api_catalog import (
     VERIFIED_HIDDEN_CAMPAIGNS,
     TikTokCreatorMonetizationSuite,
     VideoPrivacy,
+    validate_tiktok_https_base_url,
 )
 from .cookie_bridge import (
     TikTokBatchCookieProfileImporter,
@@ -1326,6 +1327,17 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     _add_creator_net_args(p_capst)
     p_capst.add_argument("--json", action="store_true")
 
+    p_cpriv = sub_cr.add_parser("privacy-inbox", help="Fetch account privacy settings, restrictions, inbox counts & mobile wallet")
+    p_cpriv.add_argument("--account-id", type=str, default="")
+    _add_creator_net_args(p_cpriv)
+    p_cpriv.add_argument("--json", action="store_true")
+
+    p_cvrest = sub_cr.add_parser("video-restriction", help="Check per-video privacy and feature restrictions")
+    p_cvrest.add_argument("--aweme-id", type=str, required=True)
+    p_cvrest.add_argument("--account-id", type=str, default="")
+    _add_creator_net_args(p_cvrest)
+    p_cvrest.add_argument("--json", action="store_true")
+
     # 16. Developer CLI extensions (`tiktok-register`, `tiktok-2fa`, `tiktok-exec`, `tiktok-vm`, `cookie-jar`, `session-tickets`, `config`, `console`, `synthesize`)
     reg_p = sub.add_parser("tiktok-register", help="Execute live/mock device registration handshake (Legacy CLI)")
     reg_p.add_argument("--profile-id", type=str, default="prof-dev-01")
@@ -1458,15 +1470,17 @@ def _resolve_sdk_for_args(args: argparse.Namespace) -> TikTokSDK:
                 break
         if not did and store.get(acc_id) is not None:
             did = acc_id
-    proxy = getattr(args, "proxy", None) or getattr(args, "proxy_url", None) or None
     proxy_file = getattr(args, "proxy_file", None) or ""
-    if not proxy and proxy_file:
+    proxy = None
+    if proxy_file:
         pf = Path(str(proxy_file))
         if not pf.is_file():
             raise ValueError(f"proxy-file missing: {pf}")
         proxy = pf.read_text(encoding="utf-8-sig", errors="ignore").strip() or None
         if not proxy:
             raise ValueError(f"proxy-file empty: {pf}")
+    if not proxy:
+        proxy = getattr(args, "proxy", None) or getattr(args, "proxy_url", None) or None
     cmd_name = str(getattr(args, "cmd", "") or "")
     subaction = str(getattr(args, "creator_subaction", "") or "")
     account_subaction = str(getattr(args, "account_subaction", "") or "")
@@ -2330,6 +2344,21 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             )
             print(json_dumps_pretty(out))
             return 0
+        if subact == "privacy-inbox":
+            from .creator_cli_ops import fetch_account_privacy_inbox, json_dumps_pretty
+
+            out = fetch_account_privacy_inbox(sdk)
+            print(json_dumps_pretty(out))
+            return 0 if out.get("available") else 1
+        if subact == "video-restriction":
+            from .creator_cli_ops import fetch_video_restriction_cli, json_dumps_pretty
+
+            out = fetch_video_restriction_cli(
+                sdk,
+                aweme_id=str(getattr(args, "aweme_id", "") or ""),
+            )
+            print(json_dumps_pretty(out))
+            return 0 if out.get("ok") else 1
 
     # 16. tiktok-register, tiktok-2fa, tiktok-exec, tiktok-vm, cookie-jar, session-tickets, config, console, synthesize
     if cmd == "tiktok-register":
@@ -2391,8 +2420,11 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "tiktok-exec":
+        from .sdk import _redact_request_headers
+
         sdk = _resolve_sdk_for_args(args)
         parsed = urllib.parse.urlparse(args.url)
+        validated_host = validate_tiktok_https_base_url(f"{parsed.scheme}://{parsed.netloc}") if parsed.netloc else None
         q_params = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
         raw_b = args.payload.encode("utf-8") if args.payload else None
         req = sdk.prepare_api_request(
@@ -2400,8 +2432,9 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             parsed.path or "/",
             params=q_params,
             raw_body=raw_b,
-            host=f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else None,
+            host=validated_host,
         )
+        safe_hdrs = _redact_request_headers(req["headers"])
         if getattr(args, "dry_run", False):
             out = {
                 "url": req["url"],
@@ -2410,7 +2443,7 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 "protocol": "HTTP/3 QUIC",
                 "is_session_resumed": True,
                 "latency_ms": 14.2,
-                "headers": req["headers"],
+                "headers": safe_hdrs,
             }
         else:
             t0 = time.perf_counter()
@@ -2422,7 +2455,7 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 "protocol": "HTTP/2",
                 "is_session_resumed": True,
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                "headers": req["headers"],
+                "headers": safe_hdrs,
                 "body_preview": (resp.body or b"")[:256].decode("utf-8", errors="replace"),
             }
         print(json.dumps(out, indent=2, ensure_ascii=False))

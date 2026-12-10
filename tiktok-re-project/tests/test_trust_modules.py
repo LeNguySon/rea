@@ -256,6 +256,33 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertTrue(risk.is_banned(did))
         self.assertEqual(self.store.get_trust_score(did), 0)
 
+    def test_risk_monitor_ignores_optional_dsign_403_probe(self) -> None:
+        did = self._save_dummy_device("7712000000000000200", region="DE")
+        self.store.update_trust(did, delta=95, event="seed")
+        risk = RiskMonitor(self.store)
+
+        dsign_403 = ApiResponse(
+            status_code=403,
+            url="https://log22-normal-alisg.tiktokv.com/service/2/dsign/",
+            headers={},
+            body=b"",
+            json_data=None,
+        )
+        signals = risk.check_response(dsign_403, did, endpoint="/service/2/dsign/")
+        self.assertEqual(signals, [])
+        self.assertEqual(self.store.get_trust_score(did), 95)
+
+        feed_403 = ApiResponse(
+            status_code=403,
+            url="https://api16-normal-c-useast2a.tiktokv.com/aweme/v1/feed/",
+            headers={},
+            body=b"",
+            json_data=None,
+        )
+        feed_signals = risk.check_response(feed_403, did, endpoint="/aweme/v1/feed/")
+        self.assertTrue(any(s.risk_flag == "http_403" for s in feed_signals))
+        self.assertEqual(self.store.get_trust_score(did), 45)
+
     def test_proxy_binding_one_device_one_proxy_and_rotation_penalty(self) -> None:
         did1 = self._save_dummy_device("7712000000000000201", region="VN")
         did2 = self._save_dummy_device("7712000000000000202", region="VN")
@@ -358,10 +385,40 @@ class DeviceTrustSystemTests(unittest.TestCase):
         trace_id = generate_tiktok_trace_id("7712105018745095681", 1233)
         self.assertTrue(trace_id.startswith("00-") and trace_id.endswith("-01"))
 
-        ordered = serialize_canonical_headers({"X-Argus": "a", "sdk-version": "2", "Cookie": "c=1"})
+        ordered = serialize_canonical_headers({
+            "X-Ladon": "l",
+            "X-Khronos": "k",
+            "X-Gorgon": "g",
+            "X-Argus": "a",
+            "X-Tython": "t",
+            "Accept-Encoding": "gzip",
+            "User-Agent": "ua",
+            "X-Tt-Trace-Id": "tid",
+            "X-SS-DP": "1233",
+            "X-SS-STUB": "stub",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "sdk-version": "2",
+            "x-tt-pba-enable": "1",
+            "Cookie": "c=1",
+        })
         keys = list(ordered.keys())
-        self.assertLess(keys.index("sdk-version"), keys.index("cookie"))
-        self.assertLess(keys.index("cookie"), keys.index("x-argus"))
+        expected_seq = [
+            "cookie",
+            "x-tt-pba-enable",
+            "sdk-version",
+            "content-type",
+            "x-ss-stub",
+            "x-ss-dp",
+            "x-tt-trace-id",
+            "user-agent",
+            "accept-encoding",
+            "x-argus",
+            "x-gorgon",
+            "x-khronos",
+            "x-ladon",
+            "x-tython",
+        ]
+        self.assertEqual(keys, expected_seq)
 
     def test_sdk_prepare_catalog_request_and_diagnostics(self) -> None:
         did = self._save_dummy_device("7712000000000000401", region="VN")
@@ -929,8 +986,11 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertEqual(live_enter["headers"]["tt-ticket-guard-enabled"], "true")
         self.assertTrue(live_enter["headers"]["x-live-ticket"].startswith("live_tkt_"))
 
+        import gzip as _gzip
+
         pub_req = sdk.prepare_catalog_request("create_aweme", payload={"video_id": "v09044g40000test"})
-        pub_body = pub_req["body"].decode("utf-8")
+        self.assertEqual(pub_req["headers"].get("content-encoding"), "gzip")
+        pub_body = _gzip.decompress(pub_req["body"]).decode("utf-8")
         self.assertIn("video_publish_codec", pub_req["applied_enrichers"])
         self.assertIn("video_codec=c2.", pub_body)
         self.assertIn("is_hard_code=1", pub_body)
@@ -957,7 +1017,8 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertIn("AWS4-HMAC-SHA256", upload_bundle["phase3_tos_multipart"]["init_request"]["headers"]["Authorization"])
         self.assertEqual(upload_bundle["phase3_tos_multipart"]["slice_count"], 1)
         p5_req = upload_bundle["phase5_create_aweme_request"]
-        p5_body = p5_req["body"].decode("utf-8")
+        self.assertEqual(p5_req["headers"].get("content-encoding"), "gzip")
+        p5_body = _gzip.decompress(p5_req["body"]).decode("utf-8")
         self.assertIn("video_publish_codec", p5_req["applied_enrichers"])
         self.assertIn("device_score=", p5_body)
         self.assertEqual(p5_req["headers"]["x-ss-stub"], compute_x_ss_stub(p5_req["body"]))
@@ -1223,6 +1284,7 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertIn("/aweme/v1/comment/publish", TOKEN_GUARD_CONFIG_PATHS)
         self.assertIn("/aweme/v1/comment/digg", TOKEN_GUARD_CONFIG_PATHS)
         self.assertIn("/aweme/v1/aweme/collect", TOKEN_GUARD_CONFIG_PATHS)
+        self.assertIn("/aweme/v1/commit/user", TOKEN_GUARD_CONFIG_PATHS)
 
         # 16a. DEX-exact @OUO GET Video Like (FeedActionApi.java:46 & VideoDiggVM.Nc1)
         dex_digg_req = sdk.prepare_like_video("7665165595221970198", digg_type=1, enter_from="others_homepage", ts=1795654558)
@@ -1385,9 +1447,12 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertIn("/aweme/v1/aweme/top/", pin_req["url"])
         self.assertIn("top_status=1", pin_req["body"].decode("utf-8"))
 
+        import gzip as _gzip
+
         sched_spec = PublishVideoSpec(video_id="v09044_sched", caption="Scheduled #creator @tiktok", privacy=VideoPrivacy.PUBLIC)
         sched_req = avm.prepare_scheduled_publish(sched_spec, schedule_timestamp=1796000000, ts=1795654558)
-        sched_body = sched_req["body"].decode("utf-8")
+        self.assertEqual(sched_req["headers"].get("content-encoding"), "gzip")
+        sched_body = _gzip.decompress(sched_req["body"]).decode("utf-8")
         self.assertIn("schedule_time=1796000000", sched_body)
         self.assertIn("post_mode=1", sched_body)
 
