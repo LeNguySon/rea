@@ -1131,16 +1131,42 @@ def set_remote_video_visibility_cli(
     aweme_id: str,
     privacy: str,
 ) -> dict[str, Any]:
-    mapped = _PRIVACY_MAP.get(privacy.strip().lower(), VideoPrivacy.PUBLIC)
+    privacy_norm = privacy.strip().lower()
+    mapped = _PRIVACY_MAP.get(privacy_norm, VideoPrivacy.PUBLIC)
     resp = sdk.advanced_video_manager.modify_visibility(aweme_id, mapped)
     raw = resp.json_data if isinstance(resp.json_data, dict) else {}
-    st = int(raw.get("status_code", 0 if resp.status_code == 200 else resp.status_code) or 0)
+    if not raw:
+        st = int(getattr(resp, "status_code", 0) or -1)
+        if st in (200, 201):
+            st = -1
+        return {
+            "ok": False,
+            "aweme_id": aweme_id,
+            "privacy": privacy_norm,
+            "status_code": st,
+            "message": "TikTok trả về phản hồi rỗng khi đổi quyền riêng tư video",
+        }
+    raw_code = raw.get("status_code")
+    if "status_code" not in raw or raw_code is None or isinstance(raw_code, bool):
+        st = -1
+        ok = False
+        default_msg = "TikTok trả về phản hồi thiếu status_code khi đổi quyền riêng tư video"
+    else:
+        try:
+            st = int(raw_code)
+        except (TypeError, ValueError):
+            st = -1
+            ok = False
+            default_msg = "TikTok trả về status_code không hợp lệ khi đổi quyền riêng tư video"
+        else:
+            ok = resp.status_code in (200, 201) and st == 0
+            default_msg = "Đã cập nhật quyền riêng tư" if ok else "Đổi quyền riêng tư thất bại"
     return {
-        "ok": resp.status_code in (200, 201) and st == 0,
+        "ok": ok,
         "aweme_id": aweme_id,
-        "privacy": privacy.strip().lower(),
+        "privacy": privacy_norm,
         "status_code": st,
-        "message": str(raw.get("status_msg") or "Đã cập nhật quyền riêng tư"),
+        "message": str(raw.get("status_msg") or default_msg),
     }
 
 

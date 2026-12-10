@@ -13,6 +13,7 @@ from src.creator_cli_ops import (
     fetch_creator_notices,
     fetch_remote_creator_videos,
     fetch_violations_and_health,
+    set_remote_video_visibility_cli,
     submit_video_appeal_cli,
 )
 from src.legacy_cli_compat import dispatch_legacy_cli_command, register_legacy_cli_subparsers
@@ -907,4 +908,76 @@ def test_audience_intelligence_uses_call_catalog_and_data_insight_v2_demographic
     assert demo["follower_countries"][0]["percentage"] == 65.0
     assert demo["follower_ages"][0] == {"range": "18-24", "percentage": 55.0}
     assert demo["follower_genders"][0] == {"gender": "Male", "percentage": 60.0}
+
+
+def test_set_remote_video_visibility_cli_fails_closed_on_empty_or_missing_status_code() -> None:
+    def _sdk_with(status_code: int, json_data: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            advanced_video_manager=SimpleNamespace(
+                modify_visibility=lambda _aweme_id, _privacy: SimpleNamespace(
+                    status_code=status_code,
+                    json_data=json_data,
+                )
+            )
+        )
+
+    res_empty_200 = set_remote_video_visibility_cli(
+        _sdk_with(200, {}),  # type: ignore[arg-type]
+        aweme_id="7717522198365359382",
+        privacy="private",
+    )
+    assert res_empty_200["ok"] is False
+    assert res_empty_200["status_code"] == -1
+    assert "rỗng" in res_empty_200["message"].lower()
+
+    res_none_200 = set_remote_video_visibility_cli(
+        _sdk_with(200, None),  # type: ignore[arg-type]
+        aweme_id="7717522198365359382",
+        privacy="private",
+    )
+    assert res_none_200["ok"] is False
+    assert res_none_200["status_code"] == -1
+
+    res_empty_500 = set_remote_video_visibility_cli(
+        _sdk_with(500, {}),  # type: ignore[arg-type]
+        aweme_id="7717522198365359382",
+        privacy="private",
+    )
+    assert res_empty_500["ok"] is False
+    assert res_empty_500["status_code"] == 500
+
+    res_missing_code = set_remote_video_visibility_cli(
+        _sdk_with(200, {"extra": {"now": 1}}),  # type: ignore[arg-type]
+        aweme_id="7717522198365359382",
+        privacy="friends",
+    )
+    assert res_missing_code["ok"] is False
+    assert res_missing_code["status_code"] == -1
+
+    for bad_code in (None, True):
+        res_bad_code = set_remote_video_visibility_cli(
+            _sdk_with(200, {"status_code": bad_code}),  # type: ignore[arg-type]
+            aweme_id="7717522198365359382",
+            privacy="public",
+        )
+        assert res_bad_code["ok"] is False
+        assert res_bad_code["status_code"] == -1
+
+    res_ok = set_remote_video_visibility_cli(
+        _sdk_with(200, {"status_code": 0, "status_msg": ""}),  # type: ignore[arg-type]
+        aweme_id="7717522198365359382",
+        privacy="private",
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["status_code"] == 0
+
+    res_err = set_remote_video_visibility_cli(
+        _sdk_with(200, {"status_code": 2154, "status_msg": "Video restricted"}),  # type: ignore[arg-type]
+        aweme_id="7717522198365359382",
+        privacy="public",
+    )
+    assert res_err["ok"] is False
+    assert res_err["status_code"] == 2154
+    assert "Video restricted" in res_err["message"]
+
 
