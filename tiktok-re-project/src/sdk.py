@@ -1281,7 +1281,18 @@ class TikTokSDK:
 
         url = self.client.build_url(f"{base}{norm_path}", query_items)
 
-        stub = "" if (use_cloud_envelope and encrypted) else (compute_x_ss_stub(final_body) if final_body else "")
+        has_post_body_contract = method.upper() == "POST" and (
+            raw_body is not None or json_body is not None or form is not None
+        )
+        stub = (
+            ""
+            if (use_cloud_envelope and encrypted)
+            else (
+                compute_x_ss_stub(final_body)
+                if final_body
+                else ("D41D8CD98F00B204E9800998ECF8427E" if has_post_body_contract else "")
+            )
+        )
         with self._cookie_lock:
             cookies_dict = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
             if extra_headers and extra_headers.get("x-internal-strip-web-session") == "1":
@@ -2779,6 +2790,7 @@ class TikTokSDK:
             hdrs["x-vc-bdturing-verify-ticket"] = active_turing_ticket
 
         is_json_ct = bool(spec.content_type and "json" in spec.content_type)
+        is_form_ct = bool(spec.content_type and "form-urlencoded" in spec.content_type)
         form_arg: dict[str, Any] = {} if (spec.method.upper() == "POST" and not is_json_ct) else {}
         json_arg: dict[str, Any] | None = None
         if spec.method.upper() == "POST" and raw_body is None:
@@ -2819,7 +2831,7 @@ class TikTokSDK:
         )
         self.packet_pipeline.enrich(pkt_ctx)
 
-        final_form = pkt_ctx.form_body if (spec.method.upper() == "POST" and raw_body is None and not is_json_ct and pkt_ctx.form_body) else None
+        final_form = pkt_ctx.form_body if (spec.method.upper() == "POST" and raw_body is None and not is_json_ct and (pkt_ctx.form_body or is_form_ct)) else None
         final_json = pkt_ctx.json_body if (spec.method.upper() == "POST" and raw_body is None and is_json_ct and pkt_ctx.json_body) else None
 
         eff_compress = (

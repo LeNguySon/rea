@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import sys
 import unittest
@@ -8,8 +9,11 @@ from unittest.mock import patch
 import urllib.parse
 
 from src.api_catalog import (
+    HOST_WEBCAST_USEAST1A,
     TOKEN_GUARD_CONFIG_PATHS,
     get_api_spec,
+    resolve_regional_host,
+    serialize_canonical_headers,
     validate_tiktok_https_base_url,
 )
 from src.creator_cli_ops import (
@@ -294,6 +298,234 @@ class PhoneBusinessParityTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_privacy_endpoints_disable_ticket_guard_matching_real_phone(self) -> None:
+        sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        for ep in (
+            "privacy_unified_config",
+            "privacy_user_settings_v2",
+            "privacy_setting_restriction",
+            "privacy_item_restriction",
+        ):
+            spec = get_api_spec(ep)
+            self.assertFalse(spec.requires_ticket_guard, f"{ep} must not require TicketGuard")
+            req = sdk.prepare_catalog_request(ep, params={"aweme_id": "123"} if ep == "privacy_item_restriction" else None)
+            tg_keys = [k for k in req["headers"] if k.startswith("tt-ticket-guard-")]
+            self.assertEqual(tg_keys, [], f"{ep} emitted unexpected TicketGuard headers: {tg_keys}")
+
+    def test_wallet_empty_post_emits_form_ct_and_empty_md5_stub(self) -> None:
+        sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        for ep in ("wallet_gateway_home_asset", "wallet_gateway_home_valuable"):
+            spec = get_api_spec(ep)
+            self.assertEqual(spec.content_type, "application/x-www-form-urlencoded; charset=UTF-8")
+            for pl in (None, {}):
+                req = sdk.prepare_catalog_request(ep, payload=pl)
+                self.assertEqual(req["body"], b"")
+                self.assertEqual(
+                    req["headers"].get("content-type"),
+                    "application/x-www-form-urlencoded; charset=UTF-8",
+                )
+                self.assertEqual(
+                    req["headers"].get("x-ss-stub"),
+                    "D41D8CD98F00B204E9800998ECF8427E",
+                )
+        self.assertEqual(get_api_spec("wallet_gateway_top_notices").default_params.get("view_name"), "balance")
+
+    def test_notice_skylight_and_entrance_default_params_match_real_phone(self) -> None:
+        sky = get_api_spec("notice_skylight_v1")
+        self.assertEqual(sky.default_params.get("group"), '{"group":10000,"count":2147483647}')
+        exp_sky = json.loads(sky.default_params["experiment_params"])
+        self.assertTrue(any(item["key"] == "inbox_skylight_friends_list_strategy" for item in exp_sky))
+        biz_sky = json.loads(sky.default_params["biz_params"])
+        self.assertIn('"webcast_client_version":"36.5.4"', biz_sky[0]["parameter"])
+        self.assertIn('"webcast_sdk_version":"3560"', biz_sky[0]["parameter"])
+
+        ent = get_api_spec("notice_entrance_list_v1")
+        self.assertEqual(ent.default_params.get("scenario"), "1")
+        self.assertEqual(ent.default_params.get("need_mark_read"), "false")
+        add_grp = json.loads(ent.default_params["additional_group_list"])
+        self.assertEqual(add_grp[0]["group"], 210)
+        exp_ent = json.loads(ent.default_params["experiment_params"])
+        self.assertGreaterEqual(len(exp_ent), 20)
+
+    def test_cronet_canonical_header_order_matches_real_phone_kmsv_and_ticket_guard(self) -> None:
+        ordered = serialize_canonical_headers({
+            "X-SS-STUB": "D41D8CD98F00B204E9800998ECF8427E",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-VC-Bdturing-Sdk-Version": "2.3.8.i18n",
+            "X-Metasec-Pns-Event-Id": "evt1",
+            "Passport-Sdk-Version": "6030790",
+            "X-Tt-Passport-Csrf-Token": "csrf1",
+            "X-Tt-Token": "tok1",
+            "X-Tt-Dm-Status": "login=1;ct=1;rt=1",
+            "Tt-Ticket-Guard-Client-Data": "cd1",
+            "Sdk-Version": "2",
+            "X-Bd-Client-Key": "ck1",
+            "Tt-Ticket-Guard-Version": "3",
+            "X-SS-Req-Ticket": "1700000000000",
+            "X-Bd-Kmsv": "0",
+            "Tt-Ticket-Guard-Iteration-Version": "0",
+            "X-Metasec-Event-Source": "native",
+            "Tt-Ticket-Guard-Public-Key": "pk1",
+        })
+        self.assertEqual(
+            list(ordered.keys()),
+            [
+                "tt-ticket-guard-public-key",
+                "x-metasec-event-source",
+                "tt-ticket-guard-iteration-version",
+                "x-bd-kmsv",
+                "x-ss-req-ticket",
+                "tt-ticket-guard-version",
+                "x-bd-client-key",
+                "sdk-version",
+                "tt-ticket-guard-client-data",
+                "x-tt-dm-status",
+                "x-tt-token",
+                "x-tt-passport-csrf-token",
+                "passport-sdk-version",
+                "x-metasec-pns-event-id",
+                "x-vc-bdturing-sdk-version",
+                "content-type",
+                "x-ss-stub",
+            ],
+        )
+
+    def test_webcast_host_routing_and_zero_web_live_enricher_leak_on_wallet(self) -> None:
+        self.assertEqual(HOST_WEBCAST_USEAST1A, "https://webcast16-normal-c-useast1a.tiktokv.com")
+        self.assertEqual(
+            resolve_regional_host(region="DE", store_idc="alisg", host_type="webcast"),
+            "https://webcast16-normal-c-alisg.tiktokv.com",
+        )
+        self.assertEqual(
+            resolve_regional_host(region="DE", store_idc="useast1a", host_type="webcast"),
+            "https://webcast16-normal-c-useast1a.tiktokv.com",
+        )
+        self.assertEqual(
+            resolve_regional_host(region="DE", store_idc="useast2b", host_type="webcast"),
+            "https://webcast16-normal-no1a.tiktokv.eu",
+        )
+        self.assertEqual(
+            resolve_regional_host(region="DE", store_idc="US-EastRed", host_type="webcast"),
+            "https://webcast16-normal-no1a.tiktokv.eu",
+        )
+        self.assertEqual(
+            resolve_regional_host(region="DE", store_idc="", host_type="webcast"),
+            "https://webcast16-normal-no1a.tiktokv.eu",
+        )
+        self.assertEqual(
+            resolve_regional_host(region="US", store_idc="useast2b", host_type="webcast"),
+            "https://webcast16-normal-c-useast1a.tiktokv.com",
+        )
+        sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        for ep in ("wallet_gateway_home_asset", "wallet_abs_status"):
+            req = sdk.prepare_catalog_request(ep)
+            for leak_q in ("X-Bogus=", "_signature=", "msToken="):
+                self.assertNotIn(leak_q, req["url"], f"{ep} leaked {leak_q} into URL")
+            for leak_h in ("x-bogus", "x-secsdk-csrf-token", "x-live-ticket", "tt-ticket-guard-enabled", "x-live-sdk-version"):
+                self.assertNotIn(leak_h, req["headers"], f"{ep} leaked {leak_h} header")
+
+    def test_fetch_account_privacy_inbox_parses_live_phone_json_shapes(self) -> None:
+        sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        live_replies = {
+            "privacy_unified_config": {"status_code": 0, "configs": '{"private_account":0}'},
+            "privacy_user_settings_v2": {
+                "status_code": 0,
+                "privacy_settings": {"private_account": 0, "comment": 1, "duet": 0, "stitch": 3, "download": 0, "direct_message": 2},
+            },
+            "privacy_setting_restriction": {
+                "status_code": 0,
+                "privacy_restriction": {
+                    "account": {
+                        "allow_ai_remix": {"res_type": 9, "show_type": 2},
+                        "direct_message": {"res_type": 4, "show_type": 1, "desc": "DM restricted"},
+                    }
+                },
+            },
+            "notice_count": {"status_code": 0, "notice_count": []},
+            "notice_janus_multi": {"status_code": 0, "data": {"follow_request": None}},
+            "notice_skylight_v1": {"status_code": 0},
+            "notice_entrance_list_v1": {
+                "status_code": 0,
+                "entrance_cells": [
+                    {
+                        "entrance_id": 3,
+                        "unread_count": 7,
+                        "last_notice_create_time": 1796642768,
+                        "ui_info": {"title": "System notices", "content": "LIVE alert"},
+                    }
+                ],
+            },
+            "wallet_gateway_home_asset": {
+                "status_code": 0,
+                "data": {
+                    "assets": {
+                        "cash_assets": {"estimated_amount": {"amount": {"amount": "12.50", "currency_code": "EUR"}}},
+                        "virtual_assets": {"virtual_assets": [{"asset_type": 1, "balance": 150}, {"asset_type": 2, "balance": 25}]},
+                    }
+                },
+            },
+            "wallet_gateway_home_valuable": {"status_code": 0, "data": {}},
+            "wallet_gateway_top_notices": {"status_code": 0, "data": {"notices": []}},
+            "wallet_abs_status": {"status_code": 0, "data": {"is_abs_on": False, "is_eligible": False, "is_agreed": False}},
+        }
+        sdk.call_catalog = lambda ep, **_kw: ApiResponse(status_code=200, url="https://api.invalid", headers={}, body=b"{}", json_data=live_replies[ep])  # type: ignore[method-assign]
+        parsed = fetch_account_privacy_inbox(sdk)
+        self.assertTrue(parsed["available"])
+        self.assertEqual(parsed["privacy"]["comment_filter"], "friends")
+        self.assertEqual(parsed["privacy"]["direct_message_setting"], "friends")
+        self.assertEqual(parsed["privacy"]["restriction_count"], 1)
+        self.assertEqual(parsed["privacy"]["restrictions"][0]["key"], "direct_message")
+        self.assertEqual(parsed["inbox"]["unread_all"], 7)
+        self.assertEqual(parsed["inbox"]["entrances"][0]["name"], "System notices")
+        self.assertEqual(parsed["inbox"]["recent_notices"][0]["body"], "LIVE alert")
+        self.assertEqual(parsed["wallet"]["currency"], "EUR")
+        self.assertEqual(parsed["wallet"]["coin_balance"], 150)
+        self.assertEqual(parsed["wallet"]["diamonds_balance"], 25)
+        self.assertEqual(parsed["wallet"]["live_reward_cents"], 1250)
+        self.assertEqual(parsed["wallet"]["abs_status"], "ineligible")
+
+    def test_notice_janus_multi_and_privacy_inbox_resilience(self) -> None:
+        janus = get_api_spec("notice_janus_multi")
+        self.assertEqual(janus.default_params.get("webcast_language"), "en")
+        self.assertEqual(janus.default_params.get("webcast_locale"), "en")
+        self.assertEqual(janus.default_params.get("webcast_sdk_version"), "3560")
+        self.assertEqual(janus.default_params.get("webcast_client_version"), "36.5.4")
+        self.assertEqual(janus.default_params.get("Ecommercemsgexpversion"), "2")
+
+        sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        replies = {
+            "privacy_unified_config": {"status_code": 0, "configs": '{"private_account":1}'},
+            "privacy_user_settings_v2": {},
+            "privacy_setting_restriction": {
+                "status_code": 0,
+                "privacy_restriction": {
+                    "account": {
+                        "dm_str": {"show_type": "1", "res_type": 5, "desc": "Str flag"},
+                        "bool_val": {"show_type": True},
+                    }
+                },
+            },
+            "notice_count": {},
+            "notice_janus_multi": {},
+            "notice_skylight_v1": {},
+            "notice_entrance_list_v1": {},
+            "wallet_gateway_home_asset": {
+                "data": {"assets": {"cash_assets": {"estimated_amount": {"amount": {"amount": "4.20", "currency_code": "USD"}}}}}
+            },
+            "wallet_gateway_home_valuable": {"data": {"live_reward_usd": "N/A"}},
+            "wallet_gateway_top_notices": {},
+            "wallet_abs_status": {},
+        }
+        sdk.call_catalog = lambda ep, **_kw: ApiResponse(status_code=200, url="https://api.invalid", headers={}, body=b"{}", json_data=replies[ep])  # type: ignore[method-assign]
+        parsed = fetch_account_privacy_inbox(sdk)
+        self.assertTrue(parsed["privacy"]["private_account"])
+        self.assertEqual([r["key"] for r in parsed["privacy"]["restrictions"]], ["dm_str"])
+        self.assertEqual(parsed["wallet"]["live_reward_cents"], 420)
+
+        replies["privacy_unified_config"] = {"status_code": 0, "configs": "{bad"}
+        parsed_bad = fetch_account_privacy_inbox(sdk)
+        self.assertFalse(parsed_bad["privacy"]["private_account"])
 
 
 if __name__ == "__main__":

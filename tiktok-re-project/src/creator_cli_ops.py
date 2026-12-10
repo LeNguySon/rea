@@ -1199,6 +1199,21 @@ def _extract_restriction_items(raw: Any) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     if not isinstance(raw, dict):
         return items
+    priv_r = raw.get("privacy_restriction")
+    if isinstance(priv_r, dict):
+        for scope_key in ("account", "item"):
+            scoped = priv_r.get(scope_key)
+            if isinstance(scoped, dict):
+                for key, val in scoped.items():
+                    if not isinstance(val, dict):
+                        continue
+                    show_type = val.get("show_type")
+                    is_show_restricted = not isinstance(show_type, bool) and str(show_type).strip() == "1"
+                    if not is_show_restricted and not val.get("restricted"):
+                        continue
+                    res_type = val.get("res_type") if val.get("res_type") is not None else show_type
+                    label = str(val.get("desc") or val.get("reason") or key)
+                    items.append({"key": str(key), "label": label, "status": f"restricted:{res_type}"})
     candidates = (
         raw.get("restriction_info")
         or raw.get("restrictions")
@@ -1258,6 +1273,16 @@ def fetch_account_privacy_inbox(sdk: TikTokSDK) -> dict[str, Any]:
     priv_src: dict[str, Any] = {}
     for src_dict in (priv_uni, priv_v2):
         if isinstance(src_dict, dict):
+            raw_configs = src_dict.get("configs")
+            if isinstance(raw_configs, str) and raw_configs.strip():
+                try:
+                    parsed_cfg = json.loads(raw_configs)
+                except (TypeError, ValueError):
+                    parsed_cfg = None
+                if isinstance(parsed_cfg, dict):
+                    priv_src.update(parsed_cfg)
+            elif isinstance(raw_configs, dict):
+                priv_src.update(raw_configs)
             priv_src.update(src_dict)
             nested = src_dict.get("privacy_settings")
             if isinstance(nested, dict):
@@ -1276,19 +1301,40 @@ def fetch_account_privacy_inbox(sdk: TikTokSDK) -> dict[str, Any]:
     ent_raw = results["notice_entrance"][0]
 
     entrances: list[dict[str, Any]] = []
-    ent_list = ent_raw.get("entrance_list") or ent_raw.get("entrances") or (
-        ent_raw.get("data", {}).get("entrance_list") if isinstance(ent_raw.get("data"), dict) else []
+    cell_notices: list[dict[str, Any]] = []
+    ent_list = (
+        ent_raw.get("entrance_cells")
+        or ent_raw.get("entrance_list")
+        or ent_raw.get("entrances")
+        or (ent_raw.get("data", {}).get("entrance_list") if isinstance(ent_raw.get("data"), dict) else [])
     )
     if isinstance(ent_list, list):
         for e in ent_list[:12]:
             if isinstance(e, dict):
+                eid = str(e.get("entrance_id") or e.get("id") or e.get("key") or "")
+                ui_info = e.get("ui_info") if isinstance(e.get("ui_info"), dict) else {}
+                ename = str(ui_info.get("title") or e.get("name") or e.get("title") or e.get("key") or "Hộp thư")
+                eunread = int(e.get("unread_count") or e.get("count") or 0)
                 entrances.append(
                     {
-                        "id": str(e.get("entrance_id") or e.get("id") or e.get("key") or ""),
-                        "name": str(e.get("name") or e.get("title") or e.get("key") or "Hộp thư"),
-                        "unread_count": int(e.get("unread_count") or e.get("count") or 0),
+                        "id": eid,
+                        "name": ename,
+                        "unread_count": eunread,
                     }
                 )
+                body_txt = str(ui_info.get("content") or "").strip()
+                if body_txt:
+                    cell_notices.append(
+                        {
+                            "notice_id": f"cell_{eid or len(cell_notices)}",
+                            "kind": "inbox_cell",
+                            "title": ename,
+                            "body": body_txt,
+                            "aweme_id": "",
+                            "is_read": eunread == 0,
+                            "created_ts": int(e.get("last_notice_create_time") or 0),
+                        }
+                    )
 
     sky_items = sky_raw.get("skylight_items") or sky_raw.get("items") or sky_raw.get("data")
     skylight_count = len(sky_items) if isinstance(sky_items, list) else int(sky_raw.get("count") or 0)
@@ -1314,6 +1360,13 @@ def fetch_account_privacy_inbox(sdk: TikTokSDK) -> dict[str, Any]:
                         "created_ts": int(n.get("create_time") or n.get("created_at") or 0),
                     }
                 )
+    if not recent_notices and cell_notices:
+        recent_notices = cell_notices
+
+    unread_all = unread.unread_all
+    if unread_all == 0:
+        ent_sum = sum(int(e.get("unread_count") or 0) for e in entrances)
+        unread_all = ent_sum if ent_sum > 0 else TikTokAudioNotificationAndHealthSuite.parse_unread_notice_count(ent_raw).unread_all
 
     w_asset = results["wallet_asset"][0]
     w_val = results["wallet_valuable"][0]
@@ -1337,23 +1390,54 @@ def fetch_account_privacy_inbox(sdk: TikTokSDK) -> dict[str, Any]:
                     }
                 )
 
+    assets_obj = w_asset_data.get("assets") if isinstance(w_asset_data.get("assets"), dict) else {}
+    va_wrap = assets_obj.get("virtual_assets") if isinstance(assets_obj.get("virtual_assets"), dict) else {}
+    va_list = va_wrap.get("virtual_assets") if isinstance(va_wrap.get("virtual_assets"), list) else []
+    coin_va = 0
+    diamond_va = 0
+    for va in va_list:
+        if not isinstance(va, dict):
+            continue
+        atype = va.get("asset_type")
+        bal = int(va.get("balance") or 0)
+        if atype == 1:
+            coin_va = bal
+        elif atype == 2:
+            diamond_va = bal
+    cash_wrap = assets_obj.get("cash_assets") if isinstance(assets_obj.get("cash_assets"), dict) else {}
+    est_wrap = cash_wrap.get("estimated_amount") if isinstance(cash_wrap.get("estimated_amount"), dict) else {}
+    est_amt = est_wrap.get("amount") if isinstance(est_wrap.get("amount"), dict) else {}
+    cash_currency = str(est_amt.get("currency_code") or "")
+    try:
+        cash_amount = float(est_amt.get("amount") or 0.0)
+    except (TypeError, ValueError):
+        cash_amount = 0.0
+
     coin_bal = int(
         w_asset_data.get("coin_balance")
         or w_asset_data.get("coins")
         or (w_asset_data.get("wallet") or {}).get("coins", 0)
-        or 0
+        or coin_va
     )
     diamond_bal = int(
         w_asset_data.get("diamond_balance")
         or w_asset_data.get("diamonds")
         or (w_asset_data.get("wallet") or {}).get("diamonds", 0)
-        or 0
+        or diamond_va
     )
-    live_cents = int(
-        round(float(w_val_data.get("live_reward_usd") or w_val_data.get("available_amount") or 0.0) * 100)
+    try:
+        val_usd = float(w_val_data.get("live_reward_usd") or w_val_data.get("available_amount") or 0.0)
+    except (TypeError, ValueError):
+        val_usd = 0.0
+    live_cents = int(round((val_usd if val_usd else cash_amount) * 100))
+    is_abs_on = bool(w_abs_data.get("is_abs_on"))
+    is_eligible = bool(w_abs_data.get("is_eligible") or w_abs_data.get("is_abs_user") or w_abs_data.get("eligible") or w_abs_data.get("enable"))
+    abs_elig = is_eligible or is_abs_on
+    abs_status = str(
+        w_abs_data.get("abs_status")
+        or w_abs_data.get("status")
+        or ("active" if is_abs_on else ("eligible" if is_eligible else ("ineligible" if "is_eligible" in w_abs_data else "")))
     )
-    abs_elig = bool(w_abs_data.get("is_abs_user") or w_abs_data.get("eligible") or w_abs_data.get("enable"))
-    abs_status = str(w_abs_data.get("abs_status") or w_abs_data.get("status") or ("ready" if abs_elig else ""))
     wallet_ok = not bool(results["wallet_asset"][1] and results["wallet_valuable"][1] and results["wallet_abs"][1])
 
     return {
@@ -1370,7 +1454,7 @@ def fetch_account_privacy_inbox(sdk: TikTokSDK) -> dict[str, Any]:
             "restrictions": restrictions,
         },
         "inbox": {
-            "unread_all": unread.unread_all,
+            "unread_all": unread_all,
             "unread_likes": unread.unread_digg or int(nc_raw.get("like_count") or 0),
             "unread_comments": unread.unread_comment,
             "unread_mentions": unread.unread_mention,
@@ -1382,7 +1466,7 @@ def fetch_account_privacy_inbox(sdk: TikTokSDK) -> dict[str, Any]:
         },
         "wallet": {
             "available": wallet_ok,
-            "currency": str(w_asset_data.get("currency") or w_abs_data.get("currency") or "USD"),
+            "currency": str(w_asset_data.get("currency") or cash_currency or w_abs_data.get("currency") or "USD"),
             "coin_balance": coin_bal,
             "diamonds_balance": diamond_bal,
             "live_reward_cents": live_cents,

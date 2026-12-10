@@ -1619,7 +1619,10 @@ class TTNetInterceptorPipeline:
         stages.append(cls.STAGE_NAMES[2])
 
         # Stage 4: SsInterceptor Post-Encryption X-SS-STUB & Cookie Jar / Monotonic ttreq Binding
-        stub = compute_x_ss_stub(final_body) if final_body else ""
+        has_post_body_contract = method.upper() == "POST" and (
+            raw_body is not None or json_body is not None or form is not None or sensitive_form_fields is not None
+        )
+        stub = compute_x_ss_stub(final_body) if (final_body or has_post_body_contract) else ""
         cookie_hdr = cookie_jar.compile_cookie_header(
             url,
             extra_cookies=extra_cookies,

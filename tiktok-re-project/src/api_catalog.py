@@ -62,7 +62,7 @@ HOST_PASSPORT_VA: Final[str] = "https://api-va.tiktokv.com"
 HOST_LOG_VA: Final[str] = "https://log-va.tiktokv.com"
 HOST_LOG_USEAST2A: Final[str] = "https://log16-normal-c-useast2a.tiktokv.com"
 HOST_LOG_EU_CLOVER_NO1A: Final[str] = "https://log16-normal-no1a.tiktokv.eu"
-HOST_WEBCAST_USEAST1A: Final[str] = "https://webcast-normal-c-useast1a.tiktokv.com"
+HOST_WEBCAST_USEAST1A: Final[str] = "https://webcast16-normal-c-useast1a.tiktokv.com"
 HOST_WEBCAST_EU_NO1A: Final[str] = "https://webcast16-normal-no1a.tiktokv.eu"
 HOST_WEBCAST_APAC_ALISG: Final[str] = "https://webcast16-normal-c-alisg.tiktokv.com"
 HOST_WEBCAST_WEB: Final[str] = "https://webcast.tiktok.com"
@@ -90,6 +90,7 @@ _US_ENCLAVE_IDCS: Final[frozenset[str]] = frozenset({
 })
 _US_EAST2_IDCS: Final[frozenset[str]] = frozenset({"useast2a", "useast2b"})
 _EU_IDCS: Final[frozenset[str]] = frozenset({"no1a", "ie", "eu", "alieu"})
+_EU_WEBCAST_MIGRATED_IDCS: Final[frozenset[str]] = frozenset({"useast2b", "useastred", "us-eastred"})
 _APAC_IDCS: Final[frozenset[str]] = frozenset({"alisg", "sg", "my", "my2"})
 
 
@@ -116,7 +117,7 @@ def resolve_regional_host(region: str = "US", store_idc: str = "", host_type: st
             return HOST_SEARCH_APAC_ALISG
         return HOST_SEARCH_AMER_USEAST1A
     if ht == "webcast":
-        if idc in _EU_IDCS or (not idc and reg in _EMEA_COUNTRIES):
+        if idc in _EU_IDCS or (reg in _EMEA_COUNTRIES and (not idc or idc in _EU_WEBCAST_MIGRATED_IDCS)):
             return HOST_WEBCAST_EU_NO1A
         if idc in _APAC_IDCS or (not idc and reg in _APAC_COUNTRIES):
             return HOST_WEBCAST_APAC_ALISG
@@ -781,15 +782,52 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("commerce_music_choices", "music", "GET", Endpoints.COMMERCE_MUSIC_CHOICES, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20"}, dex_sources=("classes18.dex",), description="List commercial royalty-free music tracks"),
         ApiEndpointSpec("notice_count", "notification", "GET", Endpoints.NOTICE_COUNT, "api", None, False, True, False, 1, default_params={"notice_group_type": "0"}, dex_sources=("classes6.dex", "classes12.dex"), description="Fetch unread notification counts across categories"),
         ApiEndpointSpec("notice_multi", "notification", "GET", Endpoints.NOTICE_MULTI, "api", None, False, True, False, 1, default_params={"count": "20", "max_time": "0", "min_time": "0"}, dex_sources=("classes18.dex",), description="Fetch multi-category activity notifications"),
-        ApiEndpointSpec("notice_janus_multi", "social", "GET", Endpoints.NOTICE_JANUS_MULTI, "api", None, False, True, False, 1, default_params={"live_entrance": "5", "req_from": "tiktok_message", "is_draw": "0", "content_type": "3", "channel_id": "81", "count": "0", "scenario": "2", "has_shown_following_popup": "false", "clean_count_type": "1", "disable_live": "1"}, description="Fetch inbox multi-stream notice summary (real phone Janus route)"),
-        ApiEndpointSpec("notice_skylight_v1", "social", "GET", Endpoints.NOTICE_SKYLIGHT_V1, "api", None, False, True, False, 1, description="Fetch inbox active skylight / top notices strip"),
-        ApiEndpointSpec("notice_entrance_list_v1", "social", "GET", Endpoints.NOTICE_ENTRANCE_LIST_V1, "api", None, False, True, False, 1, default_params={"scenario": "1", "need_mark_read": "false", "need_latest_notice_time": "false", "need_latest_unread_notice_time": "false"}, description="Fetch inbox notification entrance buckets & unread counts"),
+        ApiEndpointSpec("notice_janus_multi", "social", "GET", Endpoints.NOTICE_JANUS_MULTI, "api", None, False, True, False, 1, default_params={"live_entrance": "5", "req_from": "tiktok_message", "is_draw": "0", "content_type": "3", "channel_id": "81", "count": "0", "scenario": "2", "has_shown_following_popup": "false", "clean_count_type": "1", "disable_live": "1", "webcast_language": "en", "webcast_locale": "en", "webcast_sdk_version": "3560", "webcast_client_version": "36.5.4", "Ecommercemsgexpversion": "2"}, description="Fetch inbox multi-stream notice summary (real phone Janus route)"),
+        ApiEndpointSpec(
+            "notice_skylight_v1",
+            "social",
+            "GET",
+            Endpoints.NOTICE_SKYLIGHT_V1,
+            "api",
+            None,
+            False,
+            True,
+            False,
+            1,
+            default_params={
+                "group": '{"group":10000,"count":2147483647}',
+                "experiment_params": '[{"key":"inbox_skylight_friends_list_strategy","value":"0"},{"key":"creation_inbox_topcell_on_this_day_entrance","value":"0"},{"key":"creation_inbox_topcell_on_this_day_quit","value":"0"},{"key":"alias_consumption_switch","value":"1"}]',
+                "biz_params": r'[{"parameter":"{\"webcast_language\":\"en\",\"webcast_locale\":\"en\",\"webcast_sdk_version\":\"3560\",\"webcast_client_version\":\"36.5.4\",\"live_entrance\":\"5\",\"req_from\":\"tiktok_message\",\"is_draw\":\"0\",\"content_type\":\"3\",\"channel_id\":\"81\",\"scenario\":\"2\",\"has_shown_following_popup\":\"false\"}","biz_type":3},{"parameter":"[{\"key\":\"on_this_day_support_recall_multiple_post\",\"value\":\"0\"},{\"key\":\"on_this_day_support_recall_story\",\"value\":\"0\"},{\"key\":\"on_this_day_retain_skylight_after_publish\",\"value\":\"0\"}]","biz_type":4},{"parameter":"{\"celebration_material_ready\":[],\"celebration_exit\":[],\"celebration_today\":[],\"celebration_material_number\":{}}","biz_type":7}]',
+            },
+            description="Fetch inbox active skylight / top notices strip",
+        ),
+        ApiEndpointSpec(
+            "notice_entrance_list_v1",
+            "social",
+            "GET",
+            Endpoints.NOTICE_ENTRANCE_LIST_V1,
+            "api",
+            None,
+            False,
+            True,
+            False,
+            1,
+            default_params={
+                "experiment_params": '[{"key":"nickname_instead_of_username","value":"2"},{"key":"activity_flush_strategy","value":"0"},{"key":"activity_sort_strategy","value":"0"},{"key":"inbox_activity_load_optimize_strategy","value":"0"},{"key":"use_rec_notice_follow_page","value":"0"},{"key":"creator_inbox_experiment","value":"0"},{"key":"enable_tako_entrance","value":"0"},{"key":"tiktok_ai_creator_assistant_entrance","value":"0"},{"key":"inbox_style_opt","value":"0"},{"key":"remind_users_dm_permission_receiver_v4","value":"0"},{"key":"tt_im_resend_failed_msg_permission_change","value":"0"},{"key":"inbox_creator_notification_entrance_style","value":"0"},{"key":"enable_inbox_activity_classification","value":"0"},{"key":"enable_activity_priority","value":"0"},{"key":"alias_consumption_switch","value":"1"},{"key":"inbox_system_notification_message_box","value":"2"},{"key":"inbox_system_notification_unread_flag","value":"3"},{"key":"new_followers_preload","value":"1"},{"key":"tt_merge_follow_request_into_new_follower","value":"1"},{"key":"inbox_new_follow_ordering_enable","value":"0"},{"key":"inbox_redesign_type","value":"1"},{"key":"inbox_redesign_v1_adjustment_type","value":"7"},{"key":"inbox_redesign_optimize_phase_3","value":"0"},{"key":"inbox_tts_entrance_v3","value":"2"},{"key":"system_notice_unsubscribe_experiment","value":"1"}]',
+                "additional_group_list": '[{"ab_settings":{},"count":1,"cursor":"","first_read_time_in_session":0,"first_read_time_in_session_for_friend":0,"group":210,"is_mark_read":0,"max_time":0,"min_time":0}]',
+                "scenario": "1",
+                "need_mark_read": "false",
+                "need_latest_notice_time": "false",
+                "need_latest_unread_notice_time": "false",
+            },
+            description="Fetch inbox notification entrance buckets & unread counts",
+        ),
         ApiEndpointSpec("notice_list", "notification", "GET", Endpoints.NOTICE_LIST, "api", None, False, True, False, 1, default_params={"count": "20", "max_time": "0"}, description="Fetch notification inbox list"),
         ApiEndpointSpec("notice_delete", "notification", "POST", Endpoints.NOTICE_DELETE, "api", _FORM_CT, False, True, True, 2, dex_sources=("classes18.dex",), description="Delete a notification entry"),
-        ApiEndpointSpec("privacy_unified_config", "account", "GET", Endpoints.PRIVACY_UNIFIED_CONFIG, "api", None, False, True, True, 2, description="Fetch unified account privacy configuration"),
-        ApiEndpointSpec("privacy_user_settings_v2", "account", "GET", Endpoints.PRIVACY_USER_SETTINGS_V2, "api", None, False, True, True, 2, description="Fetch account privacy settings v2 (comment/duet/stitch/download/DM)"),
-        ApiEndpointSpec("privacy_setting_restriction", "account", "GET", Endpoints.PRIVACY_SETTING_RESTRICTION, "api", None, False, True, True, 2, description="Fetch account-level privacy restrictions"),
-        ApiEndpointSpec("privacy_item_restriction", "video_manage", "GET", Endpoints.PRIVACY_ITEM_RESTRICTION, "api", None, False, True, True, 2, description="Fetch per-video privacy and feature restrictions"),
+        ApiEndpointSpec("privacy_unified_config", "account", "GET", Endpoints.PRIVACY_UNIFIED_CONFIG, "api", None, False, True, False, 2, description="Fetch unified account privacy configuration"),
+        ApiEndpointSpec("privacy_user_settings_v2", "account", "GET", Endpoints.PRIVACY_USER_SETTINGS_V2, "api", None, False, True, False, 2, description="Fetch account privacy settings v2 (comment/duet/stitch/download/DM)"),
+        ApiEndpointSpec("privacy_setting_restriction", "account", "GET", Endpoints.PRIVACY_SETTING_RESTRICTION, "api", None, False, True, False, 2, description="Fetch account-level privacy restrictions"),
+        ApiEndpointSpec("privacy_item_restriction", "video_manage", "GET", Endpoints.PRIVACY_ITEM_RESTRICTION, "api", None, False, True, False, 2, description="Fetch per-video privacy and feature restrictions"),
 
         # --- 8. Live Streaming (Webcast) ---
         ApiEndpointSpec("live_enter_room", "live", "POST", Endpoints.WEBCAST_ROOM_ENTER, "webcast", _FORM_CT, False, True, False, 2, default_payload={"pack_level": "4"}, dex_sources=("classes4.dex", "classes6.dex", "classes12.dex"), description="Enter a TikTok Live streaming room"),
@@ -901,9 +939,9 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("mobile_wallet_total_balance", "creator", "GET", Endpoints.WEBCAST_WALLET_TOTAL_BALANCE, "webcast", None, False, True, False, 2, default_params={"webcast_sdk_version": "3560", "es_version": "3"}, description="Native mobile Webcast total wallet balance"),
         ApiEndpointSpec("mobile_studio_platform_page", "creator", "GET", Endpoints.STUDIO_PLATFORM_PAGE, "api", None, False, True, False, 2, default_params={"has_studio_installed": "false", "ui_schema_version": "v1", "scene": "1"}, description="Native mobile TikTok Studio platform page"),
         ApiEndpointSpec("mobile_webcast_violation_multi_status", "creator", "GET", Endpoints.WEBCAST_VIOLATION_MULTI_STATUS, "webcast", None, False, True, False, 2, default_params={"webcast_sdk_version": "3560", "es_version": "3"}, description="Native mobile Webcast violation multi-status"),
-        ApiEndpointSpec("wallet_gateway_home_asset", "monetization", "POST", Endpoints.WALLET_GATEWAY_HOME_ASSET, "webcast", _JSON_CT, False, True, False, 2, default_params={"request_tag_from": "h5"}, description="Mobile wallet gateway home page asset balances (coins/diamonds)"),
-        ApiEndpointSpec("wallet_gateway_home_valuable", "monetization", "POST", Endpoints.WALLET_GATEWAY_HOME_VALUABLE, "webcast", _JSON_CT, False, True, False, 2, default_params={"request_tag_from": "h5"}, description="Mobile wallet gateway valuable instruments & reward summary"),
-        ApiEndpointSpec("wallet_gateway_top_notices", "monetization", "GET", Endpoints.WALLET_GATEWAY_TOP_NOTICES, "webcast", None, False, True, False, 2, default_params={"request_tag_from": "h5", "view_name": "wallet_home"}, description="Mobile wallet gateway top banner notices"),
+        ApiEndpointSpec("wallet_gateway_home_asset", "monetization", "POST", Endpoints.WALLET_GATEWAY_HOME_ASSET, "webcast", _FORM_CT, False, True, False, 2, default_params={"request_tag_from": "h5"}, description="Mobile wallet gateway home page asset balances (coins/diamonds)"),
+        ApiEndpointSpec("wallet_gateway_home_valuable", "monetization", "POST", Endpoints.WALLET_GATEWAY_HOME_VALUABLE, "webcast", _FORM_CT, False, True, False, 2, default_params={"request_tag_from": "h5"}, description="Mobile wallet gateway valuable instruments & reward summary"),
+        ApiEndpointSpec("wallet_gateway_top_notices", "monetization", "GET", Endpoints.WALLET_GATEWAY_TOP_NOTICES, "webcast", None, False, True, False, 2, default_params={"request_tag_from": "h5", "view_name": "balance"}, description="Mobile wallet gateway top banner notices"),
         ApiEndpointSpec("wallet_abs_status", "monetization", "GET", Endpoints.WALLET_ABS_STATUS, "webcast", None, False, True, False, 2, default_params={"iap_currency": "USD", "request_tag_from": "h5"}, description="Mobile wallet Apple/Android Billing Service eligibility status"),
     ]
     catalog: dict[str, ApiEndpointSpec] = {}
@@ -978,28 +1016,34 @@ CRONET_CANONICAL_HEADER_ORDER: Final[tuple[str, ...]] = (
     "x-ttnet-bypass-to",
     "x-metasec-content-type",
     "x-tt-pba-enable",
-    "sdk-version",
-    "x-tt-dm-status",
-    "x-tt-token",
-    "x-ss-req-ticket",
-    "x-bd-client-key",
-    "x-bd-kmsv",
-    "passport-sdk-version",
-    "x-tt-passport-csrf-token",
-    "x-metasec-event-source",
-    "x-metasec-pns-event-id",
-    "x-vc-bdturing-sdk-version",
-    "x-vc-bdturing-verify-ticket",
-    "tt-ticket-guard-version",
-    "tt-ticket-guard-iteration-version",
     "tt-ticket-guard-public-key",
+    "x-metasec-spark-event-id",
+    "x-metasec-event-source",
+    "tt-ticket-guard-iteration-version",
+    "x-bd-kmsv",
+    "x-ss-req-ticket",
+    "tt-ticket-guard-version",
+    "x-metasec-hybrid-origin-url",
+    "x-bd-client-key",
+    "x-metasec-network-zone",
+    "passport-sdk-settings",
+    "passport-sdk-sign",
+    "sdk-version",
     "tt-ticket-guard-server-data",
     "tt-ticket-guard-client-data",
     "tt-device-guard-version",
     "tt-device-guard-iteration-version",
     "tt-device-guard-client-data",
+    "x-tt-dm-status",
+    "x-tt-token",
+    "x-tt-passport-csrf-token",
+    "passport-sdk-version",
+    "x-metasec-pns-event-id",
+    "x-vc-bdturing-sdk-version",
+    "x-vc-bdturing-verify-ticket",
     "content-type",
     "x-ss-stub",
+    "content-encoding",
     "x-bd-content-encoding",
     "x-tt-store-region",
     "x-tt-store-region-src",
