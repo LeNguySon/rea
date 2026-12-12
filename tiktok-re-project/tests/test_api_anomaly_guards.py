@@ -426,6 +426,89 @@ class TestApiAnomalyGuards(unittest.TestCase):
         self.assertTrue(req_gen["url"].startswith("https://search32-normal-no1a.tiktokv.eu/aweme/v1/general/search/single/"))
         self.assertTrue(req_vid["url"].startswith("https://search32-normal-no1a.tiktokv.eu/aweme/v1/search/item/"))
 
+    def test_all_non_web_catalog_endpoints_never_invoke_web_bogus_or_leak_xbogus(self) -> None:
+        import importlib.util
+        import os
+        import sys
+        from unittest.mock import patch
+
+        cloud_spec = importlib.util.spec_from_file_location(
+            "src._test_signer_cloud_guard",
+            Path(__file__).resolve().parents[1] / "cloud_thin_overrides" / "signer_cloud.py",
+        )
+        assert cloud_spec is not None and cloud_spec.loader is not None
+        cloud_signer = importlib.util.module_from_spec(cloud_spec)
+        sys.modules["src._test_signer_cloud_guard"] = cloud_signer
+        try:
+            cloud_spec.loader.exec_module(cloud_signer)
+            with patch("src.signer.compute_x_bogus", cloud_signer.compute_x_bogus), patch(
+                "src.signer.generate_acrawler_signature", cloud_signer.generate_acrawler_signature
+            ), patch(
+                "src.signer.frame_sign",
+                return_value={"x-ms-signinfo": "s", "x-ms-signvalue": "v", "x-ms-lid": "l"},
+            ):
+                sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+                sdk.web_signer = cloud_signer.TikTokWebSigner()  # type: ignore[assignment]
+                for spec in TIKTOK_API_CATALOG.values():
+                    if spec.host_type in ("web", "webcast_web"):
+                        continue
+                    req = sdk.prepare_catalog_request(spec.name)
+                    lower_hdrs = {k.lower(): v for k, v in req["headers"].items()}
+                    self.assertNotIn("web_bogus_sign", req.get("applied_enrichers", ()), spec.name)
+                    self.assertNotIn("X-Bogus=", req["url"], spec.name)
+                    self.assertNotIn("_signature=", req["url"], spec.name)
+                    self.assertNotIn("x-bogus", lower_hdrs, spec.name)
+                    self.assertNotIn("x-secsdk-csrf-token", lower_hdrs, spec.name)
+
+                with patch.dict(os.environ, {"TIKTOK_REMOTE_SIGN_ONLY": "1"}, clear=False):
+                    from src.creator_cli_ops import (
+                        build_full_creator_stats,
+                        fetch_account_privacy_inbox,
+                        fetch_remote_creator_videos,
+                    )
+                    from src.protocols import ApiResponse
+
+                    called_urls: list[str] = []
+
+                    def _fake_http(req: dict) -> ApiResponse:
+                        url = str(req.get("url") or "")
+                        called_urls.append(url)
+                        return ApiResponse(
+                            status_code=200,
+                            url=url,
+                            headers={"content-type": "application/json"},
+                            body=b"{}",
+                            json_data={
+                                "status_code": 0,
+                                "user": {"follower_count": 12, "aweme_count": 3, "total_favorited": 45, "unique_id": "ok_mob"},
+                                "aweme_list": [{"aweme_id": "77001", "desc": "hi", "statistics": {"play_count": 99}, "video": {"duration": 5000}}],
+                                "privacy_settings": {"is_private_account": 0},
+                            },
+                        )
+
+                    with patch.object(
+                        sdk.signer,
+                        "sign",
+                        return_value={"X-Argus": "a", "X-Ladon": "l", "X-Gorgon": "g", "X-Khronos": "1"},
+                    ), patch(
+                        "src.remote_mobile_signer.REMOTE_MOBILE_SIGNER.sign_http",
+                        return_value={"X-Argus": "a", "X-Ladon": "l", "X-Gorgon": "g", "X-Khronos": "1"},
+                    ), patch.object(sdk.client, "execute", side_effect=_fake_http):
+                        stats = build_full_creator_stats(sdk, account_id="12")
+                        vids = fetch_remote_creator_videos(sdk)
+                        inbox = fetch_account_privacy_inbox(sdk)
+
+                    self.assertTrue(stats["analytics"]["available"], stats)
+                    self.assertEqual(stats["analytics"]["followers"], 12)
+                    self.assertTrue(vids["available"], vids)
+                    self.assertTrue(inbox["available"], inbox)
+                    self.assertTrue(any("/tiktok/v1/analytics/insights/" in u for u in called_urls))
+                    self.assertTrue(any("/tiktok/v1/creator/m10n_center/" in u for u in called_urls))
+                    self.assertTrue(any("/api/moderation/penalties" in u for u in called_urls))
+                    self.assertFalse(any("X-Bogus=" in u or "_signature=" in u for u in called_urls))
+        finally:
+            sys.modules.pop("src._test_signer_cloud_guard", None)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2243,6 +2243,7 @@ def generate_totp_code(
 class DualCredentialMode(str, Enum):
     TOTP_2FA = "totp_2fa"
     HOTMAIL_OTP = "hotmail_otp"
+    PASSWORD_ONLY = "password_only"
 
 
 @dataclass(frozen=True, slots=True)
@@ -2324,13 +2325,16 @@ def parse_dual_login_credential(
     *,
     hotmail_accounts_map: dict[str, str | dict[str, str]] | None = None,
     hotmail_accounts_file: str | None = None,
+    allow_passwordless_otp: bool = False,
 ) -> ParsedLoginCredential:
-    """Parse an account credential line in either of the 2 supported formats:
+    """Parse an account credential line in supported formats:
 
-    1. `user|pass|2fa`:
+    1. `user|pass` (password-only, no 2FA/OTP):
+       - `user|pass` or `user|pass|`
+    2. `user|pass|2fa`:
        - `user|pass|JBSWY3DPEHPK3PXP` (Base32 TOTP secret or 6-digit code)
        - `user|pass|JBSWY3DPEHPK3PXP|extra...`
-    2. `user|pass|hotmail` (with OAuth2 fields for `D:\\otpHotmail` auto-OTP):
+    3. `user|pass|hotmail` (with OAuth2 fields for `D:\\otpHotmail` auto-OTP):
        - 6+ fields: `user|pass|hotmail_email|hotmail_pass|refresh_token|client_id[|...]`
        - 5 fields (separate user & email): `user|pass|hotmail_email|refresh_token|client_id`
        - 5 fields (user is hotmail_email): `hotmail_email|tiktok_pass|hotmail_pass|refresh_token|client_id`
@@ -2344,9 +2348,9 @@ def parse_dual_login_credential(
         raise ValueError("Credential line must be a non-empty string")
 
     parts = [p.strip() for p in raw_line.strip().lstrip("\ufeff").split("|")]
-    if len(parts) < 3:
+    if len(parts) < 2:
         raise ValueError(
-            f"Expected at least 3 pipe-separated fields ('user|pass|2fa' or 'user|pass|hotmail...'), got {len(parts)}"
+            f"Expected at least 2 pipe-separated fields ('user|pass' or 'user|pass|2fa/hotmail...'), got {len(parts)}"
         )
 
     # Optional external Hotmail OAuth2 lookup registry (email.lower() -> (mail_pass, refresh_token, client_id))
@@ -2375,8 +2379,33 @@ def parse_dual_login_credential(
             if len(sub) >= 4 and _EMAIL_ADDR_RE.fullmatch(sub[0]):
                 registry[sub[0].lower()] = (sub[1], sub[2], sub[3])
 
-    f0, f1, f2 = parts[0], parts[1].replace(r"\#", "#"), parts[2]
-    if not f0 or not f1 or not f2:
+    f0 = parts[0]
+    f1 = parts[1].replace(r"\#", "#")
+    f2 = parts[2] if len(parts) >= 3 else ""
+    if not f0:
+        raise ValueError("Username/email field cannot be empty")
+    if not f2:
+        if not f1:
+            raise ValueError("Password cannot be empty for password-only login")
+        extras = tuple(parts[3:]) if len(parts) > 3 else ()
+        rec_mail, emb_cookies, inf_idc, inf_cc = _extract_trailing_credential_metadata(extras)
+        return ParsedLoginCredential(
+            login_mode=DualCredentialMode.PASSWORD_ONLY,
+            username=f0,
+            password=f1,
+            recovery_email=rec_mail,
+            embedded_cookie_header=emb_cookies,
+            inferred_store_idc=inf_idc,
+            inferred_country_code=inf_cc,
+            extra_fields=extras,
+        )
+    is_oauth_hotmail_line = (
+        len(parts) >= 6
+        and _EMAIL_ADDR_RE.fullmatch(f2)
+        and bool(parts[4].strip())
+        and bool(parts[5].strip())
+    )
+    if not f1 and not (allow_passwordless_otp and is_oauth_hotmail_line):
         raise ValueError("Primary credential fields (user, pass, 2fa/hotmail) cannot be empty")
 
     # Check if 6+ fields: user|pass|hotmail_email|hotmail_pass|refresh_token|client_id
@@ -2765,6 +2794,7 @@ class DualFormatLoginResult:
     error_code: int = 0
     error_message: str = ""
     mobile_cookies: dict[str, str] = field(default_factory=dict)
+    mobile_cookie_header: str = ""
     harvested_flags: dict[str, Any] = field(default_factory=dict)
     flow_steps: dict[str, Any] = field(default_factory=dict)
 
@@ -2825,6 +2855,13 @@ class TikTokCredentialLoginOrchestrator:
             cred.password,
             ts=base_ts,
         )
+
+        if cred.login_mode == DualCredentialMode.PASSWORD_ONLY:
+            return {
+                "login_mode": cred.login_mode.value,
+                "username": cred.username,
+                "1_password_login_request": step1_pwd_req,
+            }
 
         if cred.login_mode == DualCredentialMode.TOTP_2FA:
             totp_code = generate_totp_code(cred.totp_secret, timestamp=base_ts)
@@ -2945,6 +2982,9 @@ class TikTokCredentialLoginOrchestrator:
 
         inner = auth_res.raw_response.get("data") if isinstance(auth_res.raw_response.get("data"), dict) else {}
         final_cookies = elev.mobile_cookies or cookies
+        final_cookie_header = elev.mobile_cookie_header or "; ".join(
+            f"{k}={v}" for k, v in final_cookies.items() if k and v
+        )
         flags: dict[str, Any] = {
             "x_bd_client_key": self.sdk._bd_client_key,
             "x_bd_kmsv": self.sdk._bd_kmsv,
@@ -2988,6 +3028,7 @@ class TikTokCredentialLoginOrchestrator:
             is_mobile_ready=True,
             persisted_in_store=elev.persisted_in_store,
             mobile_cookies=final_cookies,
+            mobile_cookie_header=final_cookie_header,
             harvested_flags=flags,
             flow_steps=steps,
         )
@@ -3025,7 +3066,11 @@ class TikTokCredentialLoginOrchestrator:
                 flow_steps=steps,
             )
 
-        totp_code = generate_totp_code(cred.totp_secret, timestamp=ts)
+        totp_code = (
+            generate_totp_code(cred.totp_secret, timestamp=ts)
+            if cred.login_mode == DualCredentialMode.TOTP_2FA
+            else ""
+        )
         if pwd_res.success and pwd_res.session_id and not self._needs_2fa_or_otp_verification(pwd_res):
             return self._finalize_mobile_elevation(
                 pwd_res,
@@ -3034,6 +3079,22 @@ class TikTokCredentialLoginOrchestrator:
                 otp_code_used=totp_code,
                 elevate_network=elevate_network,
                 issue_api_key=issue_api_key,
+                flow_steps=steps,
+            )
+
+        if cred.login_mode != DualCredentialMode.TOTP_2FA:
+            is_two_fa = self._needs_2fa_or_otp_verification(pwd_res)
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed="2fa_required_no_secret" if is_two_fa else "password_login_failed",
+                error_code=pwd_res.error_code,
+                error_message=pwd_res.error_message
+                or (
+                    "Account requires 2FA/OTP verification but no 2FA secret or Hotmail credentials were provided"
+                    if is_two_fa
+                    else "Password login failed"
+                ),
                 flow_steps=steps,
             )
 
@@ -3400,7 +3461,7 @@ class TikTokCredentialLoginOrchestrator:
         if send_applog_warmup and self.sdk.device_id:
             self.sdk.send_browsing_precondition()
 
-        if cred.login_mode == DualCredentialMode.TOTP_2FA:
+        if cred.login_mode in (DualCredentialMode.TOTP_2FA, DualCredentialMode.PASSWORD_ONLY):
             return self._execute_totp_2fa_flow(
                 cred,
                 bdturing_verify_ticket=bdturing_verify_ticket,
@@ -3600,10 +3661,10 @@ class TikTokCredentialLoginOrchestrator:
                 cred, proxy_url=proxy_url, elevate_network=elevate_network
             )
 
-        if err_code in {1015, 1027, 1028, 1052, 2046} or (
-            cred.login_mode == DualCredentialMode.TOTP_2FA
-            and (inner.get("verify_ticket") or inner.get("not_login_ticket"))
-        ):
+        if (
+            err_code in {1015, 1027, 1028, 1052, 2046}
+            or (inner.get("verify_ticket") or inner.get("not_login_ticket"))
+        ) and cred.login_mode == DualCredentialMode.TOTP_2FA and cred.totp_secret:
             v_ticket = str(inner.get("verify_ticket") or inner.get("not_login_ticket") or "")
             p_ticket = str(inner.get("passport_ticket") or "")
             totp_code = generate_totp_code(cred.totp_secret, timestamp=eff_ts)

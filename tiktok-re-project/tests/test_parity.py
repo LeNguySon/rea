@@ -1442,6 +1442,88 @@ class TikTokParityTests(unittest.TestCase):
             self.assertEqual(res.session_id, "web_tls_sess_123")
             self.assertTrue(any("/passport/web/user/login/" in u for u in seen_urls))
 
+    def test_password_only_credential_and_early_validation_before_network(self) -> None:
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from src import ApiResponse, DualCredentialMode, parse_dual_login_credential
+        from src.sdk import run_cli_entrypoint
+
+        cred_two = parse_dual_login_credential("only_user|OnlyPass!1")
+        self.assertEqual(cred_two.login_mode, DualCredentialMode.PASSWORD_ONLY)
+        self.assertEqual(cred_two.username, "only_user")
+        self.assertEqual(cred_two.password, "OnlyPass!1")
+
+        cred_otp_nopw = parse_dual_login_credential(
+            "otp_only_u||otp_box@hotmail.com|MailPw!1|M.C5_rtok|9e5f94bc-e8a4-4e73-b8be-63364c29d753",
+            allow_passwordless_otp=True,
+        )
+        self.assertEqual(cred_otp_nopw.login_mode, DualCredentialMode.HOTMAIL_OTP)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cred_file = Path(tmp) / "bad_2fa.txt"
+            cred_file.write_text("bad_u|pw|a", encoding="utf-8")
+            db_path = Path(tmp) / "store.sqlite"
+            buf = io.StringIO()
+            with patch("src.sdk.TikTokSDK.from_store", side_effect=AssertionError("must not hit network/register before validating credential")):
+                with redirect_stdout(buf):
+                    rc = run_cli_entrypoint([
+                        "--db",
+                        str(db_path),
+                        "login-account",
+                        "--credential-file",
+                        str(cred_file),
+                        "--live",
+                    ])
+            self.assertEqual(rc, 1)
+            payload = json.loads(buf.getvalue())
+            self.assertFalse(payload["success"])
+            self.assertIn("Invalid Base32 TOTP 2FA secret key", payload["error_message"])
+
+            store = DeviceStore(db_path)
+            prof = generate_realistic_device(region="US", template_index=0)
+            sdk = TikTokSDK(profile=prof, store=store, use_unidbg=True)
+            raw_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+            def _mock_pwd_only_exec(req: dict[str, object]) -> ApiResponse:
+                url = str(req["url"])
+                if "/passport/user/login/" in url:
+                    body_d = {
+                        "message": "success",
+                        "data": {
+                            "user_id": "7700112233445566",
+                            "sec_user_id": "MS4wLjABAAAA_pwd_only",
+                            "screen_name": "only_user",
+                            "session_key": raw_hex,
+                        },
+                    }
+                    return ApiResponse(
+                        status_code=200,
+                        url=url,
+                        headers={
+                            "content-type": "application/json",
+                            "set-cookie": f"sessionid={raw_hex}; sid_tt={raw_hex}; store-idc=useast2a",
+                            "x-tt-token": "0300_pwd_only_xtt",
+                        },
+                        body=json.dumps(body_d).encode(),
+                        json_data=body_d,
+                    )
+                if "/passport/token/beat/v2/" in url:
+                    body_d = {"message": "success", "data": {"token": "0300_pwd_only_xtt"}}
+                    return ApiResponse(status_code=200, url=url, headers={"x-tt-token": "0300_pwd_only_xtt"}, body=json.dumps(body_d).encode(), json_data=body_d)
+                if "/passport/account/info/v2/" in url:
+                    body_d = {"message": "success", "data": {"user_id": "7700112233445566", "store_country": "us", "store_vdc": "useast2a", "is_login": True}}
+                    return ApiResponse(status_code=200, url=url, headers={"content-type": "application/json"}, body=json.dumps(body_d).encode(), json_data=body_d)
+                return ApiResponse(status_code=404, url=url, headers={}, body=b"{}")
+
+            sdk.client.execute = _mock_pwd_only_exec  # type: ignore[method-assign]
+            res = sdk.login_account_credential("only_user|OnlyPass!1")
+            self.assertTrue(res.success)
+            self.assertEqual(res.login_mode, "password_only")
+            self.assertIn(f"sessionid={raw_hex}", res.mobile_cookie_header)
+
 
 if __name__ == "__main__":
     unittest.main()

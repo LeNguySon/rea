@@ -247,6 +247,8 @@ def _fetch_publish_settings_safe(sdk: TikTokSDK) -> dict[str, Any]:
 
 
 def _fetch_wallet_raw_safe(sdk: TikTokSDK) -> Any:
+    if _is_mobile_only_mode():
+        return None
     try:
         return sdk.payout_wallet_suite.fetch_payout_wallet_status(include_pipo_details=False)
     except Exception:

@@ -2828,6 +2828,7 @@ class TikTokSDK:
             form_body=form_arg,
             json_body=json_arg,
             sdk=self,
+            host_type=spec.host_type,
         )
         self.packet_pipeline.enrich(pkt_ctx)
 
@@ -4299,6 +4300,11 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     break
         if not cred_line:
             raise SystemExit("Provide --credential or --credential-file")
+        parsed_cred = parse_dual_login_credential(
+            cred_line,
+            hotmail_accounts_file=args.hotmail_file,
+            allow_passwordless_otp=bool(args.direct_email_otp),
+        )
         raw_login_proxy = resolve_secret_cli_arg(args.proxy, args.proxy_file)
         login_proxy = (
             _require_proxy_if_enforced(raw_login_proxy, args)
@@ -4320,7 +4326,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 sdk.align_proxy_and_warn_geo(login_proxy)
             sdk.ensure_veteran_trust_ready(age_days=args.age_days)
             login_res = sdk.login_account_credential(
-                cred_line,
+                parsed_cred,
                 hotmail_accounts_file=args.hotmail_file,
                 proxy_url=login_proxy,
                 bdturing_verify_ticket=login_ticket,
@@ -4335,7 +4341,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             print(json.dumps(login_res.to_dict(), indent=2, ensure_ascii=False))
             return 0 if login_res.success else 1
         plan = sdk.prepare_account_login_plan(
-            cred_line,
+            parsed_cred,
             hotmail_accounts_file=args.hotmail_file,
         )
         safe_plan: dict[str, Any] = {}

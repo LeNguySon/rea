@@ -325,6 +325,7 @@ class MutablePacketContext:
     sec_uid_cache: dict[str, str] = field(default_factory=dict)
     applied_enrichers: list[str] = field(default_factory=list)
     sdk: Any = None
+    host_type: str = ""
 
     @property
     def normalized_path(self) -> str:
@@ -1113,6 +1114,8 @@ class WebAndStudioBogusEnricher:
     )
 
     def matches(self, ctx: MutablePacketContext) -> bool:
+        if ctx.host_type and ctx.host_type not in ("web", "webcast_web"):
+            return False
         norm = ctx.normalized_path
         if norm.startswith(_MOBILE_WALLET_WEBCAST_PREFIXES):
             return False
