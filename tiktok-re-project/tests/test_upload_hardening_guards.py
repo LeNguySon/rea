@@ -297,6 +297,250 @@ class UploadHardeningGuardsTest(unittest.TestCase):
             self.assertIn("Proxy quá chậm hoặc đã chết", out["error_message"])
             self.assertNotIn("curl: (28)", out["error_message"])
 
+    def test_single_slice_direct_tos_retries_transient_502_and_exception(self) -> None:
+        sdk = TikTokSDK.from_store(auto_register=False)
+
+        def fake_call_catalog(name: str, **kwargs: Any) -> ApiResponse:
+            if name == "upload_authkey":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/upload/authkey/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "video_config": {
+                            "fileHostName": "api16-core-no1a.tiktokv.eu",
+                            "uploadRegion": "DE",
+                            "sliceSize": 524288,
+                            "authorization2": {
+                                "access_key_id": "AK",
+                                "secret_access_key": "SK",
+                                "session_token": "ST",
+                                "space_name": "musical.ly",
+                            },
+                        }
+                    },
+                )
+            return ApiResponse(
+                status_code=200,
+                url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/create/aweme/",
+                headers={},
+                body=b"{}",
+                json_data={"status_code": 0, "aweme": {"aweme_id": "7715441304599038888"}},
+            )
+
+        sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+        orch = TikTokVideoUploadOrchestrator(sdk)
+        tos_attempts = 0
+
+        def fake_raw(*, method: str, url: str, headers: dict[str, str], body: bytes = b"", timeout_sec: float = 20.0) -> ApiResponse:
+            nonlocal tos_attempts
+            if "ApplyUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "Result": {
+                            "InnerUploadAddress": {
+                                "UploadNodes": [
+                                    {
+                                        "Vid": "v24044retry",
+                                        "UploadHost": "tos-no1a16-up.tiktokcdn-eu.com",
+                                        "SessionKey": "skey",
+                                        "StoreInfos": [{"StoreUri": "tos-no1a-v-0037/abc", "Auth": "a"}],
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                )
+            if "/upload/v1/" in url:
+                tos_attempts += 1
+                if tos_attempts == 1:
+                    raise RuntimeError("proxy EOF")
+                if tos_attempts == 2:
+                    return ApiResponse(status_code=502, url=url, headers={}, body=b"{}", json_data={"message": "bad gateway"})
+                return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+            if "CommitUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={"Result": {"Results": [{"Vid": "v24044retry", "VideoMeta": {"Width": 720, "Height": 1280}}]}},
+                )
+            return ApiResponse(status_code=200, url=url, headers={}, body=b"{}", json_data={})
+
+        orch._dispatch_raw_request = fake_raw  # type: ignore[method-assign]
+        with patch("src.feature_suites.time.sleep", return_value=None):
+            res = orch.execute_upload(
+                VideoUploadTask(
+                    video_bytes=b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 2048,
+                    caption="retry direct tos",
+                    emit_applog_precondition=False,
+                ),
+                dry_run=False,
+            )
+
+        self.assertTrue(res.success, res.error_message)
+        self.assertEqual(tos_attempts, 3)
+
+    def test_execute_upload_uploads_poster_to_image_bucket_and_fails_safe_on_error(self) -> None:
+        sdk = TikTokSDK.from_store(auto_register=False)
+        captured_create_payloads: list[dict[str, Any]] = []
+        image_apply_urls: list[str] = []
+
+        def fake_call_catalog(name: str, **kwargs: Any) -> ApiResponse:
+            if name == "upload_authkey":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/upload/authkey/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "video_config": {
+                            "videoHostName": "api-va.tiktokv.com",
+                            "fileHostName": "api16-core-no1a.tiktokv.eu",
+                            "uploadRegion": "DE",
+                            "sliceSize": 524288,
+                            "authorization2": {
+                                "access_key_id": "AK_V",
+                                "secret_access_key": "SK_V",
+                                "session_token": "ST_V",
+                                "space_name": "musical.ly",
+                            },
+                        },
+                        "img_config": {
+                            "fileHostName": "api16-core-no1a.tiktokv.eu",
+                            "uploadRegion": "DE",
+                            "authorization2": {
+                                "access_key_id": "AK_IMG",
+                                "secret_access_key": "SK_IMG",
+                                "session_token": "ST_IMG",
+                                "space_name": "musical.ly",
+                            },
+                        },
+                    },
+                )
+            if name == "create_aweme":
+                captured_create_payloads.append(dict(kwargs.get("payload") or {}))
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/create/aweme/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "aweme": {"aweme_id": "7715441304599037777"}},
+                )
+            raise AssertionError(f"unexpected catalog call {name}")
+
+        sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+        orch = TikTokVideoUploadOrchestrator(sdk)
+
+        def fake_raw(*, method: str, url: str, headers: dict[str, str], body: bytes = b"", timeout_sec: float = 20.0) -> ApiResponse:
+            if "Action=ApplyUploadInner" in url and "FileType=image" in url:
+                image_apply_urls.append(url)
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "Result": {
+                            "InnerUploadAddress": {
+                                "UploadNodes": [
+                                    {
+                                        "Vid": "img123",
+                                        "UploadHost": "tos-no1a16-up.tiktokcdn-eu.com",
+                                        "SessionKey": "img_skey",
+                                        "StoreInfos": [{"StoreUri": "tos-no1a-p-0037-no/real_poster_123", "Auth": "img_auth"}],
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                )
+            if "Action=ApplyUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "Result": {
+                            "InnerUploadAddress": {
+                                "UploadNodes": [
+                                    {
+                                        "Vid": "v24044poster",
+                                        "UploadHost": "tos-no1a16-up.tiktokcdn-eu.com",
+                                        "SessionKey": "vid_skey",
+                                        "StoreInfos": [{"StoreUri": "tos-no1a-v-0037/vid123", "Auth": "vid_auth"}],
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                )
+            if "Action=CommitUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "Result": {
+                            "Results": [
+                                {
+                                    "Vid": "v24044poster",
+                                    "VideoMeta": {"Width": 720, "Height": 1280},
+                                }
+                            ]
+                        }
+                    },
+                )
+            return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+
+        orch._dispatch_raw_request = fake_raw  # type: ignore[method-assign]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "clip_poster.mp4"
+            src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 2048)
+            with patch("src.feature_suites.extract_video_poster_bytes", return_value=b"\xff\xd8" + b"\x00" * 300):
+                res = orch.execute_upload(
+                    VideoUploadTask(
+                        video_path=str(src),
+                        caption="poster upload",
+                        sanitize_container=False,
+                        emit_applog_precondition=False,
+                    ),
+                    dry_run=False,
+                )
+
+            self.assertTrue(res.success, res.error_message)
+            self.assertEqual(res.video_cover_uri, "tos-no1a-p-0037-no/real_poster_123")
+            self.assertEqual(captured_create_payloads[-1].get("video_cover_uri"), "tos-no1a-p-0037-no/real_poster_123")
+            self.assertEqual(len(image_apply_urls), 1)
+            self.assertIn("api16-core-no1a.tiktokv.eu", image_apply_urls[0])
+
+            # Best-effort fail-safe: poster upload crash must not abort video publish
+            with (
+                patch("src.feature_suites.extract_video_poster_bytes", return_value=b"\xff\xd8" + b"\x00" * 300),
+                patch.object(orch, "upload_poster_image_to_vod", side_effect=RuntimeError("poster edge timeout")),
+            ):
+                res_safe = orch.execute_upload(
+                    VideoUploadTask(
+                        video_path=str(src),
+                        caption="poster failsafe",
+                        sanitize_container=False,
+                        emit_applog_precondition=False,
+                    ),
+                    dry_run=False,
+                )
+
+        self.assertTrue(res_safe.success, res_safe.error_message)
+        self.assertEqual(res_safe.video_cover_uri, "")
+        self.assertNotIn("video_cover_uri", captured_create_payloads[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

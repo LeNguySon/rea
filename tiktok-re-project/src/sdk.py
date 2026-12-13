@@ -2321,6 +2321,7 @@ class TikTokSDK:
         run_content_precheck: bool = False,
         emit_applog_precondition: bool = True,
         upload_binary_only: bool = False,
+        upload_poster: bool = True,
         slice_size: int = 0,
         video_bytes: bytes = b"",
         progress_callback: Any = None,
@@ -2348,6 +2349,7 @@ class TikTokSDK:
             run_content_precheck=run_content_precheck,
             emit_applog_precondition=emit_applog_precondition,
             upload_binary_only=upload_binary_only,
+            upload_poster=upload_poster,
             slice_size=slice_size,
             video_bytes=video_bytes,
         )
@@ -3649,6 +3651,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_upload.add_argument("--aigc-label", type=int, default=0, help="AIGC disclosure label type (0=none)")
     p_upload.add_argument("--studio-web", action="store_true", help="Publish via TikTok Studio Web /tiktok/web/project/post/v1/")
     p_upload.add_argument("--binary-only", action="store_true", help="Execute Stages 1-4 (STS2 -> ApplyUploadInner -> TOS -> CommitUploadInner) without feed publish")
+    p_upload.add_argument("--no-poster", action="store_true", help="Skip best-effort JPEG poster upload to VOD image bucket")
     p_upload.add_argument("--cookie-file", default=None, help="Path to DACL ephemeral file with raw cookies for single-process session elevation before upload")
     p_upload.add_argument("--country", default=None, help="Optional country ISO hint when elevating cookies via --cookie-file")
     p_upload.add_argument("--slice-size", type=int, default=0, help="TOS slice size in bytes (0 = adaptive >= 2 MiB)")
@@ -4286,6 +4289,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 json.dumps(
                     {
                         "success": False,
+                        "account_banned": False,
                         "error_code": err_code or -99,
                         "message": err_text,
                         "error_message": err_text,
@@ -4401,6 +4405,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 json.dumps(
                     {
                         "success": False,
+                        "account_banned": False,
                         "step_completed": "transport_error" if err_code else "login_failed",
                         "error_code": err_code or -99,
                         "message": err_text,
@@ -4531,6 +4536,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 unique_dna=bool(getattr(args, "unique_dna", False)),
                 use_studio_web_publish=args.studio_web,
                 upload_binary_only=args.binary_only,
+                upload_poster=not bool(getattr(args, "no_poster", False)),
                 slice_size=max(0, int(args.slice_size)),
                 dry_run=not args.live,
             )

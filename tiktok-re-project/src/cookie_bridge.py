@@ -694,6 +694,115 @@ class TikTokRealDeviceCookieBridge:
             return False
 
 
+_BANNED_ACCOUNT_ERROR_CODES: frozenset[int] = frozenset(
+    {1020, 1023, 1024, 1025, 1044, 1051, 2006, 2141, 2149, 10008, 3002052}
+)
+
+_BANNED_BOOLEAN_FLAGS: tuple[str, ...] = (
+    "is_blocked",
+    "is_block",
+    "user_deleted",
+    "is_ban",
+    "is_banned",
+    "account_banned",
+    "is_suspended",
+    "is_account_banned",
+)
+
+_BANNED_TEXT_PHRASES: tuple[str, ...] = (
+    "permanently banned",
+    "account was banned",
+    "account is banned",
+    "account has been banned",
+    "your account is suspended",
+    "account has been suspended",
+    "user is deleted",
+    "account deleted",
+    "account is blocked",
+    "tài khoản đã bị cấm",
+    "tài khoản đã bị khóa",
+    "tài khoản đã chết",
+)
+
+
+def _is_truthy_ban_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return int(value) > 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes")
+    return False
+
+
+def _extract_int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return None
+
+
+def detect_banned_account_payload(
+    payload: dict[str, Any] | None,
+    *,
+    error_code: int = 0,
+    error_message: str = "",
+) -> tuple[bool, int, str]:
+    """Detect banned/deleted/suspended TikTok accounts even on HTTP 200 success payloads."""
+    candidates: list[dict[str, Any]] = []
+    if isinstance(payload, dict):
+        candidates.append(payload)
+        for key in ("data", "user"):
+            sub = payload.get(key)
+            if isinstance(sub, dict):
+                candidates.append(sub)
+        data_sub = payload.get("data")
+        if isinstance(data_sub, dict) and isinstance(data_sub.get("user"), dict):
+            candidates.append(data_sub["user"])
+
+    effective_code = int(error_code or 0)
+    desc_parts: list[str] = [error_message] if error_message else []
+    for obj in candidates:
+        for code_key in ("error_code", "status_code"):
+            parsed_code = _extract_int_or_none(obj.get(code_key))
+            if parsed_code and not effective_code:
+                effective_code = parsed_code
+            if parsed_code in _BANNED_ACCOUNT_ERROR_CODES:
+                raw_desc = str(
+                    obj.get("description") or obj.get("message") or obj.get("status_msg") or error_message or ""
+                ).strip()
+                return True, parsed_code, raw_desc or f"Tài khoản TikTok đã bị cấm hoặc đình chỉ (mã {parsed_code})"
+        for txt_key in ("description", "message", "status_msg", "ban_reason"):
+            txt_val = obj.get(txt_key)
+            if isinstance(txt_val, str) and txt_val.strip():
+                desc_parts.append(txt_val.strip())
+
+    if effective_code in _BANNED_ACCOUNT_ERROR_CODES:
+        return True, effective_code, (desc_parts[0] if desc_parts else f"Tài khoản TikTok đã bị cấm hoặc đình chỉ (mã {effective_code})")
+
+    for obj in candidates:
+        for flag_key in _BANNED_BOOLEAN_FLAGS:
+            if _is_truthy_ban_flag(obj.get(flag_key)):
+                return True, effective_code or 1024, f"Tài khoản TikTok đã bị cấm hoặc xóa ({flag_key})"
+        ban_status_val = _extract_int_or_none(obj.get("ban_status"))
+        if ban_status_val is not None and ban_status_val > 0:
+            return True, effective_code or 1024, f"Tài khoản TikTok đang bị đình chỉ (ban_status={ban_status_val})"
+        for status_key in ("status", "user_status", "account_status"):
+            st_val = _extract_int_or_none(obj.get(status_key))
+            if st_val in (3, 4):
+                return True, effective_code or 1024, f"Tài khoản TikTok đã bị khóa hoặc vô hiệu hóa ({status_key}={st_val})"
+
+    combined_text = " | ".join(desc_parts).lower()
+    for phrase in _BANNED_TEXT_PHRASES:
+        if phrase in combined_text:
+            return True, effective_code or 1024, desc_parts[0] if desc_parts else "Tài khoản TikTok đã bị cấm hoặc đình chỉ (DIE)"
+
+    return False, 0, ""
+
+
 @dataclass(frozen=True, slots=True)
 class TokenBeatResult:
     """Evaluation outcome of Passport token heartbeat (`/passport/token/beat/v2/`) and account info verification."""
@@ -713,6 +822,7 @@ class TokenBeatResult:
     session_id: str = ""
     ticket_guard_headers: dict[str, str] = field(default_factory=dict)
     is_login: bool = False
+    account_banned: bool = False
     error_code: int = 0
     error_message: str = ""
     cluster_used: str = ""
@@ -750,6 +860,8 @@ class MobileSessionElevationResult:
     cluster_used: str = ""
     is_mobile_ready: bool = False
     persisted_in_store: bool = False
+    account_banned: bool = False
+    error_code: int = 0
     message: str = ""
     mobile_cookie_header: str = ""
     mobile_cookies: dict[str, str] = field(default_factory=dict)
@@ -892,7 +1004,59 @@ class TikTokTokenBeatManager:
         odin_val = merged_cookies.get("odin_tt") or cookies.odin_tt
         sess_val = merged_cookies.get("sessionid") or cookies.session_id
 
+        raw_err_desc = str(
+            inner.get("description")
+            or data.get("description")
+            or data.get("message")
+            or resp.error
+            or ""
+        )
+        is_banned, ban_code, ban_msg = detect_banned_account_payload(
+            data,
+            error_code=err_code,
+            error_message=raw_err_desc,
+        )
+        explicit_not_logged_in = (
+            "is_login" in inner
+            and (
+                inner.get("is_login") is False
+                or str(inner.get("is_login")).strip().lower() in ("false", "0")
+            )
+        )
+
         if resp.status_code == 200 and (msg == "success" or (not msg and err_code == 0 and (inner or hdr_token))) and err_code == 0:
+            if is_banned:
+                return TokenBeatResult(
+                    success=False,
+                    user_id=str(inner.get("user_id") or inner.get("user_id_str") or cookies.numeric_user_id or cookies.uid_tt or "").strip(),
+                    session_id=sess_val,
+                    x_tt_token=hdr_token,
+                    odin_tt=odin_val,
+                    ticket_guard_headers=tg_hdrs,
+                    is_login=False,
+                    account_banned=True,
+                    error_code=ban_code or 1024,
+                    error_message=ban_msg,
+                    cluster_used=cluster,
+                    harvested_cookies=merged_cookies,
+                    raw_data=data,
+                )
+            if explicit_not_logged_in:
+                return TokenBeatResult(
+                    success=False,
+                    user_id=str(inner.get("user_id") or inner.get("user_id_str") or cookies.numeric_user_id or cookies.uid_tt or "").strip(),
+                    session_id=sess_val,
+                    x_tt_token=hdr_token,
+                    odin_tt=odin_val,
+                    ticket_guard_headers=tg_hdrs,
+                    is_login=False,
+                    account_banned=False,
+                    error_code=1004,
+                    error_message="Phiên đăng nhập không còn hiệu lực (is_login=false)",
+                    cluster_used=cluster,
+                    harvested_cookies=merged_cookies,
+                    raw_data=data,
+                )
             uid = str(
                 inner.get("user_id")
                 or inner.get("user_id_str")
@@ -983,8 +1147,9 @@ class TikTokTokenBeatManager:
             odin_tt=odin_val,
             ticket_guard_headers=tg_hdrs,
             is_login=False,
-            error_code=err_code or resp.status_code,
-            error_message=err_msg,
+            account_banned=is_banned,
+            error_code=(ban_code if is_banned else err_code) or resp.status_code,
+            error_message=ban_msg if is_banned else err_msg,
             cluster_used=cluster,
             harvested_cookies=merged_cookies,
             raw_data=data,
@@ -1092,8 +1257,7 @@ class TikTokTokenBeatManager:
             )
             if beat_res.x_tt_token:
                 harvested_xtt = beat_res.x_tt_token
-            # Fatal session expiration codes (1002/1003/1004: session expired/logged out)
-            if not beat_res.success and beat_res.error_code in (1002, 1003, 1004):
+            if not beat_res.success and (beat_res.account_banned or beat_res.error_code in (1002, 1003, 1004)):
                 return beat_res
 
             # Step 2: Query /passport/account/info/v2/ on the working cluster
@@ -1132,6 +1296,9 @@ class TikTokTokenBeatManager:
                             "x_tt_token": final_xtt,
                         }
                     )
+                return info_res
+
+            if info_res.account_banned:
                 return info_res
 
             if beat_res.success and beat_res.user_id:
@@ -1435,12 +1602,54 @@ class TikTokBrowserToMobileSessionBridge:
                 cluster_used=beat_res.cluster_used,
                 is_mobile_ready=False,
                 persisted_in_store=False,
+                account_banned=beat_res.account_banned,
+                error_code=beat_res.error_code,
                 message=beat_res.error_message or "Passport token beat / account info validation failed",
                 mobile_cookie_header=norm.to_mobile_cookie_header(),
                 mobile_cookies=mobile_cookies,
                 elevation_steps=steps,
                 raw_profile=beat_res.raw_data,
             )
+
+        try:
+            prof_resp = self.sdk.call_catalog("user_profile_self_v1")
+            prof_json = getattr(prof_resp, "json_data", None)
+            if isinstance(prof_json, dict):
+                prof_banned, prof_code, prof_msg = detect_banned_account_payload(prof_json)
+                if prof_banned:
+                    steps["profile_self_ban_probe"] = {"banned": True, "error_code": prof_code}
+                    return MobileSessionElevationResult(
+                        success=False,
+                        account_id=beat_res.user_id or norm.uid_tt,
+                        username=beat_res.unique_id or "",
+                        nickname=beat_res.nickname or "",
+                        sec_user_id=beat_res.sec_user_id,
+                        email=beat_res.email,
+                        device_id=did,
+                        install_id=iid,
+                        openudid=self.sdk.profile.openudid,
+                        cdid=self.sdk.profile.cdid,
+                        device_model=self.sdk.profile.device_model,
+                        region=self.sdk.profile.region,
+                        store_idc=beat_res.store_idc or norm.store_idc,
+                        store_country=beat_res.store_country or norm.store_country_code,
+                        session_id=beat_res.session_id or norm.session_id,
+                        x_tt_token=beat_res.x_tt_token or self.sdk._x_tt_token,
+                        tt_ticket_guard_public_key=self.sdk.ticket_guard.export_public_key_x962_b64(),
+                        hardware_dna_hash=self.sdk.profile.hardware_dna_hash,
+                        cluster_used=beat_res.cluster_used,
+                        is_mobile_ready=False,
+                        persisted_in_store=False,
+                        account_banned=True,
+                        error_code=prof_code or 1024,
+                        message=prof_msg or "Tài khoản TikTok đã bị cấm hoặc đình chỉ (DIE)",
+                        mobile_cookie_header=norm.to_mobile_cookie_header(),
+                        mobile_cookies=mobile_cookies,
+                        elevation_steps=steps,
+                        raw_profile=prof_json,
+                    )
+        except Exception:
+            pass
 
         final_uid = beat_res.user_id or norm.uid_tt or f"usr_{hashlib.md5(norm.session_id.encode('utf-8')).hexdigest()[:16]}"
         final_user = beat_res.unique_id or beat_res.nickname or f"user_{final_uid}"

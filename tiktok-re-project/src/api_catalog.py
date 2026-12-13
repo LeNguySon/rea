@@ -1836,6 +1836,7 @@ class UploadAuthKeyResponse:
     space_name: str = "musical.ly"
     region: str = "us-east-1"
     slice_size: int = 524288
+    server_slice_size: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -2092,6 +2093,45 @@ class TikTokVideoUploadEngine:
         )
 
     @staticmethod
+    def _order_upload_hosts(
+        cfg: dict[str, Any],
+        *,
+        upload_region: str,
+        default_hosts: list[str],
+    ) -> list[str]:
+        f_host = str(cfg.get("fileHostName") or "").strip()
+        v_host = str(cfg.get("videoHostName") or cfg.get("imageHostName") or cfg.get("serviceHostName") or "").strip()
+        up_reg = str(upload_region or "").upper()
+        is_eu_region = (
+            up_reg
+            in (
+                "GB", "UK", "FR", "DE", "ES", "IT", "NL", "PL", "IE", "SE",
+                "PT", "BE", "AT", "CH", "CZ", "RO", "GR", "DK", "FI", "NO",
+                "HU", "BG", "HR", "SK", "SI", "LT", "LV", "EE", "LU", "MT",
+                "CY", "IS", "LI", "EU", "NO1A", "EU-TTP", "EU-TTP2",
+            )
+            or up_reg.startswith("EU-")
+            or "NO1A" in up_reg
+        )
+        hosts: list[str] = []
+        if is_eu_region and f_host and f_host.startswith("api") and ("no1a" in f_host or ".eu" in f_host):
+            hosts.append(f_host)
+            if v_host and v_host not in hosts:
+                hosts.append(v_host)
+        else:
+            if v_host:
+                hosts.append(v_host)
+            if f_host and f_host not in hosts:
+                hosts.append(f_host)
+        raw_hosts = cfg.get("upload_hosts")
+        if isinstance(raw_hosts, list):
+            for h in raw_hosts:
+                hs = str(h or "").strip()
+                if hs and hs not in hosts:
+                    hosts.append(hs)
+        return hosts or list(default_hosts)
+
+    @staticmethod
     def parse_authkey_response(response: dict[str, Any]) -> UploadAuthKeyResponse:
         """Parse STS2 credentials from Mobile `/aweme/v1/upload/authkey/` (`video_config`)
         or Studio Web `/api/v1/video/upload/auth/` (`video_token_v5` where ByteDance spells
@@ -2103,34 +2143,14 @@ class TikTokVideoUploadEngine:
         if "video_config" in response and isinstance(response.get("video_config"), dict):
             v_cfg = response.get("video_config") or {}
             a2 = v_cfg.get("authorization2") or {}
-            f_host = str(v_cfg.get("fileHostName") or "").strip()
-            v_host = str(v_cfg.get("videoHostName") or "").strip()
             upload_region = str(v_cfg.get("uploadRegion") or response.get("store_region") or "ap-singapore-1")
-            up_reg = upload_region.upper()
-            is_eu_region = (
-                up_reg
-                in (
-                    "GB", "UK", "FR", "DE", "ES", "IT", "NL", "PL", "IE", "SE",
-                    "PT", "BE", "AT", "CH", "CZ", "RO", "GR", "DK", "FI", "NO",
-                    "HU", "BG", "HR", "SK", "SI", "LT", "LV", "EE", "LU", "MT",
-                    "CY", "IS", "LI", "EU", "NO1A", "EU-TTP", "EU-TTP2",
-                )
-                or up_reg.startswith("EU-")
-                or "NO1A" in up_reg
+            hosts = TikTokVideoUploadEngine._order_upload_hosts(
+                v_cfg,
+                upload_region=upload_region,
+                default_hosts=["tos-d-alisg16-up.tiktokcdn.com"],
             )
-            hosts: list[str] = []
-            if is_eu_region and f_host and f_host.startswith("api") and ("no1a" in f_host or ".eu" in f_host):
-                hosts.append(f_host)
-                if v_host and v_host not in hosts:
-                    hosts.append(v_host)
-            else:
-                if v_host:
-                    hosts.append(v_host)
-                if f_host and f_host not in hosts:
-                    hosts.append(f_host)
-            if not hosts:
-                hosts = ["tos-d-alisg16-up.tiktokcdn.com"]
             secret = a2.get("secret_access_key") or a2.get("secret_acess_key") or "SKTP_DEFAULT_STS2"
+            raw_slice = int(v_cfg.get("sliceSize") or v_cfg.get("slice_size") or 0)
             return UploadAuthKeyResponse(
                 access_key_id=str(a2.get("access_key_id") or "AKTP_DEFAULT_STS2"),
                 secret_access_key=str(secret),
@@ -2139,8 +2159,9 @@ class TikTokVideoUploadEngine:
                 tos_key=str(v_cfg.get("tos_key") or f"v09044_{uuid.uuid4().hex}"),
                 upload_id=str(v_cfg.get("upload_id") or uuid.uuid4().hex),
                 space_name=str(a2.get("space_name") or "musical.ly"),
-                region=str(v_cfg.get("uploadRegion") or response.get("store_region") or "ap-singapore-1"),
-                slice_size=int(v_cfg.get("sliceSize") or 524288),
+                region=upload_region,
+                slice_size=raw_slice or 524288,
+                server_slice_size=raw_slice,
             )
         if "video_token_v5" in response and isinstance(response.get("video_token_v5"), dict):
             v5 = response.get("video_token_v5") or {}
@@ -2153,6 +2174,7 @@ class TikTokVideoUploadEngine:
             raw_hosts = v5.get("upload_hosts") or v5.get("fileHostName") or default_vod_host
             hosts_v5 = [str(h) for h in raw_hosts] if isinstance(raw_hosts, list) else [str(raw_hosts)]
             secret_v5 = v5.get("secret_acess_key") or v5.get("secret_access_key") or "SKTP_DEFAULT_STS2"
+            raw_slice = int(v5.get("slice_size") or v5.get("sliceSize") or 0)
             return UploadAuthKeyResponse(
                 access_key_id=str(v5.get("access_key_id") or "AKTP_DEFAULT_STS2"),
                 secret_access_key=str(secret_v5),
@@ -2162,13 +2184,15 @@ class TikTokVideoUploadEngine:
                 upload_id=str(v5.get("upload_id") or uuid.uuid4().hex),
                 space_name=str(v5.get("space_name") or "tiktok"),
                 region=store_reg,
-                slice_size=int(v5.get("slice_size") or v5.get("sliceSize") or 524288),
+                slice_size=raw_slice or 524288,
+                server_slice_size=raw_slice,
             )
         data = response.get("data", response) if isinstance(response, dict) else {}
         if not isinstance(data, dict):
             data = {}
         hosts = data.get("upload_hosts") or ["tos-va.byteoversea.com"]
         secret_data = data.get("secret_access_key") or data.get("secret_acess_key") or "SKTP_DEFAULT_STS2"
+        raw_slice = int(data.get("slice_size") or data.get("sliceSize") or 0)
         return UploadAuthKeyResponse(
             access_key_id=str(data.get("access_key_id") or "AKTP_DEFAULT_STS2"),
             secret_access_key=str(secret_data),
@@ -2178,7 +2202,43 @@ class TikTokVideoUploadEngine:
             upload_id=str(data.get("upload_id") or uuid.uuid4().hex),
             space_name=str(data.get("space_name") or "musical.ly"),
             region=str(data.get("region") or data.get("store_region") or "us-east-1"),
-            slice_size=int(data.get("slice_size") or 524288),
+            slice_size=raw_slice or 524288,
+            server_slice_size=raw_slice,
+        )
+
+    @staticmethod
+    def parse_image_authkey_response(response: dict[str, Any]) -> UploadAuthKeyResponse | None:
+        """Parse optional `img_config` / `image_config` STS2 credentials from `/aweme/v1/upload/authkey/`."""
+        if not isinstance(response, dict):
+            return None
+        img_cfg = response.get("img_config") if isinstance(response.get("img_config"), dict) else (
+            response.get("image_config") if isinstance(response.get("image_config"), dict) else None
+        )
+        if not img_cfg:
+            return None
+        a2 = img_cfg.get("authorization2") if isinstance(img_cfg.get("authorization2"), dict) else img_cfg
+        ak = str(a2.get("access_key_id") or "").strip()
+        sk = str(a2.get("secret_access_key") or a2.get("secret_acess_key") or "").strip()
+        st = str(a2.get("session_token") or "").strip()
+        if not (ak and sk and st):
+            return None
+        upload_region = str(img_cfg.get("uploadRegion") or response.get("store_region") or "ap-singapore-1")
+        hosts = TikTokVideoUploadEngine._order_upload_hosts(
+            img_cfg,
+            upload_region=upload_region,
+            default_hosts=["api-va.tiktokv.com"],
+        )
+        return UploadAuthKeyResponse(
+            access_key_id=ak,
+            secret_access_key=sk,
+            session_token=st,
+            upload_hosts=hosts,
+            tos_key="",
+            upload_id="",
+            space_name=str(a2.get("space_name") or img_cfg.get("space_name") or "musical.ly"),
+            region=upload_region,
+            slice_size=524288,
+            server_slice_size=0,
         )
 
     @staticmethod

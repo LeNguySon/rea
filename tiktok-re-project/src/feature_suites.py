@@ -467,6 +467,29 @@ class TikTokPassportAuthSuite:
             or ""
         ).strip()
 
+        from .cookie_bridge import detect_banned_account_payload
+
+        is_banned, ban_code, ban_msg = detect_banned_account_payload(
+            raw,
+            error_code=err_code,
+            error_message=err_desc,
+        )
+        if is_banned:
+            return PassportOperationResult(
+                success=False,
+                step="account_banned",
+                user_id=uid,
+                sec_user_id=sec_uid,
+                username=uname,
+                session_id="",
+                x_tt_token="",
+                challenge=chall,
+                diagnostic=diag_verdict,
+                error_code=ban_code or 1024,
+                error_message=ban_msg,
+                raw_response=raw,
+            )
+
         # Never classify an empty response body (HTTP 200 content-length: 0 / x-janus-info) as success
         ok = (
             resp.status_code == 200
@@ -2795,6 +2818,7 @@ class DualFormatLoginResult:
     rotated_refresh_token: str = ""
     is_mobile_ready: bool = False
     persisted_in_store: bool = False
+    account_banned: bool = False
     challenge: ChallengeInterceptReport | None = None
     error_code: int = 0
     error_message: str = ""
@@ -2966,10 +2990,36 @@ class TikTokCredentialLoginOrchestrator:
         )
         steps["mobile_session_elevation"] = {
             "success": elev.success,
+            "account_banned": bool(getattr(elev, "account_banned", False)),
             "device_id": elev.device_id,
             "install_id": elev.install_id,
             "has_x_tt_token": bool(elev.x_tt_token or auth_res.x_tt_token or self.sdk._x_tt_token),
         }
+        elev_banned = bool(getattr(elev, "account_banned", False))
+        if elev_banned or (elevate_network and not elev.success):
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=login_mode.value,
+                step_completed="account_banned" if elev_banned else "mobile_session_elevation_failed",
+                account_id=elev.account_id or auth_res.user_id,
+                username=auth_res.username or elev.username or f"user_{elev.account_id or auth_res.user_id}",
+                sec_user_id=elev.sec_user_id or auth_res.sec_user_id,
+                device_id=elev.device_id or self.sdk.device_id,
+                install_id=elev.install_id or self.sdk.install_id,
+                session_id="",
+                x_tt_token="",
+                store_idc=elev.store_idc or self.sdk._store_idc,
+                store_country=elev.store_country or self.sdk._store_country,
+                otp_code_used=otp_code_used,
+                hotmail_email=hotmail_email,
+                rotated_refresh_token=rotated_refresh_token,
+                is_mobile_ready=False,
+                persisted_in_store=False,
+                account_banned=elev_banned,
+                error_code=int(getattr(elev, "error_code", 0) or (1024 if elev_banned else 1004)),
+                error_message=str(getattr(elev, "message", "") or "Mobile session elevation failed"),
+                flow_steps=steps,
+            )
 
         final_uid = elev.account_id or auth_res.user_id
         final_user = auth_res.username or elev.username or f"user_{final_uid}"
@@ -3067,6 +3117,19 @@ class TikTokCredentialLoginOrchestrator:
                 step_completed="challenge_required",
                 challenge=pwd_res.challenge,
                 error_code=pwd_res.error_code,
+                error_message=pwd_res.error_message,
+                flow_steps=steps,
+            )
+
+        if pwd_res.step == "account_banned":
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed="account_banned",
+                account_id=pwd_res.user_id,
+                username=pwd_res.username or cred.username,
+                account_banned=True,
+                error_code=pwd_res.error_code or 1024,
                 error_message=pwd_res.error_message,
                 flow_steps=steps,
             )
@@ -3176,11 +3239,13 @@ class TikTokCredentialLoginOrchestrator:
                 flow_steps=steps,
             )
 
+        totp_banned = cont_res.step == "account_banned" or totp_res.step == "account_banned"
         return DualFormatLoginResult(
             success=False,
             login_mode=cred.login_mode.value,
-            step_completed="totp_2fa_failed",
+            step_completed="account_banned" if totp_banned else "totp_2fa_failed",
             otp_code_used=totp_code,
+            account_banned=totp_banned,
             challenge=cont_res.challenge or totp_res.challenge,
             error_code=cont_res.error_code or totp_res.error_code,
             error_message=cont_res.error_message or totp_res.error_message or "2FA TOTP verification failed",
@@ -3234,6 +3299,19 @@ class TikTokCredentialLoginOrchestrator:
                     error_message=pwd_res.error_message,
                     flow_steps=steps,
                 )
+            if pwd_res.step == "account_banned":
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=cred.login_mode.value,
+                    step_completed="account_banned",
+                    account_id=pwd_res.user_id,
+                    username=pwd_res.username or cred.username,
+                    hotmail_email=target_email,
+                    account_banned=True,
+                    error_code=pwd_res.error_code or 1024,
+                    error_message=pwd_res.error_message,
+                    flow_steps=steps,
+                )
             if pwd_res.success and pwd_res.session_id and not self._needs_2fa_or_otp_verification(pwd_res):
                 return self._finalize_mobile_elevation(
                     pwd_res,
@@ -3276,11 +3354,13 @@ class TikTokCredentialLoginOrchestrator:
                 flow_steps=steps,
             )
         if not send_res.success:
+            send_banned = send_res.step == "account_banned"
             return DualFormatLoginResult(
                 success=False,
                 login_mode=cred.login_mode.value,
-                step_completed="send_email_otp_failed",
+                step_completed="account_banned" if send_banned else "send_email_otp_failed",
                 hotmail_email=target_email,
+                account_banned=send_banned,
                 error_code=send_res.error_code,
                 error_message=send_res.error_message or "Failed to dispatch email OTP",
                 flow_steps=steps,
@@ -3414,13 +3494,15 @@ class TikTokCredentialLoginOrchestrator:
                 flow_steps=steps,
             )
 
+        cl_banned = cl_res.step == "account_banned"
         return DualFormatLoginResult(
             success=False,
             login_mode=cred.login_mode.value,
-            step_completed="hotmail_otp_login_failed",
+            step_completed="account_banned" if cl_banned else "hotmail_otp_login_failed",
             otp_code_used=otp_code,
             hotmail_email=target_email,
             rotated_refresh_token=otp_fetch.rotated_refresh_token,
+            account_banned=cl_banned,
             challenge=cl_res.challenge,
             error_code=cl_res.error_code,
             error_message=cl_res.error_message or "Email OTP code login failed",
@@ -3567,27 +3649,40 @@ class TikTokCredentialLoginOrchestrator:
             register_device_live=False,
             execute_network=elevate_network,
         )
+        elev_banned = bool(getattr(elev, "account_banned", False))
+        has_web_sess = bool(cookies.get("sessionid") or cookies.get("sid_tt"))
+        web_tls_ok = (not elev_banned) and (elev.success if elevate_network else bool(elev.success or has_web_sess))
+        step_done = (
+            "account_banned"
+            if elev_banned
+            else (
+                "web_tls_elevated_mobile"
+                if elev.success
+                else ("web_tls_cookie_ready" if web_tls_ok else "web_tls_elevation_failed")
+            )
+        )
         return DualFormatLoginResult(
-            success=bool(elev.success or cookies.get("sessionid") or cookies.get("sid_tt")),
+            success=web_tls_ok,
             login_mode=cred.login_mode.value,
-            step_completed="web_tls_elevated_mobile" if elev.success else "web_tls_cookie_ready",
+            step_completed=step_done,
             account_id=elev.account_id,
             username=cred.username,
             sec_user_id=elev.sec_user_id,
             device_id=elev.device_id or self.sdk.device_id,
             install_id=elev.install_id or self.sdk.install_id,
-            session_id=elev.session_id or cookies.get("sessionid", ""),
-            x_tt_token=elev.x_tt_token,
+            session_id=(elev.session_id or cookies.get("sessionid", "")) if web_tls_ok else "",
+            x_tt_token=elev.x_tt_token if web_tls_ok else "",
             store_idc=elev.store_idc,
             store_country=elev.store_country,
             otp_code_used=otp_used,
             hotmail_email=cred.hotmail_email,
             rotated_refresh_token=rotated_refresh_token,
-            is_mobile_ready=elev.success,
-            persisted_in_store=elev.persisted_in_store,
-            error_code=0 if elev.success else int(getattr(elev, "error_code", 0) or 0),
-            error_message=str(getattr(elev, "error_message", "") or getattr(elev, "message", "") or ""),
-            mobile_cookies=cookies,
+            is_mobile_ready=bool(web_tls_ok and elev.success),
+            persisted_in_store=bool(web_tls_ok and elev.persisted_in_store),
+            account_banned=elev_banned,
+            error_code=0 if web_tls_ok else (int(getattr(elev, "error_code", 0) or (1024 if elev_banned else 1004))),
+            error_message="" if web_tls_ok else str(getattr(elev, "error_message", "") or getattr(elev, "message", "") or "Mobile session elevation failed"),
+            mobile_cookies=cookies if web_tls_ok else {},
         )
 
     def login_with_web_tls(
@@ -3660,6 +3755,25 @@ class TikTokCredentialLoginOrchestrator:
         data = resp.json_data if isinstance(resp.json_data, dict) else {}
         inner = data.get("data") if isinstance(data.get("data"), dict) else {}
         err_code = int(inner.get("error_code") or data.get("error_code") or 0)
+        from .cookie_bridge import detect_banned_account_payload
+
+        web_banned, web_ban_code, web_ban_msg = detect_banned_account_payload(
+            data,
+            error_code=err_code,
+            error_message=str(inner.get("description") or data.get("description") or data.get("message") or ""),
+        )
+        if web_banned:
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed="account_banned",
+                username=cred.username,
+                device_id=self.sdk.device_id,
+                install_id=self.sdk.install_id,
+                account_banned=True,
+                error_code=web_ban_code or 1024,
+                error_message=web_ban_msg,
+            )
         cookies = self._collect_web_cookies()
         if any(cookies.get(k) for k in ("sessionid", "sessionid_ss", "sid_tt")):
             return self._elevate_web_tls_session(
@@ -8007,6 +8121,7 @@ def sanitize_video_for_upload(
     unique_dna: bool = False,
     timeout_sec: float = 120.0,
     fail_closed: bool = False,
+    android_version: str = "14",
 ) -> SanitizedVideoResult:
     """Remux `video_path` into a fresh temporary `.mp4` with clean container metadata and unique MD5/CRC32
     before uploading to TikTok TOS. Automatically transcodes incompatible containers (`.mkv`/`.webm`) or
@@ -8037,6 +8152,7 @@ def sanitize_video_for_upload(
         unique_dna=unique_dna,
         force_transcode=needs_transcode,
         strip_sei=True,
+        android_version=android_version,
     )
     try:
         proc = subprocess.run(
@@ -8057,6 +8173,7 @@ def sanitize_video_for_upload(
                 unique_dna=False,
                 force_transcode=True,
                 strip_sei=False,
+                android_version=android_version,
             )
             retry_proc = subprocess.run(
                 retry_cmd,
@@ -8183,6 +8300,8 @@ class VideoUploadTask:
     preflight_check: bool = False
     transport_preference: str = "auto"
     proxy_url: str | None = None
+    upload_poster: bool = True
+    android_version: str = ""
 
     @property
     def full_caption(self) -> str:
@@ -8322,6 +8441,7 @@ class TikTokVideoUploadOrchestrator:
             src_path = Path(task.video_path)
             if src_path.is_file():
                 eff_fail_closed = (allow_sanitize and task.sanitize_container) if fail_closed is None else fail_closed
+                eff_android_ver = (task.android_version or "").strip() or "14"
                 sanitized = (
                     sanitize_video_for_upload(
                         src_path,
@@ -8329,6 +8449,7 @@ class TikTokVideoUploadOrchestrator:
                         reencode_audio=task.reencode_audio,
                         unique_dna=task.unique_dna,
                         fail_closed=eff_fail_closed,
+                        android_version=eff_android_ver,
                     )
                     if allow_sanitize and (task.sanitize_container or task.unique_dna)
                     else SanitizedVideoResult(path=src_path, is_temp=False)
@@ -8631,10 +8752,50 @@ class TikTokVideoUploadOrchestrator:
             timeout=timeout_sec,
         )
 
+    def _resolve_android_version(self) -> str:
+        raw_os = str(getattr(self.sdk.profile, "os_version", "") or "").strip()
+        m = re.match(r"^(\d+)", raw_os)
+        return m.group(1) if m else "14"
+
+    def _dispatch_tos_with_retry(
+        self,
+        *,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes = b"",
+        timeout_sec: float = 30.0,
+        max_attempts: int = 3,
+    ) -> ApiResponse:
+        resp: ApiResponse | None = None
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                resp = self._dispatch_raw_request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    body=body,
+                    timeout_sec=timeout_sec,
+                )
+                if resp.status_code not in (408, 429, 500, 502, 503, 504):
+                    return resp
+            except Exception as exc:
+                last_exc = exc
+                if attempt == max_attempts - 1:
+                    raise
+            if attempt < max_attempts - 1:
+                time.sleep((0.6 * (2 ** attempt)) + random.uniform(0.1, 0.45))
+        if resp is None:
+            raise RuntimeError(f"TOS request failed for {url}: {last_exc}")
+        return resp
+
     def upload_poster_image_to_vod(
         self,
         sts2_auth: Any,
         poster_bytes: bytes,
+        *,
+        vod_host: str = "",
     ) -> str:
         """Upload a JPEG poster frame (`FileType=image`, `Scene=poster`) to ByteDance VOD/TOS
         (`tos-*-p-0037-*/...`) matching `v3_engine_js.py:695-754` (`upTop`)."""
@@ -8642,7 +8803,8 @@ class TikTokVideoUploadOrchestrator:
 
         if not poster_bytes or not getattr(sts2_auth, "access_key_id", ""):
             return ""
-        vod_host = sts2_auth.upload_hosts[0]
+        eff_vod_host = (vod_host or "").strip() or sts2_auth.upload_hosts[0]
+        is_web_space = str(getattr(sts2_auth, "space_name", "") or "").strip().lower() == "tiktok"
         now_iso = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         apply_req = self.sdk.video_uploader.build_vod_top_v1_request(
             method="GET",
@@ -8655,10 +8817,10 @@ class TikTokVideoUploadOrchestrator:
                 "Scene": "poster",
                 "SpaceName": sts2_auth.space_name,
                 "s": uuid.uuid4().hex[:11],
-                "device_platform": "android",
-                "business_tag": "tiktok_video_cover",
+                "device_platform": "web" if is_web_space else "android",
+                "business_tag": "tiktok_video_cover_web" if is_web_space else "tiktok_video_cover",
             },
-            host=vod_host,
+            host=eff_vod_host,
             date_iso=now_iso,
         )
         apply_hdrs = dict(apply_req["headers"])
@@ -8676,7 +8838,7 @@ class TikTokVideoUploadOrchestrator:
             return ""
         crc_hex = self.sdk.video_uploader.calculate_slice_crc32(poster_bytes)
         tos_url = f"https://{info['upload_host']}/upload/v1/{info['store_uri']}"
-        tos_resp = self._dispatch_raw_request(
+        tos_resp = self._dispatch_tos_with_retry(
             method="POST",
             url=tos_url,
             headers={
@@ -8689,7 +8851,11 @@ class TikTokVideoUploadOrchestrator:
             body=poster_bytes,
             timeout_sec=upload_timeout_for(len(poster_bytes)),
         )
-        if tos_resp.status_code not in (200, 201, 204, 206):
+        tos_json = tos_resp.json_data if isinstance(tos_resp.json_data, dict) else {}
+        tos_code = tos_json.get("code")
+        if tos_resp.status_code not in (200, 201, 204, 206) or (
+            tos_code is not None and int(tos_code) != 2000
+        ):
             return ""
         commit_body = json.dumps({"SessionKey": info["session_key"], "Functions": []}, separators=(",", ":")).encode(
             "utf-8"
@@ -8700,7 +8866,7 @@ class TikTokVideoUploadOrchestrator:
             auth=sts2_auth,
             extra_params={"SpaceName": sts2_auth.space_name},
             body=commit_body,
-            host=vod_host,
+            host=eff_vod_host,
             date_iso=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
         )
         commit_hdrs = dict(commit_req["headers"])
@@ -8713,9 +8879,19 @@ class TikTokVideoUploadOrchestrator:
             timeout_sec=30.0,
         )
         c_json = commit_resp.json_data if isinstance(commit_resp.json_data, dict) else {}
+        c_err = (
+            (c_json.get("ResponseMetadata") or {}).get("Error")
+            if isinstance(c_json.get("ResponseMetadata"), dict)
+            else None
+        )
+        if commit_resp.status_code != 200 or (isinstance(c_err, dict) and (c_err.get("Code") or c_err.get("CodeN"))):
+            return ""
         results = (c_json.get("Result") or {}).get("Results") if isinstance(c_json.get("Result"), dict) else []
         res0 = results[0] if (isinstance(results, list) and results and isinstance(results[0], dict)) else {}
-        return str(res0.get("Uri") or res0.get("StoreUri") or info["store_uri"] or "")
+        uri = str(res0.get("Uri") or res0.get("StoreUri") or info["store_uri"] or "").strip()
+        if uri and re.search(r"-(?:v|ve|vod)-", uri.split("/")[0]):
+            return ""
+        return uri
 
     def execute_upload(
         self,
@@ -8863,10 +9039,13 @@ class TikTokVideoUploadOrchestrator:
                 )
 
             # Overlap local Stage 0 (FFmpeg remux + MP4 probe + disk read) behind Stage 1/2 network RTTs.
+            from dataclasses import replace as _dc_replace
+
+            eff_task = task if task.android_version else _dc_replace(task, android_version=self._resolve_android_version())
             media_executor = ThreadPoolExecutor(max_workers=1)
             media_future = media_executor.submit(
                 self._load_task_video_bytes_and_meta,
-                task,
+                eff_task,
                 allow_sanitize=True,
             )
 
@@ -9057,14 +9236,18 @@ class TikTokVideoUploadOrchestrator:
                 message=f"Probed MP4 ({width}x{height}, {duration_ms}ms, {total_bytes} bytes)",
             )
 
-            eff_slice_size = max(
-                65536,
-                int(
-                    task.slice_size
-                    or task.chunk_size_bytes
-                    or max(int(sts2_auth.slice_size or 0), AUTO_FAST_VIDEO_SLICE_SIZE)
-                ),
-            )
+            explicit_slice = int(task.slice_size or task.chunk_size_bytes or 0)
+            server_slice = int(getattr(sts2_auth, "server_slice_size", 0) or 0)
+            if explicit_slice > 0:
+                eff_slice_size = max(65536, explicit_slice)
+            elif server_slice > 0:
+                eff_slice_size = min(4 * 1024 * 1024, max(65536, server_slice))
+            else:
+                eff_slice_size = max(
+                    65536,
+                    int(sts2_auth.slice_size or 0),
+                    AUTO_FAST_VIDEO_SLICE_SIZE,
+                )
             slices = self.sdk.video_uploader.slice_video_bytes(video_bytes, slice_size=eff_slice_size)
             base_tos_url = f"https://{upload_host}/upload/v1/{store_uri}"
 
@@ -9077,7 +9260,7 @@ class TikTokVideoUploadOrchestrator:
                     "Content-Type": "application/octet-stream",
                     "Cookie": "",
                 }
-                tos_resp = self._dispatch_raw_request(
+                tos_resp = self._dispatch_tos_with_retry(
                     method="POST",
                     url=base_tos_url,
                     headers=direct_headers,
@@ -9119,7 +9302,7 @@ class TikTokVideoUploadOrchestrator:
                         "Authorization": store_auth,
                         "Cookie": "",
                     }
-                    init_resp = self._dispatch_raw_request(
+                    init_resp = self._dispatch_tos_with_retry(
                         method="POST",
                         url=f"{base_tos_url}?uploadmode=part&phase=init",
                         headers=init_headers,
@@ -9314,7 +9497,7 @@ class TikTokVideoUploadOrchestrator:
                     "Cookie": "",
                 }
                 fin_body = ",".join(part_tokens).encode("utf-8")
-                fin_resp = self._dispatch_raw_request(
+                fin_resp = self._dispatch_tos_with_retry(
                     method="POST",
                     url=f"{base_tos_url}?uploadmode=part&phase=finish&uploadid={upload_id}",
                     headers=fin_headers,
@@ -9437,6 +9620,37 @@ class TikTokVideoUploadOrchestrator:
                     stages_completed=stages_completed,
                     raw_publish_response=commit_json,
                 )
+
+            if not cover_uri and task.upload_poster:
+                from pathlib import Path as _Path
+
+                active_file = (
+                    _Path(sanitized.path)
+                    if (sanitized is not None and getattr(sanitized, "path", None))
+                    else (_Path(task.video_path) if task.video_path else None)
+                )
+                if active_file is not None and active_file.is_file():
+                    try:
+                        poster_bytes = extract_video_poster_bytes(active_file, seek_sec=task.cover_tsp)
+                        if poster_bytes:
+                            img_sts2_auth = (
+                                self.sdk.video_uploader.parse_image_authkey_response(auth_json)
+                                or sts2_auth
+                            )
+                            uploaded_poster = self.upload_poster_image_to_vod(
+                                img_sts2_auth,
+                                poster_bytes,
+                                vod_host=vod_host,
+                            )
+                            if uploaded_poster and not re.search(
+                                r"-(?:v|ve|vod)-",
+                                uploaded_poster.split("/")[0],
+                            ):
+                                cover_uri = uploaded_poster
+                    except Exception as poster_exc:
+                        import logging as _logging
+
+                        _logging.getLogger(__name__).warning("Best-effort poster upload skipped: %s", poster_exc)
 
             # --- LIVE STAGE 5: Feed Publication (`/aweme/v1/create/aweme/` or `/tiktok/web/project/post/v1/`) ---
             content_check_id = ""
