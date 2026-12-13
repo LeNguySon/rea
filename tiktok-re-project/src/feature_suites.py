@@ -7484,7 +7484,7 @@ MIN_MP4_HEADER_BYTES: Final[bytes] = (
 )
 
 
-def upload_timeout_for(nbytes: int | None, base_timeout: float = 12.0) -> float:
+def upload_timeout_for(nbytes: int | None, base_timeout: float = 35.0) -> float:
     """Scale HTTP request timeout with payload size so multi-megabyte TOS slice uploads
     over residential/4G proxies do not abort prematurely (`upload_transport.py:21`)."""
     base = float(base_timeout)
@@ -8619,7 +8619,7 @@ class TikTokVideoUploadOrchestrator:
         url: str,
         headers: dict[str, str],
         body: bytes = b"",
-        timeout_sec: float = 20.0,
+        timeout_sec: float = 30.0,
     ) -> ApiResponse:
         return self.sdk.client.transport.execute_prepared(
             {
@@ -8667,7 +8667,7 @@ class TikTokVideoUploadOrchestrator:
             method="GET",
             url=apply_req["url"],
             headers=apply_hdrs,
-            timeout_sec=15.0,
+            timeout_sec=30.0,
         )
         info = self.sdk.video_uploader.parse_apply_upload_inner_response(
             apply_resp.json_data if isinstance(apply_resp.json_data, dict) else {}
@@ -8710,7 +8710,7 @@ class TikTokVideoUploadOrchestrator:
             url=commit_req["url"],
             headers=commit_hdrs,
             body=commit_body,
-            timeout_sec=15.0,
+            timeout_sec=30.0,
         )
         c_json = commit_resp.json_data if isinstance(commit_resp.json_data, dict) else {}
         results = (c_json.get("Result") or {}).get("Results") if isinstance(c_json.get("Result"), dict) else []
@@ -8987,7 +8987,7 @@ class TikTokVideoUploadOrchestrator:
                     method="GET",
                     url=apply_req["url"],
                     headers=apply_headers,
-                    timeout_sec=20.0,
+                    timeout_sec=30.0,
                 )
                 apply_json = apply_resp.json_data if isinstance(apply_resp.json_data, dict) else {}
                 vod_info = self.sdk.video_uploader.parse_apply_upload_inner_response(apply_json)
@@ -9123,7 +9123,7 @@ class TikTokVideoUploadOrchestrator:
                         method="POST",
                         url=f"{base_tos_url}?uploadmode=part&phase=init",
                         headers=init_headers,
-                        timeout_sec=20.0,
+                        timeout_sec=30.0,
                     )
                     init_json = init_resp.json_data if isinstance(init_resp.json_data, dict) else {}
                     init_data = init_json.get("data") if isinstance(init_json.get("data"), dict) else (
@@ -9366,7 +9366,7 @@ class TikTokVideoUploadOrchestrator:
                 url=commit_req["url"],
                 headers=commit_headers,
                 body=commit_body,
-                timeout_sec=20.0,
+                timeout_sec=30.0,
             )
             commit_json = commit_resp.json_data if isinstance(commit_resp.json_data, dict) else {}
             commit_err = (
@@ -9529,6 +9529,12 @@ class TikTokVideoUploadOrchestrator:
                     if isinstance(web_pub_resp.json_data, dict):
                         pub_json = web_pub_resp.json_data
             except Exception as exc:
+                from .transport_pipeline import format_transport_error_detail
+
+                err_code, err_text = format_transport_error_detail(
+                    exc,
+                    proxy_active=bool(getattr(self.sdk.client, "proxy", None)),
+                )
                 return VideoUploadResult(
                     success=False,
                     video_id=final_vid,
@@ -9546,7 +9552,8 @@ class TikTokVideoUploadOrchestrator:
                     is_scheduled=task.schedule_time > 0,
                     is_ambiguous=True,
                     stages_completed=stages_completed,
-                    error_message=f"Stage 5 publish transport error (ambiguous): {exc}",
+                    error_code=err_code,
+                    error_message=f"Stage 5 publish transport error (ambiguous): {err_text}",
                     raw_publish_response=pub_json,
                 )
 

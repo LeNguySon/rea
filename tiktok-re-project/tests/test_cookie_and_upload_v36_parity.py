@@ -366,12 +366,10 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
         self.assertNotIn("video_duration_ms", form)
         self.assertNotIn("new_post_flow", form)
 
-        import gzip as _gzip
-
         pub_req = sdk.prepare_catalog_request("create_aweme", payload={"video_id": "v15044gf0000synth"})
-        self.assertEqual(pub_req["headers"].get("content-encoding"), "gzip")
-        self.assertEqual(pub_req["body"][:2], b"\x1f\x8b")
-        pub_body = _gzip.decompress(pub_req["body"]).decode("utf-8")
+        self.assertNotIn("content-encoding", pub_req["headers"])
+        self.assertNotEqual(pub_req["body"][:2], b"\x1f\x8b")
+        pub_body = pub_req["body"].decode("utf-8")
         self.assertIn("is_hard_code=1", pub_body)
         self.assertNotIn("is_hardcode=", pub_body)
 

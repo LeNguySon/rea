@@ -4440,6 +4440,11 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             proxy=upload_proxy,
             seed=getattr(args, "seed", None),
         )
+        if args.live:
+            eff_timeout = max(float(getattr(sdk.client, "timeout", 15.0) or 15.0), 30.0)
+            sdk.client.timeout = eff_timeout
+            if hasattr(sdk.client.transport, "timeout"):
+                sdk.client.transport.timeout = eff_timeout
         cookie_elevated = False
         try:
             if args.live and args.cookie_file:
@@ -4541,11 +4546,13 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             print(json.dumps(out_payload, indent=2, ensure_ascii=False))
             return 0 if res.success else 1
         except Exception as exc:
+            err_code, err_text = format_transport_error_detail(exc, proxy_active=bool(upload_proxy))
             err_out = {
                 "success": False,
                 "is_ambiguous": False,
                 "cookie_elevated": cookie_elevated,
-                "error_message": f"upload-video failed: {exc}",
+                "error_code": err_code or -99,
+                "error_message": err_text if err_code else f"upload-video failed: {err_text}",
             }
             print(json.dumps(err_out, indent=2, ensure_ascii=False))
             return 1

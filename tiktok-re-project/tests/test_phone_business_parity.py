@@ -141,12 +141,20 @@ class PhoneBusinessParityTests(unittest.TestCase):
     def test_create_aweme_gzip_compression_and_stub_parity(self) -> None:
         sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
         req = sdk.prepare_catalog_request("create_aweme", payload={"video_id": "v15044gf0000gzip"})
-        self.assertEqual(req["headers"].get("content-encoding"), "gzip")
-        self.assertEqual(req["body"][:2], b"\x1f\x8b")
+        self.assertNotIn("content-encoding", req["headers"])
+        self.assertFalse(req["body"].startswith(b"\x1f\x8b"))
         self.assertEqual(req["headers"].get("x-ss-stub"), compute_x_ss_stub(req["body"]))
-        plain = gzip.decompress(req["body"]).decode("utf-8")
+        plain = req["body"].decode("utf-8")
         self.assertIn("video_id=v15044gf0000gzip", plain)
         self.assertIn("is_hard_code=1", plain)
+
+        req_gz = sdk.prepare_catalog_request("create_aweme", payload={"video_id": "v15044gf0000gzip"}, compress_type="gzip")
+        self.assertEqual(req_gz["headers"].get("content-encoding"), "gzip")
+        self.assertEqual(req_gz["body"][:2], b"\x1f\x8b")
+        self.assertEqual(req_gz["headers"].get("x-ss-stub"), compute_x_ss_stub(req_gz["body"]))
+        plain_gz = gzip.decompress(req_gz["body"]).decode("utf-8")
+        self.assertIn("video_id=v15044gf0000gzip", plain_gz)
+        self.assertIn("is_hard_code=1", plain_gz)
 
     def test_like_video_auto_fallbacks_to_post_null_body_on_405_or_empty_but_never_on_challenge(self) -> None:
         sdk = TikTokSDK(use_unidbg=False, fallback_python=True)

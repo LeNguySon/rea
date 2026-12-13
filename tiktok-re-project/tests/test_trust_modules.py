@@ -986,11 +986,9 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertEqual(live_enter["headers"]["tt-ticket-guard-enabled"], "true")
         self.assertTrue(live_enter["headers"]["x-live-ticket"].startswith("live_tkt_"))
 
-        import gzip as _gzip
-
         pub_req = sdk.prepare_catalog_request("create_aweme", payload={"video_id": "v09044g40000test"})
-        self.assertEqual(pub_req["headers"].get("content-encoding"), "gzip")
-        pub_body = _gzip.decompress(pub_req["body"]).decode("utf-8")
+        self.assertNotIn("content-encoding", pub_req["headers"])
+        pub_body = pub_req["body"].decode("utf-8")
         self.assertIn("video_publish_codec", pub_req["applied_enrichers"])
         self.assertIn("video_codec=c2.", pub_body)
         self.assertIn("is_hard_code=1", pub_body)
@@ -1017,8 +1015,8 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertIn("AWS4-HMAC-SHA256", upload_bundle["phase3_tos_multipart"]["init_request"]["headers"]["Authorization"])
         self.assertEqual(upload_bundle["phase3_tos_multipart"]["slice_count"], 1)
         p5_req = upload_bundle["phase5_create_aweme_request"]
-        self.assertEqual(p5_req["headers"].get("content-encoding"), "gzip")
-        p5_body = _gzip.decompress(p5_req["body"]).decode("utf-8")
+        self.assertNotIn("content-encoding", p5_req["headers"])
+        p5_body = p5_req["body"].decode("utf-8")
         self.assertIn("video_publish_codec", p5_req["applied_enrichers"])
         self.assertIn("device_score=", p5_body)
         self.assertEqual(p5_req["headers"]["x-ss-stub"], compute_x_ss_stub(p5_req["body"]))
@@ -1447,12 +1445,10 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertIn("/aweme/v1/aweme/top/", pin_req["url"])
         self.assertIn("top_status=1", pin_req["body"].decode("utf-8"))
 
-        import gzip as _gzip
-
         sched_spec = PublishVideoSpec(video_id="v09044_sched", caption="Scheduled #creator @tiktok", privacy=VideoPrivacy.PUBLIC)
         sched_req = avm.prepare_scheduled_publish(sched_spec, schedule_timestamp=1796000000, ts=1795654558)
-        self.assertEqual(sched_req["headers"].get("content-encoding"), "gzip")
-        sched_body = _gzip.decompress(sched_req["body"]).decode("utf-8")
+        self.assertNotIn("content-encoding", sched_req["headers"])
+        sched_body = sched_req["body"].decode("utf-8")
         self.assertIn("schedule_time=1796000000", sched_body)
         self.assertIn("post_mode=1", sched_body)
 

@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
+import io
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 from typing import Any
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from src.api_catalog import AppLogPreconditionBuilder, TikTokVideoUploadEngine
 from src.feature_suites import (
@@ -11,9 +17,11 @@ from src.feature_suites import (
     TikTokVideoUploadOrchestrator,
     VideoUploadTask,
     build_sanitize_command,
+    upload_timeout_for,
 )
 from src.sdk import TikTokSDK
 from src.transport_pipeline import ApiResponse, PrimpBoringSSLTransport
+from src.ttencrypt import compute_x_ss_stub
 
 
 class UploadHardeningGuardsTest(unittest.TestCase):
@@ -204,6 +212,90 @@ class UploadHardeningGuardsTest(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         ext_session.request.assert_called_once()
         base_session.request.assert_not_called()
+
+    def test_create_aweme_default_is_uncompressed_form_to_avoid_status_code_5(self) -> None:
+        import gzip
+
+        sdk = TikTokSDK.from_store(auto_register=False)
+        req = sdk.prepare_catalog_request("create_aweme", payload={"video_id": "v26044gc0000test"})
+        self.assertNotIn("content-encoding", req["headers"])
+        self.assertFalse(req["body"].startswith(b"\x1f\x8b"))
+        self.assertIn("video_id=v26044gc0000test", req["body"].decode("utf-8"))
+        self.assertEqual(req["headers"].get("x-ss-stub"), compute_x_ss_stub(req["body"]))
+
+        opt_gzip = sdk.prepare_catalog_request(
+            "create_aweme",
+            payload={"video_id": "v26044gc0000test"},
+            compress_type="gzip",
+        )
+        self.assertEqual(opt_gzip["headers"].get("content-encoding"), "gzip")
+        self.assertTrue(opt_gzip["body"].startswith(b"\x1f\x8b"))
+        self.assertIn("video_id=v26044gc0000test", gzip.decompress(opt_gzip["body"]).decode("utf-8"))
+
+    def test_upload_timeout_for_small_and_tail_chunks_never_drops_to_12s(self) -> None:
+        self.assertEqual(upload_timeout_for(0), 35.0)
+        self.assertEqual(upload_timeout_for(64 * 1024), 35.0)
+        self.assertEqual(upload_timeout_for(256 * 1024), 35.0)
+        self.assertGreater(upload_timeout_for(15 * 1024 * 1024), 120.0)
+        self.assertEqual(upload_timeout_for(64 * 1024, base_timeout=12.0), 12.0)
+
+    def test_upload_video_cli_formats_curl_timeout_as_proxy_error(self) -> None:
+        from src.sdk import _dispatch_cli_args
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proxy_file = Path(tmpdir) / "proxy.txt"
+            proxy_file.write_text("http://user:pass@127.0.0.1:8888", encoding="utf-8")
+
+            mock_sdk = SimpleNamespace(
+                client=SimpleNamespace(timeout=15.0, transport=SimpleNamespace(timeout=15.0)),
+                ensure_session_trust_ready=MagicMock(),
+                upload_video=MagicMock(
+                    side_effect=RuntimeError(
+                        "Failed to perform, curl: (28) Operation timed out after 12011 milliseconds with 0 bytes received."
+                    )
+                ),
+            )
+            args = SimpleNamespace(
+                cmd="upload-video",
+                live=True,
+                require_proxy=True,
+                proxy=None,
+                proxy_file=str(proxy_file),
+                cookie_file=None,
+                studio_web=False,
+                video="dummy.mp4",
+                caption="",
+                tags="",
+                privacy=0,
+                schedule_time=0,
+                no_sanitize=False,
+                reencode_audio=False,
+                unique_dna=False,
+                allow_comment=True,
+                allow_duet=True,
+                allow_stitch=True,
+                cover_tsp=0.5,
+                aigc_label=0,
+                binary_only=False,
+                slice_size=0,
+                region="US",
+                country=None,
+                db=None,
+                device_id=None,
+                seed=None,
+            )
+            stdout_buf = io.StringIO()
+            with (
+                patch("src.sdk.TikTokSDK.from_store", return_value=mock_sdk),
+                contextlib.redirect_stdout(stdout_buf),
+            ):
+                rc = _dispatch_cli_args(args)
+            self.assertEqual(rc, 1)
+            out = json.loads(stdout_buf.getvalue())
+            self.assertFalse(out["success"])
+            self.assertEqual(out["error_code"], -408)
+            self.assertIn("Proxy quá chậm hoặc đã chết", out["error_message"])
+            self.assertNotIn("curl: (28)", out["error_message"])
 
 
 if __name__ == "__main__":
