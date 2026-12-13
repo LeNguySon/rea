@@ -2126,6 +2126,102 @@ def _collapse_response_headers(raw_hdrs: Any) -> dict[str, str]:
     return {str(k).lower(): str(v) for k, v in dict(raw_hdrs).items()}
 
 
+def format_transport_error_detail(
+    exc_or_msg: str | BaseException,
+    *,
+    proxy_active: bool = False,
+) -> tuple[int, str]:
+    raw = str(exc_or_msg or "").strip()
+    redacted = re.sub(r"://[^/@\s]+@", "://***:***@", raw)
+    low = redacted.lower()
+
+    if (
+        "407" in low
+        or "proxy authentication" in low
+        or "proxy auth" in low
+        or "not in your list" in low
+    ):
+        return (
+            -407,
+            "Proxy từ chối xác thực (HTTP 407 — sai tài khoản/mật khẩu hoặc IP chưa được cấp phép)",
+        )
+    if any(
+        tok in low
+        for tok in (
+            "10061",
+            "actively refused",
+            "connection refused",
+            "no route to host",
+            "network is unreachable",
+            "host unreachable",
+            "proxyconnect",
+            "err_proxy_connection_failed",
+        )
+    ):
+        msg = (
+            "Proxy chết / không kết nối được tới máy chủ proxy"
+            if proxy_active
+            else "Không kết nối được tới máy chủ đích (kết nối bị từ chối)"
+        )
+        return (-408, msg)
+    if any(tok in low for tok in ("timed out", "timeout", "deadline elapsed")):
+        msg = (
+            "Proxy quá chậm hoặc đã chết — hết thời gian chờ phản hồi"
+            if proxy_active
+            else "Hết thời gian chờ phản hồi mạng"
+        )
+        return (-408, msg)
+    if any(
+        tok in low
+        for tok in (
+            "getaddrinfo",
+            "dns error",
+            "failed to lookup address",
+            "could not resolve proxy",
+            "name or service not known",
+        )
+    ):
+        msg = (
+            "Proxy lỗi DNS — không phân giải được tên miền"
+            if proxy_active
+            else "Lỗi DNS — không phân giải được tên miền"
+        )
+        return (-408, msg)
+    if any(
+        tok in low
+        for tok in (
+            "http 502",
+            " 502 ",
+            "502 bad gateway",
+            "http 503",
+            "503 service",
+            "http 504",
+            "504 gateway",
+            "connection reset",
+            "unexpected eof",
+            "empty reply",
+            "broken pipe",
+            "10054",
+        )
+    ):
+        msg = (
+            "Proxy lỗi đường hầm hoặc ngắt kết nối đột ngột (502/503/EOF)"
+            if proxy_active
+            else "Máy chủ ngắt kết nối đột ngột (EOF/Reset)"
+        )
+        return (-408, msg)
+    if any(tok in low for tok in ("ssl", "tls", "certificate", "handshake")):
+        msg = (
+            "Lỗi bắt tay SSL/TLS qua proxy khi kết nối TikTok"
+            if proxy_active
+            else "Lỗi bắt tay SSL/TLS khi kết nối TikTok"
+        )
+        return (-408, msg)
+
+    first_line = next((line.strip() for line in redacted.splitlines() if line.strip()), "")
+    return (0, first_line[:240] or "Lỗi kết nối mạng")
+
+
 class CurlCffiCronetTransport(TikTokTransportAdapter):
     """Secondary In-Process BoringSSL (`libcurl-impersonate`) Transport Adapter with explicit
     Android Cronet HTTP/2 frame parameters (`SETTINGS`, `WINDOW_UPDATE=15663105`, `masp` pseudo-headers)

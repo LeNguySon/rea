@@ -343,6 +343,7 @@ from .transport_pipeline import (
     ResilientExecutionRunner,
     RetryPolicy,
     SearchHardwareContextEnricher,
+    format_transport_error_detail,
     SecUidPairEnricher,
     StoreRegionPassportEnricher,
     TTNetInterceptorPipeline,
@@ -3707,6 +3708,8 @@ def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
         cap_err = io.StringIO()
         exit_code = 1
         saved_env: dict[str, str | None] = {}
+        parsed = None
+        str_args: list[str] = []
         try:
             req = json.loads(line)
             job_args = req.get("args") if isinstance(req, dict) else None
@@ -3731,7 +3734,28 @@ def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
             if code is not None and not is_int_code:
                 cap_err.write(str(code) + "\n")
         except Exception as exc:
-            cap_err.write(f"{type(exc).__name__}: {exc}\n")
+            proxy_active = bool(
+                getattr(parsed, "proxy_file", None)
+                or getattr(parsed, "proxy", None)
+                or "--proxy-file" in str_args
+                or "--proxy" in str_args
+            )
+            _ec, formatted = format_transport_error_detail(exc, proxy_active=proxy_active)
+            cap_err.write(f"{type(exc).__name__}: {formatted}\n")
+            if not cap_out.getvalue().strip():
+                cap_out.write(
+                    json.dumps(
+                        {
+                            "success": False,
+                            "is_ambiguous": False,
+                            "error_code": _ec or -99,
+                            "message": formatted,
+                            "error_message": formatted,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
             exit_code = 1
         finally:
             for ek, prev_v in saved_env.items():
@@ -3740,13 +3764,16 @@ def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
                 else:
                     os.environ[ek] = prev_v
         if exit_code != 0 and not cap_out.getvalue().strip():
-            err_msg = cap_err.getvalue().strip() or f"CLI exited with code {exit_code}"
+            err_raw = cap_err.getvalue().strip() or f"CLI exited with code {exit_code}"
+            _ec, formatted = format_transport_error_detail(err_raw)
             cap_out.write(
                 json.dumps(
                     {
                         "success": False,
                         "is_ambiguous": False,
-                        "error_message": err_msg,
+                        "error_code": _ec or -99,
+                        "message": formatted,
+                        "error_message": formatted,
                     },
                     ensure_ascii=False,
                 )
@@ -3770,12 +3797,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _dispatch_cli_args(args)
     except Exception as exc:
+        _ec, formatted = format_transport_error_detail(
+            exc,
+            proxy_active=bool(getattr(args, "proxy_file", None) or getattr(args, "proxy", None)),
+        )
         print(
             json.dumps(
                 {
                     "success": False,
                     "is_ambiguous": False,
-                    "error_message": f"{args.cmd} failed: {exc}",
+                    "error_code": _ec or -99,
+                    "message": formatted,
+                    "error_message": f"{args.cmd} failed: {formatted}",
                 },
                 ensure_ascii=False,
             )
@@ -4221,29 +4254,47 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             if (args.live or args.register_live)
             else raw_cookie_proxy
         )
-        sdk = TikTokSDK.from_store(
-            region=(args.country or args.region).upper(),
-            db_path=args.db,
-            device_id=args.device_id,
-            auto_register=False,
-            proxy=cookie_proxy,
-            seed=getattr(args, "seed", None),
-        )
-        if args.live and sdk.device_id and not args.register_live:
-            sdk.ensure_session_trust_ready(send_applog=True)
-        res = sdk.convert_browser_cookies_to_mobile_session(
-            raw_cookie,
-            proxy_url=cookie_proxy,
-            country_code=args.country or args.region,
-            register_device_live=args.register_live,
-            execute_network=args.live,
-            send_dsign=args.live,
-        )
-        payload_out = res.to_dict()
-        if args.adb_serial:
-            payload_out["adb_injection"] = sdk.generate_adb_cookie_injection(raw_cookie, serial=args.adb_serial)
-        print(json.dumps(payload_out, indent=2, ensure_ascii=False))
-        return 0 if res.success else 1
+        try:
+            sdk = TikTokSDK.from_store(
+                region=(args.country or args.region).upper(),
+                db_path=args.db,
+                device_id=args.device_id,
+                auto_register=False,
+                proxy=cookie_proxy,
+                seed=getattr(args, "seed", None),
+            )
+            if args.live and sdk.device_id and not args.register_live:
+                sdk.ensure_session_trust_ready(send_applog=True)
+            res = sdk.convert_browser_cookies_to_mobile_session(
+                raw_cookie,
+                proxy_url=cookie_proxy,
+                country_code=args.country or args.region,
+                register_device_live=args.register_live,
+                execute_network=args.live,
+                send_dsign=args.live,
+            )
+            payload_out = res.to_dict()
+            if not str(payload_out.get("error_message") or "").strip():
+                payload_out["error_message"] = str(payload_out.get("message") or "")
+            if args.adb_serial:
+                payload_out["adb_injection"] = sdk.generate_adb_cookie_injection(raw_cookie, serial=args.adb_serial)
+            print(json.dumps(payload_out, indent=2, ensure_ascii=False))
+            return 0 if res.success else 1
+        except Exception as exc:
+            err_code, err_text = format_transport_error_detail(exc, proxy_active=bool(cookie_proxy))
+            print(
+                json.dumps(
+                    {
+                        "success": False,
+                        "error_code": err_code or -99,
+                        "message": err_text,
+                        "error_message": err_text,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 1
     if args.cmd == "tenants":
         store = DeviceStore(args.db)
         rows = []
@@ -4312,34 +4363,54 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             else raw_login_proxy
         )
         login_ticket = resolve_secret_cli_arg(args.bdturing_ticket, args.bdturing_ticket_file) or ""
-        sdk = TikTokSDK.from_store(
-            region=args.region,
-            db_path=args.db,
-            device_id=args.device_id,
-            auto_register=args.live,
-            encrypt_register=True,
-            proxy=login_proxy,
-            seed=getattr(args, "seed", None),
-        )
-        if args.live:
-            if login_proxy:
-                sdk.align_proxy_and_warn_geo(login_proxy)
-            sdk.ensure_veteran_trust_ready(age_days=args.age_days)
-            login_res = sdk.login_account_credential(
-                parsed_cred,
-                hotmail_accounts_file=args.hotmail_file,
-                proxy_url=login_proxy,
-                bdturing_verify_ticket=login_ticket,
-                prefer_direct_email_code_login=args.direct_email_otp,
-                reset_password_on_otp=args.reset_password,
-                send_applog_warmup=True,
-                otp_timeout_sec=args.otp_timeout,
-                elevate_network=True,
-                issue_api_key=True,
-                web_tls=args.web_tls,
+        try:
+            sdk = TikTokSDK.from_store(
+                region=args.region,
+                db_path=args.db,
+                device_id=args.device_id,
+                auto_register=args.live,
+                encrypt_register=True,
+                proxy=login_proxy,
+                seed=getattr(args, "seed", None),
             )
-            print(json.dumps(login_res.to_dict(), indent=2, ensure_ascii=False))
-            return 0 if login_res.success else 1
+            if args.live:
+                if login_proxy:
+                    sdk.align_proxy_and_warn_geo(login_proxy)
+                sdk.ensure_veteran_trust_ready(age_days=args.age_days)
+                login_res = sdk.login_account_credential(
+                    parsed_cred,
+                    hotmail_accounts_file=args.hotmail_file,
+                    proxy_url=login_proxy,
+                    bdturing_verify_ticket=login_ticket,
+                    prefer_direct_email_code_login=args.direct_email_otp,
+                    reset_password_on_otp=args.reset_password,
+                    send_applog_warmup=True,
+                    otp_timeout_sec=args.otp_timeout,
+                    elevate_network=True,
+                    issue_api_key=True,
+                    web_tls=args.web_tls,
+                )
+                login_out = login_res.to_dict()
+                if not str(login_out.get("message") or "").strip():
+                    login_out["message"] = str(login_out.get("error_message") or "")
+                print(json.dumps(login_out, indent=2, ensure_ascii=False))
+                return 0 if login_res.success else 1
+        except Exception as exc:
+            err_code, err_text = format_transport_error_detail(exc, proxy_active=bool(login_proxy))
+            print(
+                json.dumps(
+                    {
+                        "success": False,
+                        "step_completed": "transport_error" if err_code else "login_failed",
+                        "error_code": err_code or -99,
+                        "message": err_text,
+                        "error_message": err_text,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 1
         plan = sdk.prepare_account_login_plan(
             parsed_cred,
             hotmail_accounts_file=args.hotmail_file,

@@ -412,13 +412,18 @@ class TikTokPassportAuthSuite:
         inner = raw.get("data") if isinstance(raw.get("data"), dict) else {}
         msg = str(raw.get("message") or "").strip().lower()
         err_code = int(inner.get("error_code") or raw.get("error_code") or 0)
-        err_desc = str(
-            inner.get("description")
-            or raw.get("description")
-            or raw.get("message")
-            or resp.error
-            or (f"Empty response body (HTTP {resp.status_code})" if not raw else "")
-        )
+        if resp.status_code == 407:
+            err_desc = "Proxy từ chối xác thực (HTTP 407 — sai tài khoản/mật khẩu hoặc IP chưa được cấp phép)"
+        elif resp.status_code in (502, 503, 504) and not raw:
+            err_desc = f"Proxy hoặc máy chủ TikTok trả lỗi HTTP {resp.status_code} (thân rỗng)"
+        else:
+            err_desc = str(
+                inner.get("description")
+                or raw.get("description")
+                or raw.get("message")
+                or resp.error
+                or (f"Empty response body (HTTP {resp.status_code})" if not raw else "")
+            )
         diag_method = "email" if "email" in step else "mobile"
         diag_verdict = TikTokPassportDiagnostics.analyze_response(
             resp.status_code,

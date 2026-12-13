@@ -1062,7 +1062,20 @@ class TikTokTokenBeatManager:
             beat_req = self.prepare_token_beat_v2_request(cookies, host=cluster, use_v2=True)
             beat_resp = self.sdk.client.execute(beat_req)
             low_beat_hdrs = {k.lower(): v for k, v in (beat_resp.headers or {}).items()}
-            if beat_resp.status_code in (403, 502) or low_beat_hdrs.get("tt_block") == "2022":
+            if beat_resp.status_code == 407:
+                return TokenBeatResult(
+                    success=False,
+                    error_code=407,
+                    error_message="Proxy từ chối xác thực (HTTP 407 — sai tài khoản/mật khẩu hoặc IP chưa được cấp phép)",
+                    cluster_used=cluster,
+                )
+            if beat_resp.status_code in (403, 502, 503, 504) or low_beat_hdrs.get("tt_block") == "2022":
+                last_res = TokenBeatResult(
+                    success=False,
+                    error_code=beat_resp.status_code,
+                    error_message=f"Proxy hoặc máy chủ TikTok trả lỗi HTTP {beat_resp.status_code} ({cluster})",
+                    cluster_used=cluster,
+                )
                 self.sdk.waf_breaker.record_block(cluster)
                 continue
             if beat_resp.status_code == 404 and not self.sdk._x_tt_token:
@@ -1087,7 +1100,20 @@ class TikTokTokenBeatManager:
             info_req = self.prepare_account_info_v2_request(cookies, host=cluster, inject_cookies=False)
             info_resp = self.sdk.client.execute(info_req)
             low_info_hdrs = {k.lower(): v for k, v in (info_resp.headers or {}).items()}
-            if info_resp.status_code in (403, 502) or low_info_hdrs.get("tt_block") == "2022":
+            if info_resp.status_code == 407:
+                return TokenBeatResult(
+                    success=False,
+                    error_code=407,
+                    error_message="Proxy từ chối xác thực (HTTP 407 — sai tài khoản/mật khẩu hoặc IP chưa được cấp phép)",
+                    cluster_used=cluster,
+                )
+            if info_resp.status_code in (403, 502, 503, 504) or low_info_hdrs.get("tt_block") == "2022":
+                last_res = TokenBeatResult(
+                    success=False,
+                    error_code=info_resp.status_code,
+                    error_message=f"Proxy hoặc máy chủ TikTok trả lỗi HTTP {info_resp.status_code} ({cluster})",
+                    cluster_used=cluster,
+                )
                 self.sdk.waf_breaker.record_block(cluster)
                 continue
 
