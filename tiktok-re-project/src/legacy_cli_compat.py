@@ -1269,6 +1269,10 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
         sp.add_argument("--account-id", type=str, default="", help="Account ID or username")
         _add_creator_net_args(sp)
         sp.add_argument("--tz-offset", type=int, default=0, help="Timezone offset seconds")
+        if t411_cmd == "stats":
+            sp.add_argument("--include-videos", action="store_true", help="Include creator remote videos in stats output")
+            sp.add_argument("--videos-size", type=int, default=50, help="Max remote videos to fetch when --include-videos is set")
+            sp.add_argument("--include-privacy-inbox", action="store_true", help="Include privacy settings, inbox counts, and mobile wallet")
         sp.add_argument("--json", action="store_true")
 
     p_cvid = sub_cr.add_parser("videos", help="List creator published videos from TikTok Studio")
@@ -2249,11 +2253,17 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         if subact in ("stats", "analytics", "monetization"):
             from .creator_cli_ops import build_full_creator_stats, json_dumps_pretty
 
+            include_videos = bool(getattr(args, "include_videos", False)) if subact == "stats" else False
+            videos_size = max(1, min(100, int(getattr(args, "videos_size", 50) or 50)))
+            include_privacy_inbox = bool(getattr(args, "include_privacy_inbox", False)) if subact == "stats" else False
             report_dict = build_full_creator_stats(
                 sdk,
                 profile_id=getattr(args, "profile", 0),
                 account_id=getattr(args, "account_id", "") or sdk.device_id,
                 tz_offset=int(getattr(args, "tz_offset", 0) or 0),
+                include_videos=include_videos,
+                videos_size=videos_size,
+                include_privacy_inbox=include_privacy_inbox,
             )
             if subact in ("analytics", "monetization"):
                 print(json_dumps_pretty(report_dict[subact]))

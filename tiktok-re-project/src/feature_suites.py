@@ -7332,13 +7332,15 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
         *,
         date_range: str = "DATA_DATE_RANGE_28D",
         tz_offset: int = 0,
+        mobile_only: bool | None = None,
     ) -> dict[str, Any]:
         """Execute `/tiktok/v1/analytics/insights/` + `/aweme/v2/data/insight/` and return parsed overview
         including FYF shadowban verdict and optimal posting hour."""
         from .remote_mobile_signer import is_cloud_mobile_signing_enabled, is_remote_sign_only
 
+        use_mobile = (is_cloud_mobile_signing_enabled() or is_remote_sign_only()) if mobile_only is None else bool(mobile_only)
         type_reqs = [{"insight_type": t, "data_date_range": date_range} for t in self.OVERVIEW_INSIGHT_TYPES]
-        spec_name = "mobile_analytics_insights_v1" if (is_cloud_mobile_signing_enabled() or is_remote_sign_only()) else "studio_analytics_insights_v1"
+        spec_name = "mobile_analytics_insights_v1" if use_mobile else "studio_analytics_insights_v1"
         resp = self.sdk.call_catalog(
             spec_name,
             params={
@@ -7400,11 +7402,13 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
         *,
         date_range: str = "DATA_DATE_RANGE_7D",
         tz_offset: int = 0,
+        mobile_only: bool | None = None,
     ) -> tuple[str, dict[str, str], dict[str, str]]:
         from .remote_mobile_signer import is_cloud_mobile_signing_enabled, is_remote_sign_only
 
+        use_mobile = (is_cloud_mobile_signing_enabled() or is_remote_sign_only()) if mobile_only is None else bool(mobile_only)
         demo_reqs = [{"insight_type": t, "data_date_range": date_range} for t in self.DEMOGRAPHIC_INSIGHT_TYPES]
-        spec_name = "mobile_analytics_insights_v1" if (is_cloud_mobile_signing_enabled() or is_remote_sign_only()) else "studio_analytics_insights_v1"
+        spec_name = "mobile_analytics_insights_v1" if use_mobile else "studio_analytics_insights_v1"
         aweme_reqs = [
             {"insigh_type": "follower_city_percent"},
             {"insigh_type": "follower_age_distribution"},
@@ -7433,18 +7437,21 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
         date_range: str = "DATA_DATE_RANGE_7D",
         tz_offset: int = 0,
         ts: int | None = None,
+        mobile_only: bool | None = None,
     ) -> dict[str, Any]:
         """Prepare both demographics (`/tiktok/v1/analytics/insights/`) and mobile demographics/active-hours/competitors (`/aweme/v2/data/insight/`) requests."""
-        spec_name, demo_params, aweme_params = self._audience_insight_specs(date_range=date_range, tz_offset=tz_offset)
+        spec_name, demo_params, aweme_params = self._audience_insight_specs(
+            date_range=date_range, tz_offset=tz_offset, mobile_only=mobile_only
+        )
         return {
             "demographics_request": self.sdk.prepare_catalog_request(spec_name, params=demo_params, ts=ts),
             "active_hours_and_competitors_request": self.sdk.prepare_catalog_request("data_insight_v2", params=aweme_params, ts=ts),
         }
 
-    def fetch_audience_intelligence(self, *, tz_offset: int = 0) -> dict[str, Any]:
+    def fetch_audience_intelligence(self, *, tz_offset: int = 0, mobile_only: bool | None = None) -> dict[str, Any]:
         """Fetch audience demographics (countries, cities, age, gender), optimal posting hours,
         and peer competitor intelligence."""
-        spec_name, demo_params, aweme_params = self._audience_insight_specs(tz_offset=tz_offset)
+        spec_name, demo_params, aweme_params = self._audience_insight_specs(tz_offset=tz_offset, mobile_only=mobile_only)
         r_demo = self.sdk.call_catalog(spec_name, params=demo_params)
         r_aweme = self.sdk.call_catalog("data_insight_v2", params=aweme_params)
         demo_data = r_demo.json_data if isinstance(r_demo.json_data, dict) else {}

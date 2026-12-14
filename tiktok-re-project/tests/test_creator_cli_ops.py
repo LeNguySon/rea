@@ -1082,4 +1082,223 @@ def test_build_full_creator_stats_emits_verified_zero_flags_when_endpoints_succe
     assert stats["monetization"]["earned_cents"] == 0
 
 
+def test_build_full_creator_stats_single_health_call_and_bounded_pool() -> None:
+    import concurrent.futures
+    import os
+    import threading
+    import src.creator_cli_ops as creator_cli_ops
+
+    sdk = _FakeSdk()
+    health_calls = 0
+    orig_health = creator_cli_ops.fetch_violations_and_health
+    orig_executor = creator_cli_ops.ThreadPoolExecutor
+    pool_workers: list[int] = []
+    nested_detected = False
+    pool_tls = threading.local()
+
+    class _TrackedExecutor:
+        def __init__(self, max_workers: int = 1, *args, **kwargs):
+            nonlocal nested_detected
+            if getattr(pool_tls, "in_worker", False):
+                nested_detected = True
+            pool_workers.append(int(max_workers))
+            self._inner = orig_executor(max_workers=max_workers, *args, **kwargs)
+
+        def submit(self, fn, /, *args, **kwargs):
+            def _wrapped(*a, **kw):
+                prev = getattr(pool_tls, "in_worker", False)
+                pool_tls.in_worker = True
+                try:
+                    return fn(*a, **kw)
+                finally:
+                    pool_tls.in_worker = prev
+
+            return self._inner.submit(_wrapped, *args, **kwargs)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+    def _counting_health(*args, **kwargs):
+        nonlocal health_calls
+        health_calls += 1
+        return orig_health(*args, **kwargs)
+
+    with (
+        patch.dict(os.environ, {"TUP_STATS_INNER_WORKERS": "2"}, clear=False),
+        patch.object(creator_cli_ops, "ThreadPoolExecutor", _TrackedExecutor),
+        patch.object(creator_cli_ops, "fetch_violations_and_health", side_effect=_counting_health),
+    ):
+        stats = creator_cli_ops.build_full_creator_stats(
+            sdk,  # type: ignore[arg-type]
+            account_id="100998877",
+            tz_offset=25200,
+            include_videos=True,
+            videos_size=25,
+            include_privacy_inbox=True,
+        )
+
+    assert health_calls == 1
+    assert nested_detected is False
+    assert pool_workers and max(pool_workers) <= 2
+    assert stats["videos"]["available"] is True
+    assert stats["videos"]["item_count"] == 1
+    assert stats["privacy_inbox"]["available"] is True
+    assert isinstance(stats["privacy_inbox"]["wallet"], dict)
+
+
+def test_mobile_only_creator_stats_uses_mobile_wallet_and_zero_web_xbogus() -> None:
+    import os
+    from src.api_catalog import get_api_spec
+    from src.sdk import TikTokSDK
+
+    sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+    catalog_calls: list[str] = []
+
+    def fake_catalog(name: str, **_kw):
+        catalog_calls.append(name)
+        spec = get_api_spec(name)
+        if spec.host_type in ("web", "webcast_web"):
+            raise PermissionError("Web X-Bogus signing runs in GoLogin Orbita 139 browser.")
+        responses = {
+            "mobile_analytics_insights_v1": {"status_code": 0, "vv_history": [{"date": 1795651200, "value": 1200}]},
+            "data_insight_v2": {"status_code": 0, "vv_history": [{"date": 1795651200, "value": 1200}]},
+            "user_profile_self_v1": {
+                "status_code": 0,
+                "user": {"follower_count": 320, "total_favorited": 900, "aweme_count": 12, "unique_id": "mob_creator"},
+            },
+            "mobile_m10n_balance_details": {"status_code": 500, "status_msg": "rewards endpoint closed"},
+            "mobile_m10n_reward_analytics": {"status_code": 500, "status_msg": "rewards endpoint closed"},
+            "mobile_m10n_all_programs": {"status_code": 0, "programs": []},
+            "mobile_m10n_settings": {"status_code": 0},
+            "mobile_moderation_penalties": {"status_code": 0, "posts_with_penalties": []},
+            "violation_list_v1": {"status_code": 0, "violation_list": []},
+            "creator_monetization_violations": {"status_code": 0, "violation_infos": []},
+            "mobile_wallet_total_balance": {"status_code": 0, "data": {"total_balance": "42.50", "currency": "EUR"}},
+            "wallet_gateway_home_asset": {
+                "status_code": 0,
+                "data": {
+                    "assets": {
+                        "cash_assets": {"estimated_amount": {"amount": {"currency_code": "EUR", "amount": "42.50"}}},
+                        "virtual_assets": {"virtual_assets": [{"asset_type": 1, "balance": 15}]},
+                    }
+                },
+            },
+            "wallet_abs_status": {"status_code": 0, "data": {"is_abs_on": True, "abs_status": "active"}},
+            "wallet_gateway_home_valuable": {"status_code": 0, "data": {"available_amount": "0"}},
+            "wallet_gateway_top_notices": {"status_code": 0, "data": {"notices": []}},
+            "privacy_unified_config": {"status_code": 0, "configs": "{}"},
+            "privacy_user_settings_v2": {"status_code": 0, "privacy_settings": {}},
+            "privacy_setting_restriction": {"status_code": 0},
+            "notice_count": {"status_code": 0, "unread_all": 0},
+            "notice_janus_multi": {"status_code": 0, "notice_lists": []},
+            "notice_skylight_v1": {"status_code": 0, "skylight_items": []},
+            "notice_entrance_list_v1": {"status_code": 0, "entrance_list": []},
+        }
+        return SimpleNamespace(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            body=b"{}",
+            json_data=responses.get(name, {"status_code": 0}),
+            error="",
+        )
+
+    sdk.call_catalog = fake_catalog  # type: ignore[method-assign]
+    with patch.dict(os.environ, {"TIKTOK_REMOTE_SIGN_ONLY": "1"}, clear=False):
+        stats = build_full_creator_stats(sdk, account_id="100998877", include_privacy_inbox=True)
+
+    assert stats["analytics"]["available"] is True
+    assert stats["monetization"]["has_balance"] is True
+    assert stats["monetization"]["balance_cents"] == 4250
+    assert stats["monetization"]["currency"] == "EUR"
+    assert stats["privacy_inbox"]["wallet"]["abs_status"] == "active"
+    assert catalog_calls.count("wallet_gateway_home_asset") == 1
+    assert catalog_calls.count("wallet_abs_status") == 1
+
+    def fail_wallet_catalog(name: str, **_kw):
+        if name in (
+            "mobile_wallet_total_balance",
+            "wallet_gateway_home_asset",
+            "wallet_abs_status",
+            "mobile_m10n_balance_details",
+            "mobile_m10n_reward_analytics",
+        ):
+            return SimpleNamespace(status_code=503, headers={}, body=b"", json_data={}, error="HTTP 503")
+        return fake_catalog(name, **_kw)
+
+    sdk_fail = TikTokSDK(use_unidbg=False, fallback_python=True)
+    sdk_fail.call_catalog = fail_wallet_catalog  # type: ignore[method-assign]
+    with patch.dict(os.environ, {"TIKTOK_REMOTE_SIGN_ONLY": "1"}, clear=False):
+        partial = build_full_creator_stats(sdk_fail, account_id="100998877")
+    assert partial["monetization"]["has_balance"] is False
+    assert partial["monetization"]["has_earnings"] is False
+
+
+def test_classify_creator_errors_flags() -> None:
+    from src.creator_cli_ops import classify_creator_errors
+
+    exp = classify_creator_errors(["TikTok status_code=8: login required"], any_available=False)
+    assert exp["session_expired"] is True
+    assert exp["transient_error"] is False
+
+    rl = classify_creator_errors(["HTTP 429 too many requests"], any_available=False)
+    assert rl["rate_limited"] is True
+    assert rl["transient_error"] is True
+
+    infra = classify_creator_errors(["Cloud signing HTTP 530", "HTML checkpoint/WAF response"], any_available=False)
+    assert infra["waf_blocked"] is True
+    assert infra["transient_error"] is True
+
+    cap = classify_creator_errors(["bdturing captcha verify required"], any_available=False)
+    assert cap["captcha_required"] is True
+    assert cap["transient_error"] is False
+
+    partial_ok = classify_creator_errors(["HTTP 530"], any_available=True)
+    assert partial_ok["transient_error"] is False
+
+
+def test_cli_creator_stats_parses_tz_offset_and_include_flags() -> None:
+    parser = _build_parser()
+    args = parser.parse_args([
+        "tiktok-creator",
+        "stats",
+        "--include-videos",
+        "--videos-size",
+        "30",
+        "--include-privacy-inbox",
+        "--tz-offset",
+        "25200",
+        "--json",
+    ])
+    assert args.include_videos is True
+    assert args.videos_size == 30
+    assert args.include_privacy_inbox is True
+    assert args.tz_offset == 25200
+
+    captured: dict[str, object] = {}
+    sdk = _FakeSdk()
+
+    def _fake_build(sdk_arg, **kwargs):
+        captured.update(kwargs)
+        return {"account_id": "1", "analytics": {}, "monetization": {}, "health": {}}
+
+    buf = io.StringIO()
+    with (
+        patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk),
+        patch("src.creator_cli_ops.build_full_creator_stats", side_effect=_fake_build),
+        redirect_stdout(buf),
+    ):
+        rc = dispatch_legacy_cli_command(args)
+
+    assert rc == 0
+    assert captured["include_videos"] is True
+    assert captured["videos_size"] == 30
+    assert captured["include_privacy_inbox"] is True
+    assert captured["tz_offset"] == 25200
+
+
+
 

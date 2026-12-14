@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import inspect
 import json
+import os
 from typing import TYPE_CHECKING, Any
 
 from .api_catalog import (
@@ -11,6 +13,7 @@ from .api_catalog import (
     VideoPrivacy,
 )
 from .feature_suites import (
+    PayoutWalletAuditReport,
     TikTokAudioNotificationAndHealthSuite,
     parse_m10n_center_payload,
     parse_studio_user_payload,
@@ -190,22 +193,138 @@ def _sum_points_value(points: Any) -> int:
     return total
 
 
+def _stats_inner_workers(explicit: int | None = None) -> int:
+    if explicit is not None:
+        return max(1, min(3, int(explicit)))
+    raw = str(os.environ.get("TUP_STATS_INNER_WORKERS") or "").strip()
+    if raw:
+        try:
+            return max(1, min(3, int(raw)))
+        except ValueError:
+            pass
+    return 3
+
+
+def classify_creator_errors(errors: list[str], *, any_available: bool) -> dict[str, bool]:
+    joined = " | ".join(str(e or "").strip().lower() for e in errors if str(e or "").strip())
+    session_expired = any(
+        tok in joined
+        for tok in (
+            "status_code=8",
+            "status_code=9",
+            "status_code=2483",
+            "not logged in",
+            "user not login",
+            "login required",
+            "login expired",
+            "session expired",
+            "cookie expired",
+            "invalid session",
+            "account_logged_out",
+            "http 401",
+        )
+    )
+    rate_limited = any(
+        tok in joined
+        for tok in (
+            "http 429",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "status_code=100004",
+            "frequency limit",
+        )
+    )
+    captcha_required = any(
+        tok in joined
+        for tok in (
+            "captcha",
+            "bdturing",
+            "verify_center",
+            "slider",
+            "puzzle",
+            "status_code=1105",
+        )
+    )
+    waf_blocked = any(
+        tok in joined
+        for tok in (
+            "html checkpoint",
+            "waf",
+            "cloudflare",
+            "access denied",
+        )
+    ) or (
+        "http 403" in joined
+        and any(sub in joined for sub in ("html", "checkpoint", "waf", "verify"))
+    )
+    transient_infra = any(
+        tok in joined
+        for tok in (
+            "http 530",
+            "http 502",
+            "http 503",
+            "http 504",
+            "http 500",
+            "timeout",
+            "timed out",
+            "connection",
+            "reset by peer",
+            "eof",
+            "cloud signing",
+            "sign-envelope",
+            "sign server",
+            "unidbg",
+            "temporary",
+        )
+    )
+    transient_error = (
+        (not any_available)
+        and (not session_expired)
+        and (not captcha_required)
+        and (waf_blocked or rate_limited or transient_infra)
+    )
+    return {
+        "session_expired": session_expired,
+        "rate_limited": rate_limited,
+        "waf_blocked": waf_blocked,
+        "captcha_required": captcha_required,
+        "transient_error": transient_error,
+    }
+
+
+def _accepts_kwarg(fn: Any, kw_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kw_name:
+            return True
+    return False
+
+
 def _fetch_overview_pair(
     sdk: TikTokSDK,
     *,
     tz_offset: int,
+    mobile_only: bool | None = None,
 ) -> tuple[dict[str, Any], str]:
     try:
-        ov = sdk.studio_analytics_suite.fetch_studio_overview_insights(
+        fn = sdk.studio_analytics_suite.fetch_studio_overview_insights
+        extra: dict[str, Any] = {"mobile_only": mobile_only} if (mobile_only is not None and _accepts_kwarg(fn, "mobile_only")) else {}
+        ov = fn(
             date_range="DATA_DATE_RANGE_28D",
             tz_offset=tz_offset,
+            **extra,
         )
         ov_merged: dict[str, Any] = dict(ov) if isinstance(ov, dict) else {}
         if not (ov_merged.get("vv_history") or ov_merged.get("view_history")) or not ov_merged.get("optimal_posting_hours"):
             try:
-                ov7 = sdk.studio_analytics_suite.fetch_studio_overview_insights(
+                ov7 = fn(
                     date_range="DATA_DATE_RANGE_7D",
                     tz_offset=tz_offset,
+                    **extra,
                 )
                 if isinstance(ov7, dict):
                     for k in ("vv_history", "view_history", "optimal_hour", "optimal_posting_hours", "traffic_sources", "retention_stats", "for_you_pct"):
@@ -222,9 +341,11 @@ def _fetch_overview_pair(
         return {}, str(exc)
 
 
-def _fetch_audience_safe(sdk: TikTokSDK, *, tz_offset: int) -> dict[str, Any]:
+def _fetch_audience_safe(sdk: TikTokSDK, *, tz_offset: int, mobile_only: bool | None = None) -> dict[str, Any]:
     try:
-        aud = sdk.studio_analytics_suite.fetch_audience_intelligence(tz_offset=tz_offset)
+        fn = sdk.studio_analytics_suite.fetch_audience_intelligence
+        extra: dict[str, Any] = {"mobile_only": mobile_only} if (mobile_only is not None and _accepts_kwarg(fn, "mobile_only")) else {}
+        aud = fn(tz_offset=tz_offset, **extra)
         return aud if isinstance(aud, dict) else {}
     except Exception:
         return {}
@@ -246,13 +367,123 @@ def _fetch_publish_settings_safe(sdk: TikTokSDK) -> dict[str, Any]:
         return {}
 
 
-def _fetch_wallet_raw_safe(sdk: TikTokSDK) -> Any:
-    if _is_mobile_only_mode():
+def _parse_float_opt(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None or raw == "":
+        return None
+    if isinstance(raw, dict):
+        if "amount" in raw:
+            return _parse_float_opt(raw.get("amount"))
+        if "units" in raw or "nanos" in raw:
+            try:
+                units = float(raw.get("units", 0) or 0)
+                nanos = float(raw.get("nanos", 0) or 0)
+                return units + nanos / 1_000_000_000.0
+            except (TypeError, ValueError):
+                return None
         return None
     try:
-        return sdk.payout_wallet_suite.fetch_payout_wallet_status(include_pipo_details=False)
-    except Exception:
+        return float(str(raw).strip())
+    except (TypeError, ValueError):
         return None
+
+
+def _fetch_mobile_wallet_status(
+    sdk: TikTokSDK,
+) -> tuple[PayoutWalletAuditReport | None, dict[str, tuple[dict[str, Any], str]], str, list[str]]:
+    tot_json, tot_err = _safe_catalog_dict(sdk, "mobile_wallet_total_balance")
+    asset_json, asset_err = _safe_catalog_dict(sdk, "wallet_gateway_home_asset", payload={})
+    abs_json, abs_err = _safe_catalog_dict(sdk, "wallet_abs_status")
+
+    raw_cache = {
+        "wallet_asset": (asset_json, asset_err),
+        "wallet_abs": (abs_json, abs_err),
+    }
+    wallet_errors = [e for e in (tot_err, asset_err, abs_err) if e]
+
+    tot_data = tot_json.get("data") if isinstance(tot_json.get("data"), dict) else tot_json
+    asset_data = asset_json.get("data") if isinstance(asset_json.get("data"), dict) else asset_json
+    abs_data = abs_json.get("data") if isinstance(abs_json.get("data"), dict) else abs_json
+
+    balance_val: float | None = None
+    if not tot_err and isinstance(tot_data, dict):
+        for key in ("total_balance", "balance", "available_balance", "cash_balance", "money"):
+            if key in tot_data:
+                balance_val = _parse_float_opt(tot_data.get(key))
+                if balance_val is not None:
+                    break
+
+    assets_obj = asset_data.get("assets") if isinstance(asset_data.get("assets"), dict) else {}
+    cash_wrap = assets_obj.get("cash_assets") if isinstance(assets_obj.get("cash_assets"), dict) else {}
+    est_wrap = cash_wrap.get("estimated_amount") if isinstance(cash_wrap.get("estimated_amount"), dict) else {}
+    est_amt = est_wrap.get("amount") if isinstance(est_wrap.get("amount"), dict) else {}
+    if balance_val is None and not asset_err and isinstance(est_amt, dict) and "amount" in est_amt:
+        balance_val = _parse_float_opt(est_amt.get("amount"))
+    if balance_val is None and not asset_err and isinstance(asset_data, dict):
+        for key in ("balance", "cash_balance", "total_balance"):
+            if key in asset_data:
+                balance_val = _parse_float_opt(asset_data.get(key))
+                if balance_val is not None:
+                    break
+
+    resolved_curr = ""
+    if not asset_err or not tot_err or not abs_err:
+        resolved_curr = str(
+            (tot_data.get("currency") if not tot_err else "")
+            or (tot_data.get("currency_code") if not tot_err else "")
+            or (est_amt.get("currency_code") if not asset_err else "")
+            or (asset_data.get("currency") if not asset_err else "")
+            or (abs_data.get("currency") if not abs_err else "")
+            or ""
+        ).strip().upper()
+
+    is_abs_on = bool(abs_data.get("is_abs_on")) if not abs_err else False
+    is_eligible = (
+        bool(abs_data.get("is_eligible") or abs_data.get("is_abs_user") or abs_data.get("eligible") or abs_data.get("enable"))
+        if not abs_err
+        else False
+    )
+    abs_status = ""
+    if not abs_err and abs_data:
+        abs_status = str(
+            abs_data.get("abs_status")
+            or abs_data.get("status")
+            or ("active" if is_abs_on else ("eligible" if is_eligible else ("ineligible" if "is_eligible" in abs_data else "")))
+        ).strip()
+
+    if balance_val is None:
+        return None, raw_cache, abs_status, wallet_errors
+
+    eff_curr = resolved_curr or "USD"
+    report = PayoutWalletAuditReport(
+        paypal_status="UNKNOWN",
+        paypal_status_vi="Chưa rõ",
+        currency=eff_curr,
+        balance=balance_val,
+        balance_currency=eff_curr,
+        state_kyc="UNKNOWN",
+        raw_mywallet_v1=tot_data if isinstance(tot_data, dict) else {},
+        raw_mywallet_v2=asset_data if isinstance(asset_data, dict) else {},
+    )
+    return report, raw_cache, abs_status, wallet_errors
+
+
+def _fetch_wallet_with_cache(
+    sdk: TikTokSDK,
+    *,
+    mobile_only: bool,
+) -> tuple[Any, dict[str, tuple[dict[str, Any], str]], str, list[str]]:
+    if mobile_only:
+        return _fetch_mobile_wallet_status(sdk)
+    try:
+        rep = sdk.payout_wallet_suite.fetch_payout_wallet_status(include_pipo_details=False)
+        return rep, {}, "", []
+    except Exception as exc:
+        return None, {}, "", [str(exc)]
+
+
+def _fetch_wallet_raw_safe(sdk: TikTokSDK) -> Any:
+    rep, _, _, _ = _fetch_wallet_with_cache(sdk, mobile_only=_is_mobile_only_mode())
+    return rep
 
 
 def _is_mobile_only_mode() -> bool:
@@ -267,10 +498,15 @@ def build_full_creator_stats(
     profile_id: int = 0,
     account_id: str = "",
     tz_offset: int = 0,
+    include_videos: bool = False,
+    videos_size: int = 50,
+    include_privacy_inbox: bool = False,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     cookies = sdk.client.export_cookies()
     eff_account = account_id or str(cookies.get("uid_tt") or sdk.device_id or "")
     mobile_only = _is_mobile_only_mode()
+    inner_workers = _stats_inner_workers(max_workers)
 
     analytics_data: dict[str, Any] = {
         "available": True,
@@ -293,15 +529,15 @@ def build_full_creator_stats(
         "publish_settings": {},
     }
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        fut_ov = pool.submit(_fetch_overview_pair, sdk, tz_offset=tz_offset)
-        fut_aud = pool.submit(_fetch_audience_safe, sdk, tz_offset=tz_offset)
+    with ThreadPoolExecutor(max_workers=inner_workers) as pool:
+        fut_ov = pool.submit(_fetch_overview_pair, sdk, tz_offset=tz_offset, mobile_only=mobile_only)
+        fut_aud = pool.submit(_fetch_audience_safe, sdk, tz_offset=tz_offset, mobile_only=mobile_only)
         fut_hc = pool.submit(_fetch_hash_count_safe, sdk) if not mobile_only else None
         fut_ps = pool.submit(_fetch_publish_settings_safe, sdk) if not mobile_only else None
         fut_studio = pool.submit(_safe_catalog_dict, sdk, "studio_web_user") if not mobile_only else None
         fut_prof = pool.submit(_safe_catalog_dict, sdk, "user_profile_self_v1" if mobile_only else "user_profile_self")
-        fut_wallet = pool.submit(_fetch_wallet_raw_safe, sdk)
-        fut_health = pool.submit(fetch_violations_and_health, sdk, account_id=eff_account)
+        fut_wallet = pool.submit(_fetch_wallet_with_cache, sdk, mobile_only=mobile_only)
+        fut_health = pool.submit(fetch_violations_and_health, sdk, account_id=eff_account, max_workers=1)
 
         ov_merged, ov_err = fut_ov.result()
         aud = fut_aud.result()
@@ -313,8 +549,25 @@ def build_full_creator_stats(
             fb_prof, fb_err = _safe_catalog_dict(sdk, "user_profile_self")
             if isinstance(fb_prof.get("user"), dict):
                 prof_json, prof_err = fb_prof, fb_err
-        wallet_obj = fut_wallet.result()
+        wallet_obj, wallet_raw_cache, wallet_abs_status, wallet_errors = fut_wallet.result()
         health_rep = fut_health.result()
+
+        resolved_country = analytics_data["account_country"]
+        studio_meta_pre = parse_studio_user_payload(studio_user_json)
+        if studio_meta_pre.get("account_country"):
+            resolved_country = str(studio_meta_pre["account_country"]).upper()
+
+        m10n_region_params = {"region": resolved_country}
+        m10n_prefix = "mobile_m10n_" if mobile_only else "creator_m10n_"
+        fut_bal = pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}balance_details", params=m10n_region_params)
+        fut_rew = pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}reward_analytics", params=m10n_region_params)
+        fut_prog = pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}all_programs", params=m10n_region_params)
+        fut_set = pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}settings", params=m10n_region_params)
+
+        bal_json, bal_err = fut_bal.result()
+        rew_json, rew_err = fut_rew.result()
+        all_prog_json, prog_err = fut_prog.result()
+        settings_json, set_err = fut_set.result()
 
     if ov_err:
         analytics_data["error"] = ov_err
@@ -397,18 +650,6 @@ def build_full_creator_stats(
         analytics_data["error"] = ov_err or prof_err or studio_err or "analytics endpoints unavailable"
 
     m10n_region_params = {"region": analytics_data["account_country"]}
-    m10n_prefix = "mobile_m10n_" if mobile_only else "creator_m10n_"
-    with ThreadPoolExecutor(max_workers=4) as m10n_pool:
-        fut_bal = m10n_pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}balance_details", params=m10n_region_params)
-        fut_rew = m10n_pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}reward_analytics", params=m10n_region_params)
-        fut_prog = m10n_pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}all_programs", params=m10n_region_params)
-        fut_set = m10n_pool.submit(_safe_catalog_dict, sdk, f"{m10n_prefix}settings", params=m10n_region_params)
-
-        bal_json, bal_err = fut_bal.result()
-        rew_json, rew_err = fut_rew.result()
-        all_prog_json, prog_err = fut_prog.result()
-        settings_json, set_err = fut_set.result()
-
     if not mobile_only:
         m10n_results = {
             "balance_details": [bal_json, bal_err],
@@ -556,6 +797,7 @@ def build_full_creator_stats(
         "currency": wallet_status["currency"],
         "paypal_status": wallet_status["paypal_status"],
         "kyc_status": wallet_status["kyc_status"],
+        "wallet_abs_status": wallet_abs_status,
         "rewards_status": rewards_status,
         "daily_earnings": daily_earnings,
         "programs": {
@@ -603,13 +845,47 @@ def build_full_creator_stats(
         },
     }
 
-    return {
+    any_section_ok = bool(analytics_available or monetization_available or health_rep.get("available"))
+    all_errors = [
+        str(e)
+        for e in (
+            ov_err,
+            prof_err,
+            studio_err,
+            bal_err,
+            rew_err,
+            prog_err,
+            set_err,
+            health_rep.get("message") or "",
+            *wallet_errors,
+        )
+        if str(e or "").strip()
+    ]
+    err_flags = classify_creator_errors(all_errors, any_available=any_section_ok)
+
+    out_payload: dict[str, Any] = {
         "profile_id": int(profile_id),
         "account_id": eff_account,
         "analytics": analytics_data,
         "monetization": monetization_data,
         "health": health_rep,
+        **err_flags,
     }
+    if include_videos:
+        out_payload["videos"] = fetch_remote_creator_videos(
+            sdk,
+            cursor=0,
+            size=max(1, min(100, int(videos_size or 50))),
+            preloaded_health=health_rep,
+            max_workers=inner_workers,
+        )
+    if include_privacy_inbox:
+        out_payload["privacy_inbox"] = fetch_account_privacy_inbox(
+            sdk,
+            preloaded_wallet=wallet_raw_cache,
+            max_workers=inner_workers,
+        )
+    return out_payload
 
 
 def _fetch_mobile_creator_videos_raw(
@@ -617,16 +893,22 @@ def _fetch_mobile_creator_videos_raw(
     *,
     cursor: int = 0,
     size: int = 50,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     count_str = str(max(1, min(50, int(size))))
     cur_str = str(max(0, int(cursor)))
     pub_params = {"max_cursor": cur_str, "count": count_str, "source": "0", "filter_private": "1", "sov_client_enable": "1"}
     priv_params = {"max_cursor": cur_str, "count": count_str, "sov_client_enable": "1"}
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut_pub = pool.submit(_safe_catalog_dict, sdk, "user_posts", params=pub_params)
-        fut_priv = pool.submit(_safe_catalog_dict, sdk, "user_private_posts", params=priv_params)
-        pub_json, pub_err = fut_pub.result()
-        priv_json, priv_err = fut_priv.result()
+    workers = min(_stats_inner_workers(max_workers), 2)
+    if workers <= 1:
+        pub_json, pub_err = _safe_catalog_dict(sdk, "user_posts", params=pub_params)
+        priv_json, priv_err = _safe_catalog_dict(sdk, "user_private_posts", params=priv_params)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            fut_pub = pool.submit(_safe_catalog_dict, sdk, "user_posts", params=pub_params)
+            fut_priv = pool.submit(_safe_catalog_dict, sdk, "user_private_posts", params=priv_params)
+            pub_json, pub_err = fut_pub.result()
+            priv_json, priv_err = fut_priv.result()
 
     merged: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -679,13 +961,19 @@ def fetch_remote_creator_videos(
     *,
     cursor: int = 0,
     size: int = 50,
+    preloaded_health: dict[str, Any] | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     if _is_mobile_only_mode():
-        raw_res = _fetch_mobile_creator_videos_raw(sdk, cursor=cursor, size=size)
+        raw_res = _fetch_mobile_creator_videos_raw(sdk, cursor=cursor, size=size, max_workers=max_workers)
     else:
         raw_res = sdk.studio_analytics_suite.fetch_studio_manage_items(cursor=cursor, size=size)
     raw_items = raw_res.get("items") or []
-    violations_rep = fetch_violations_and_health(sdk)
+    violations_rep = (
+        preloaded_health
+        if isinstance(preloaded_health, dict)
+        else fetch_violations_and_health(sdk, max_workers=max_workers)
+    )
     viol_by_aweme: dict[str, dict[str, Any]] = {
         str(v.get("aweme_id") or ""): v
         for v in violations_rep.get("violations", [])
@@ -854,29 +1142,48 @@ def fetch_violations_and_health(
     sdk: TikTokSDK,
     *,
     account_id: str = "",
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     cookies = sdk.client.export_cookies()
     eff_acc = account_id or str(cookies.get("uid_tt") or sdk.device_id or "")
     mobile_only = _is_mobile_only_mode()
+    workers = _stats_inner_workers(max_workers)
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    raw_pen_err = ""
+    raw_comm_err = ""
+    monet_err = ""
+    if workers <= 1:
         if mobile_only:
-            fut_pen = pool.submit(_safe_catalog_dict, sdk, "mobile_moderation_penalties")
-            fut_comm = pool.submit(_safe_catalog_dict, sdk, "violation_list_v1")
-            fut_monet = pool.submit(_safe_catalog_dict, sdk, "creator_monetization_violations")
-            penalties_json, raw_pen_err = fut_pen.result()
-            comm_viol_json, raw_comm_err = fut_comm.result()
-            monet_viol_json, monet_err = fut_monet.result()
+            penalties_json, raw_pen_err = _safe_catalog_dict(sdk, "mobile_moderation_penalties")
+            comm_viol_json, raw_comm_err = _safe_catalog_dict(sdk, "violation_list_v1")
+            monet_viol_json, monet_err = _safe_catalog_dict(sdk, "creator_monetization_violations")
             pen_err = raw_pen_err if (raw_pen_err and raw_comm_err and monet_err) else ""
             comm_err = raw_comm_err if (raw_comm_err and monet_err) else ""
         else:
-            fut_pen = pool.submit(_safe_catalog_dict, sdk, "web_moderation_penalties")
-            fut_comm = pool.submit(_safe_catalog_dict, sdk, "violation_list_v1")
-            penalties_json, pen_err = fut_pen.result()
-            comm_viol_json, comm_err = fut_comm.result()
+            penalties_json, pen_err = _safe_catalog_dict(sdk, "web_moderation_penalties")
+            comm_viol_json, comm_err = _safe_catalog_dict(sdk, "violation_list_v1")
             monet_viol_json = {}
             if not comm_err and "GoLogin Orbita" in pen_err:
                 pen_err = ""
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, 3)) as pool:
+            if mobile_only:
+                fut_pen = pool.submit(_safe_catalog_dict, sdk, "mobile_moderation_penalties")
+                fut_comm = pool.submit(_safe_catalog_dict, sdk, "violation_list_v1")
+                fut_monet = pool.submit(_safe_catalog_dict, sdk, "creator_monetization_violations")
+                penalties_json, raw_pen_err = fut_pen.result()
+                comm_viol_json, raw_comm_err = fut_comm.result()
+                monet_viol_json, monet_err = fut_monet.result()
+                pen_err = raw_pen_err if (raw_pen_err and raw_comm_err and monet_err) else ""
+                comm_err = raw_comm_err if (raw_comm_err and monet_err) else ""
+            else:
+                fut_pen = pool.submit(_safe_catalog_dict, sdk, "web_moderation_penalties")
+                fut_comm = pool.submit(_safe_catalog_dict, sdk, "violation_list_v1")
+                penalties_json, pen_err = fut_pen.result()
+                comm_viol_json, comm_err = fut_comm.result()
+                monet_viol_json = {}
+                if not comm_err and "GoLogin Orbita" in pen_err:
+                    pen_err = ""
 
     audited = TikTokAudioNotificationAndHealthSuite.evaluate_channel_penalties(
         penalties_json,
@@ -954,10 +1261,14 @@ def fetch_violations_and_health(
     enriched_by_aweme: dict[str, dict[str, Any]] = {}
     enrich_targets = [] if mobile_only else [aweme_id for aweme_id, _, _ in pending_posts[:10] if aweme_id]
     if enrich_targets:
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            futs = {aweme_id: pool.submit(_fetch_post_penalty_detail, sdk, aweme_id) for aweme_id in enrich_targets}
-            for aweme_id, fut in futs.items():
-                enriched_by_aweme[aweme_id] = fut.result()
+        if workers <= 1 or len(enrich_targets) == 1:
+            for aweme_id in enrich_targets:
+                enriched_by_aweme[aweme_id] = _fetch_post_penalty_detail(sdk, aweme_id)
+        else:
+            with ThreadPoolExecutor(max_workers=min(workers, len(enrich_targets))) as pool:
+                futs = {aweme_id: pool.submit(_fetch_post_penalty_detail, sdk, aweme_id) for aweme_id in enrich_targets}
+                for aweme_id, fut in futs.items():
+                    enriched_by_aweme[aweme_id] = fut.result()
 
     for aweme_id, vid, post_pen in pending_posts:
         post_meta = post_pen.get("post_metadata") if isinstance(post_pen.get("post_metadata"), dict) else {}
@@ -986,9 +1297,13 @@ def fetch_violations_and_health(
         )
 
     standing_text = audited.standing.value if hasattr(audited.standing, "value") else str(audited.standing)
+    health_available = not bool(pen_err and comm_err and not violations) and not bool(pen_err and not violations)
+    health_errs = [e for e in (pen_err, comm_err, raw_pen_err, raw_comm_err, monet_err) if e]
+    health_flags = classify_creator_errors(health_errs, any_available=health_available)
     return {
-        "available": not bool(pen_err and comm_err and not violations) and not bool(pen_err and not violations),
+        "available": health_available,
         "message": pen_err or comm_err,
+        **health_flags,
         "account_id": eff_acc,
         "violations_complete": not bool(pen_err) and not bool(comm_err),
         "standing": standing_text,
@@ -1291,7 +1606,12 @@ def _extract_restriction_items(raw: Any) -> list[dict[str, str]]:
     return items
 
 
-def fetch_account_privacy_inbox(sdk: TikTokSDK) -> dict[str, Any]:
+def fetch_account_privacy_inbox(
+    sdk: TikTokSDK,
+    *,
+    preloaded_wallet: dict[str, tuple[dict[str, Any], str]] | None = None,
+    max_workers: int | None = None,
+) -> dict[str, Any]:
     tasks: dict[str, tuple[str, dict[str, Any] | None, dict[str, Any] | None]] = {
         "privacy_unified": ("privacy_unified_config", None, None),
         "privacy_v2": ("privacy_user_settings_v2", None, None),
@@ -1306,13 +1626,24 @@ def fetch_account_privacy_inbox(sdk: TikTokSDK) -> dict[str, Any]:
         "wallet_abs": ("wallet_abs_status", None, None),
     }
     results: dict[str, tuple[dict[str, Any], str]] = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = {
-            name: pool.submit(_safe_catalog_dict, sdk, ep, params=p, payload=pl)
-            for name, (ep, p, pl) in tasks.items()
-        }
-        for name, fut in futs.items():
-            results[name] = fut.result()
+    if isinstance(preloaded_wallet, dict):
+        for k in ("wallet_asset", "wallet_abs"):
+            if k in preloaded_wallet:
+                results[k] = preloaded_wallet[k]
+    pending_tasks = {k: v for k, v in tasks.items() if k not in results}
+    workers = _stats_inner_workers(max_workers)
+    if pending_tasks:
+        if workers <= 1 or len(pending_tasks) == 1:
+            for name, (ep, p, pl) in pending_tasks.items():
+                results[name] = _safe_catalog_dict(sdk, ep, params=p, payload=pl)
+        else:
+            with ThreadPoolExecutor(max_workers=min(workers, len(pending_tasks))) as pool:
+                futs = {
+                    name: pool.submit(_safe_catalog_dict, sdk, ep, params=p, payload=pl)
+                    for name, (ep, p, pl) in pending_tasks.items()
+                }
+                for name, fut in futs.items():
+                    results[name] = fut.result()
 
     errors = [f"{k}: {err}" for k, (_, err) in results.items() if err]
     any_ok = any(not err and isinstance(data, dict) and bool(data) for data, err in results.values())
