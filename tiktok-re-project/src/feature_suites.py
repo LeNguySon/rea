@@ -64,6 +64,7 @@ from .api_catalog import (
     ExtendedPublishVideoSpec,
     ReapplyDiagnosisResult,
     TikTokCreatorMonetizationSuite,
+    TikTokVideoUploadEngine,
     VideoPrivacy,
     format_mobile_for_bytecode,
     get_api_spec,
@@ -4545,27 +4546,7 @@ class TikTokAdvancedVideoManager:
     @staticmethod
     def parse_caption_text_extra(caption: str) -> list[dict[str, Any]]:
         """Parse `#hashtags` (`type=1`) and `@mentions` (`type=0`) into TikTok `text_extra` span models using UTF-16 offsets."""
-        import re
-
-        spans: list[dict[str, Any]] = []
-        if not caption:
-            return spans
-        for m in re.finditer(r"#([\w\u4e00-\u9fa5]+)", caption):
-            spans.append({
-                "start": TikTokAdvancedVideoManager._utf16_offset(caption, m.start()),
-                "end": TikTokAdvancedVideoManager._utf16_offset(caption, m.end()),
-                "type": 1,
-                "hashtag_name": m.group(1),
-            })
-        for m in re.finditer(r"@([\w.]+)", caption):
-            spans.append({
-                "start": TikTokAdvancedVideoManager._utf16_offset(caption, m.start()),
-                "end": TikTokAdvancedVideoManager._utf16_offset(caption, m.end()),
-                "type": 0,
-                "user_id": m.group(1),
-            })
-        spans.sort(key=lambda s: int(s["start"]))
-        return spans
+        return TikTokVideoUploadEngine.build_caption_markup_and_text_extra(caption)[1]
 
     @staticmethod
     def parse_video_stats(response_json: dict[str, Any]) -> VideoStats:
@@ -8579,6 +8560,7 @@ class TikTokVideoUploadOrchestrator:
             is_hash_tag=has_hashtag,
             post_mode="1" if task.schedule_time > 0 else "0",
             upload_dur_sec=upload_dur_sec,
+            selected_asr_lang=str(getattr(self.sdk.profile, "app_language", "") or "en"),
         )
 
     def build_studio_web_post_payload(
@@ -8799,12 +8781,33 @@ class TikTokVideoUploadOrchestrator:
         )
         return code, captcha, rate_limited, session_expired
 
-    def _mobile_vod_headers(self, headers: dict[str, str]) -> dict[str, str]:
+    def _mobile_vod_headers(
+        self,
+        headers: dict[str, str],
+        *,
+        file_type: str = "",
+        space_name: str = "",
+        is_tos_upload: bool = False,
+        is_web_space: bool = False,
+    ) -> dict[str, str]:
         merged = dict(headers)
+        if is_web_space:
+            if not any(k.lower() == "user-agent" for k in merged):
+                ua = str(getattr(self.sdk.client, "user_agent", "") or "").strip()
+                if ua:
+                    merged["User-Agent"] = ua
+            return merged
         if not any(k.lower() == "user-agent" for k in merged):
-            ua = str(getattr(self.sdk.client, "user_agent", "") or "").strip()
-            if ua:
-                merged["User-Agent"] = ua
+            merged["User-Agent"] = f"BDFileUpload({int(time.time() * 1000)})"
+        if file_type:
+            merged.setdefault("X-TT-Vod-File-Type", file_type)
+        if space_name:
+            merged.setdefault("X-TT-Vod-Space-Name", space_name)
+        if is_tos_upload:
+            merged.setdefault("Accept-Encoding", "identity")
+            merged.setdefault("x-tt-pba-enable", "1")
+            merged.setdefault("rpc-persist-pyxis-policy-v-tnc", "1")
+            merged.setdefault("x-tt-trace-id", f"00-{uuid.uuid4().hex}-{uuid.uuid4().hex[:16]}-01")
         return merged
 
     def _dispatch_raw_request(
@@ -8897,8 +8900,12 @@ class TikTokVideoUploadOrchestrator:
             host=eff_vod_host,
             date_iso=now_iso,
         )
-        apply_hdrs = dict(apply_req["headers"])
-        apply_hdrs["Cookie"] = ""
+        apply_hdrs = self._mobile_vod_headers(
+            {**dict(apply_req["headers"]), "Cookie": ""},
+            file_type="image",
+            space_name=sts2_auth.space_name,
+            is_web_space=is_web_space,
+        )
         apply_resp = self._dispatch_raw_request(
             method="GET",
             url=apply_req["url"],
@@ -8915,13 +8922,19 @@ class TikTokVideoUploadOrchestrator:
         tos_resp = self._dispatch_tos_with_retry(
             method="POST",
             url=tos_url,
-            headers={
-                "Host": info["upload_host"],
-                "Authorization": info["auth"],
-                "Content-Type": "application/octet-stream",
-                "X-Upload-Content-CRC32": crc_hex,
-                "Cookie": "",
-            },
+            headers=self._mobile_vod_headers(
+                {
+                    "Host": info["upload_host"],
+                    "Authorization": info["auth"],
+                    "Content-Type": "application/octet-stream",
+                    "X-Upload-Content-CRC32": crc_hex,
+                    "Cookie": "",
+                },
+                file_type="image",
+                space_name=sts2_auth.space_name,
+                is_tos_upload=True,
+                is_web_space=is_web_space,
+            ),
             body=poster_bytes,
             timeout_sec=upload_timeout_for(len(poster_bytes)),
         )
@@ -8943,8 +8956,12 @@ class TikTokVideoUploadOrchestrator:
             host=eff_vod_host,
             date_iso=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
         )
-        commit_hdrs = dict(commit_req["headers"])
-        commit_hdrs["Cookie"] = ""
+        commit_hdrs = self._mobile_vod_headers(
+            {**dict(commit_req["headers"]), "Cookie": ""},
+            file_type="image",
+            space_name=sts2_auth.space_name,
+            is_web_space=is_web_space,
+        )
         commit_resp = self._dispatch_raw_request(
             method="POST",
             url=commit_req["url"],
@@ -9194,13 +9211,20 @@ class TikTokVideoUploadOrchestrator:
                 "SpaceName": sts2_auth.space_name,
                 "UploadNum": "1",
             }
-            if str(sts2_auth.space_name or "").strip().lower() != "tiktok":
+            is_web_space = str(sts2_auth.space_name or "").strip().lower() == "tiktok"
+            if not is_web_space:
                 store_reg = (getattr(self.sdk, "_store_country", "") or self.sdk.profile.region or "").upper()
+                eff_vc = str(
+                    getattr(self.sdk.client, "update_version_code", "")
+                    or getattr(self.sdk.profile, "update_version_code", "")
+                    or getattr(self.sdk.profile, "manifest_version_code", "")
+                    or "2023605040"
+                ).strip() or "2023605040"
                 apply_extra.update({
                     "UseQuic": "false",
                     "appid": str(self.sdk.client.aid),
-                    "version_code": "2023605040",
-                    "update_version_code": "2023605040",
+                    "version_code": eff_vc,
+                    "update_version_code": eff_vc,
                     "net_type": str(self.sdk.profile.access or "wifi"),
                     "Region": str(self.sdk.profile.region or "US").upper(),
                     "carrier_region": str(self.sdk.profile.sim_region or self.sdk.profile.region or "US").upper(),
@@ -9209,6 +9233,9 @@ class TikTokVideoUploadOrchestrator:
                     apply_extra["StoreRegion"] = store_reg
                 if self.sdk.device_id:
                     apply_extra["did"] = str(self.sdk.device_id)
+                raw_uid = str(getattr(self.sdk, "user_id", "") or "").strip()
+                if raw_uid.isdigit():
+                    apply_extra["uid"] = raw_uid
             from urllib.parse import urlsplit as _urlsplit
 
             candidate_vod_hosts: list[str] = list(sts2_auth.upload_hosts)
@@ -9242,8 +9269,12 @@ class TikTokVideoUploadOrchestrator:
                     host=cand_host,
                     date_iso=now_iso,
                 )
-                apply_headers = dict(apply_req["headers"])
-                apply_headers["Cookie"] = ""
+                apply_headers = self._mobile_vod_headers(
+                    {**dict(apply_req["headers"]), "Cookie": ""},
+                    file_type="video",
+                    space_name=sts2_auth.space_name,
+                    is_web_space=is_web_space,
+                )
                 apply_resp = self._dispatch_raw_request(
                     method="GET",
                     url=apply_req["url"],
@@ -9336,13 +9367,19 @@ class TikTokVideoUploadOrchestrator:
 
             if len(slices) == 1:
                 chunk0 = slices[0]
-                direct_headers: dict[str, str] = {
-                    "Host": upload_host,
-                    "Authorization": store_auth,
-                    "X-Upload-Content-CRC32": chunk0.crc32_hex,
-                    "Content-Type": "application/octet-stream",
-                    "Cookie": "",
-                }
+                direct_headers: dict[str, str] = self._mobile_vod_headers(
+                    {
+                        "Host": upload_host,
+                        "Authorization": store_auth,
+                        "X-Upload-Content-CRC32": chunk0.crc32_hex,
+                        "Content-Type": "application/octet-stream",
+                        "Cookie": "",
+                    },
+                    file_type="video",
+                    space_name=sts2_auth.space_name,
+                    is_tos_upload=True,
+                    is_web_space=is_web_space,
+                )
                 tos_resp = self._dispatch_tos_with_retry(
                     method="POST",
                     url=base_tos_url,
@@ -9380,11 +9417,17 @@ class TikTokVideoUploadOrchestrator:
                 )
             else:
                 if not upload_id:
-                    init_headers: dict[str, str] = {
-                        "Host": upload_host,
-                        "Authorization": store_auth,
-                        "Cookie": "",
-                    }
+                    init_headers: dict[str, str] = self._mobile_vod_headers(
+                        {
+                            "Host": upload_host,
+                            "Authorization": store_auth,
+                            "Cookie": "",
+                        },
+                        file_type="video",
+                        space_name=sts2_auth.space_name,
+                        is_tos_upload=True,
+                        is_web_space=is_web_space,
+                    )
                     init_resp = self._dispatch_tos_with_retry(
                         method="POST",
                         url=f"{base_tos_url}?uploadmode=part&phase=init",
@@ -9435,13 +9478,19 @@ class TikTokVideoUploadOrchestrator:
                 )
 
                 def _upload_one_part(chunk: Any, transport_override: Any = None) -> tuple[int, str, ApiResponse]:
-                    part_headers: dict[str, str] = self._mobile_vod_headers({
-                        "Host": upload_host,
-                        "Authorization": store_auth,
-                        "Content-Type": "application/octet-stream",
-                        "X-Upload-Content-CRC32": chunk.crc32_hex,
-                        "Cookie": "",
-                    })
+                    part_headers: dict[str, str] = self._mobile_vod_headers(
+                        {
+                            "Host": upload_host,
+                            "Authorization": store_auth,
+                            "Content-Type": "application/octet-stream",
+                            "X-Upload-Content-CRC32": chunk.crc32_hex,
+                            "Cookie": "",
+                        },
+                        file_type="video",
+                        space_name=sts2_auth.space_name,
+                        is_tos_upload=True,
+                        is_web_space=is_web_space,
+                    )
                     part_url = (
                         f"{base_tos_url}?uploadid={upload_id}&part_number={chunk.part_number}"
                         f"&phase=transfer&part_offset={chunk.offset}"
@@ -9573,12 +9622,18 @@ class TikTokVideoUploadOrchestrator:
 
                 part_tokens = [part_tokens_by_num[c.part_number] for c in slices]
 
-                fin_headers: dict[str, str] = {
-                    "Host": upload_host,
-                    "Authorization": store_auth,
-                    "Content-Type": "text/plain;charset=UTF-8",
-                    "Cookie": "",
-                }
+                fin_headers: dict[str, str] = self._mobile_vod_headers(
+                    {
+                        "Host": upload_host,
+                        "Authorization": store_auth,
+                        "Content-Type": "text/plain;charset=UTF-8",
+                        "Cookie": "",
+                    },
+                    file_type="video",
+                    space_name=sts2_auth.space_name,
+                    is_tos_upload=True,
+                    is_web_space=is_web_space,
+                )
                 fin_body = ",".join(part_tokens).encode("utf-8")
                 fin_resp = self._dispatch_tos_with_retry(
                     method="POST",
@@ -9626,8 +9681,12 @@ class TikTokVideoUploadOrchestrator:
                 host=vod_host,
                 date_iso=commit_ts,
             )
-            commit_headers = dict(commit_req["headers"])
-            commit_headers["Cookie"] = ""
+            commit_headers = self._mobile_vod_headers(
+                {**dict(commit_req["headers"]), "Cookie": ""},
+                file_type="video",
+                space_name=sts2_auth.space_name,
+                is_web_space=is_web_space,
+            )
             commit_resp = self._dispatch_raw_request(
                 method="POST",
                 url=commit_req["url"],

@@ -1,0 +1,294 @@
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from src.api_catalog import ExtendedPublishVideoSpec, TikTokVideoUploadEngine, VideoPrivacy
+from src.feature_suites import TikTokAdvancedVideoManager, VideoUploadTask
+
+
+def _minimal_mp4_bytes(size: int = 2048) -> bytes:
+    head = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+    return head + b"\x00" * max(0, size - len(head))
+
+
+class TestPocoDeviceUploadParity(unittest.TestCase):
+    def test_build_create_aweme_form_payload_generates_markup_text_and_rich_text_extra(self) -> None:
+        spec = ExtendedPublishVideoSpec(
+            video_id="v26044gc0000dcg3u5nog65tmd1q4130",
+            caption="Poco F5 live parity test #test #fyp",
+            privacy=VideoPrivacy.PRIVATE,
+            video_width=576,
+            video_height=1024,
+            video_bitrate=6_194_000,
+            video_fps=30,
+            video_duration_ms=6000,
+            upload_dur_sec=3.2,
+        )
+        form = TikTokVideoUploadEngine.build_create_aweme_form_payload(spec)
+        self.assertEqual(form["text"], "Poco F5 live parity test #test #fyp")
+        self.assertEqual(form["markup_text"], 'Poco F5 live parity test <h id="1">#test</h> <h id="2">#fyp</h>')
+        self.assertEqual(form["caption_word_cnt"], str(len(spec.caption)))
+        self.assertEqual(form["text_added"], "0")
+
+        spans = json.loads(form["text_extra"])
+        self.assertEqual(len(spans), 2)
+        self.assertEqual(spans[0]["hashtag_name"], "test")
+        self.assertEqual(spans[0]["tag_id"], "1")
+        self.assertEqual(spans[1]["hashtag_name"], "fyp")
+        self.assertEqual(spans[1]["tag_id"], "2")
+        for span in spans:
+            self.assertEqual(span["sub_type"], 0)
+            self.assertEqual(span["line_idx"], 0)
+            self.assertIs(span["isDuet"], False)
+            self.assertIs(span["is_preset"], False)
+            self.assertIs(span["isTransient"], False)
+
+        emoji_caption = "🔥 #fyp @alice"
+        markup, helper_spans = TikTokVideoUploadEngine.build_caption_markup_and_text_extra(emoji_caption)
+        self.assertEqual(markup, '🔥 <h id="1">#fyp</h> @alice')
+        self.assertEqual(helper_spans[0]["hashtag_name"], "fyp")
+        self.assertEqual(helper_spans[0]["start"], 3)
+        self.assertEqual(helper_spans[0]["end"], 7)
+        self.assertEqual(helper_spans[0]["tag_id"], "1")
+        self.assertEqual(helper_spans[1]["user_id"], "alice")
+        self.assertEqual(helper_spans[1]["start"], 8)
+        self.assertEqual(helper_spans[1]["end"], 14)
+
+        mgr_spans = TikTokAdvancedVideoManager.parse_caption_text_extra(emoji_caption)
+        self.assertEqual(mgr_spans, helper_spans)
+
+    def test_build_create_aweme_form_payload_includes_poco_c2pa_and_organic_creation_fields(self) -> None:
+        spec_short = ExtendedPublishVideoSpec(
+            video_id="v26044gc0000poco",
+            caption="clip #fyp",
+            privacy=VideoPrivacy.PRIVATE,
+            video_width=576,
+            video_height=1024,
+            video_bitrate=6_194_000,
+            video_fps=30,
+            video_duration_ms=6000,
+            upload_dur_sec=2.5,
+        )
+        form = TikTokVideoUploadEngine.build_create_aweme_form_payload(spec_short)
+        c2pa = json.loads(form["c2pa_info"])
+        self.assertEqual(c2pa["total_audio"], 0)
+        self.assertEqual(json.loads(c2pa["c2pa_extra_data"]), {"aigc_percentage_type": 0})
+        self.assertEqual(c2pa["total_vid"], 1)
+        self.assertEqual(c2pa["total_src"], 1)
+        self.assertGreater(c2pa["upload_dur"], 0.0)
+
+        expected = {
+            "fast_import": "1",
+            "h264_high_profile": "1",
+            "has_original_audio": "1",
+            "has_original_vframe": "2",
+            "encode_hdr_type": "0",
+            "is_multi_video_upload": "false",
+            "is_upload_audio_track": "false",
+            "is_composer": "1",
+            "is_draft": "0",
+            "is_trimmed": "0",
+            "is_original_filter": "1",
+            "beautify_used": "2",
+            "filter_value": "-1.0",
+            "origin_volume": "50",
+            "music_volume": "0",
+            "music_selected_from": "original",
+            "music_begin_time": "0",
+            "music_end_time": "6000",
+            "enable_auto_caption": "1",
+            "selected_asr_lang": "en",
+            "tab_name": "video_15",
+            "branded_content_type": "0",
+            "mature_theme_type": "0",
+            "studio_content_filter_type": "0",
+            "geofencing_regions": "[]",
+            "interaction_stickers": "[]",
+            "tts_voice_attr": "[]",
+            "vc_filter_attr": "[]",
+        }
+        for k, v in expected.items():
+            self.assertEqual(form.get(k), v, f"mismatch on {k}")
+
+        self.assertGreaterEqual(int(form["shoot_publish_duration"]), 8500)
+        self.assertIsInstance(json.loads(form["tracking_events"]), dict)
+        self.assertIsInstance(json.loads(form["publish_attribution_params"]), dict)
+        self.assertIsInstance(json.loads(form["ugc_template_post_info"]), dict)
+
+        spec_long = ExtendedPublishVideoSpec(
+            video_id="v26044gc0000long",
+            caption="long clip",
+            privacy=VideoPrivacy.PUBLIC,
+            video_duration_ms=65000,
+        )
+        form_long = TikTokVideoUploadEngine.build_create_aweme_form_payload(spec_long)
+        self.assertEqual(form_long["tab_name"], "video_60")
+
+    def test_mobile_vod_headers_match_bdfileupload_and_isolate_web_space(self) -> None:
+        from src.sdk import TikTokSDK
+
+        sdk = TikTokSDK(fallback_python=True)
+        orch = sdk.video_upload_orchestrator
+
+        mob = orch._mobile_vod_headers(
+            {"Host": "tos-useast2b16-up.tiktokcdn-eu.com", "Cookie": ""},
+            file_type="video",
+            space_name="musical.ly",
+            is_tos_upload=True,
+            is_web_space=False,
+        )
+        self.assertRegex(mob.get("User-Agent", ""), r"^BDFileUpload\(\d+\)$")
+        self.assertEqual(mob.get("X-TT-Vod-File-Type"), "video")
+        self.assertEqual(mob.get("X-TT-Vod-Space-Name"), "musical.ly")
+        self.assertEqual(mob.get("Accept-Encoding"), "identity")
+        self.assertEqual(mob.get("x-tt-pba-enable"), "1")
+        self.assertEqual(mob.get("rpc-persist-pyxis-policy-v-tnc"), "1")
+        self.assertRegex(mob.get("x-tt-trace-id", ""), r"^00-[0-9a-f]{32}-[0-9a-f]{16}-01$")
+        self.assertEqual(mob.get("Cookie"), "")
+
+        web = orch._mobile_vod_headers(
+            {"Host": "tos-va.tiktokcdn.com", "Cookie": ""},
+            file_type="video",
+            space_name="tiktok",
+            is_tos_upload=True,
+            is_web_space=True,
+        )
+        self.assertNotIn("BDFileUpload", web.get("User-Agent", ""))
+        self.assertNotIn("X-TT-Vod-File-Type", web)
+        self.assertNotIn("X-TT-Vod-Space-Name", web)
+        self.assertNotIn("x-tt-pba-enable", web)
+        self.assertNotIn("rpc-persist-pyxis-policy-v-tnc", web)
+
+    def test_execute_upload_sends_dynamic_version_uid_and_bdfileupload_headers(self) -> None:
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        def _run_case(user_id: str, extra_cookies: dict[str, str] | None = None) -> tuple[list[dict[str, object]], object]:
+            sdk = TikTokSDK(fallback_python=True)
+            sdk.client.update_version_code = "2024001040"
+            sdk.user_id = user_id
+            if extra_cookies:
+                sdk.client.import_cookies(extra_cookies)
+
+            def fake_call_catalog(name: str, **kwargs: object) -> ApiResponse:
+                if name == "upload_authkey":
+                    return ApiResponse(
+                        status_code=200,
+                        url="https://api16-va.tiktokv.com/aweme/v1/upload/authkey/",
+                        headers={},
+                        body=b"{}",
+                        json_data={
+                            "video_config": {
+                                "fileHostName": "api-va.tiktokv.com",
+                                "uploadRegion": "US",
+                                "sliceSize": 524288,
+                                "authorization2": {
+                                    "access_key_id": "AK_POCO",
+                                    "secret_access_key": "SK_POCO",
+                                    "session_token": "ST_POCO",
+                                    "space_name": "musical.ly",
+                                },
+                            }
+                        },
+                    )
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-va.tiktokv.com/aweme/v1/create/aweme/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "aweme": {"aweme_id": "7719999999999999999"}},
+                )
+
+            raw_calls: list[dict[str, object]] = []
+
+            def fake_raw(*, method: str, url: str, headers: dict[str, str], body: bytes = b"", timeout_sec: float = 30.0) -> ApiResponse:
+                raw_calls.append({"method": method, "url": url, "headers": dict(headers), "body_len": len(body)})
+                if "ApplyUploadInner" in url:
+                    return ApiResponse(
+                        status_code=200,
+                        url=url,
+                        headers={},
+                        body=b"{}",
+                        json_data={
+                            "Result": {
+                                "InnerUploadAddress": {
+                                    "UploadNodes": [
+                                        {
+                                            "Vid": "v26044gc_poco",
+                                            "UploadHost": "tos-useast2b16-up.tiktokcdn-eu.com",
+                                            "SessionKey": "skey_poco",
+                                            "StoreInfos": [{"StoreUri": "tos-useast2a-v-0068-euttp/abc", "Auth": "auth_poco"}],
+                                        }
+                                    ]
+                                }
+                            }
+                        },
+                    )
+                if "CommitUploadInner" in url:
+                    return ApiResponse(
+                        status_code=200,
+                        url=url,
+                        headers={},
+                        body=b"{}",
+                        json_data={"Result": {"Results": [{"Vid": "v26044gc_poco", "VideoMeta": {"Width": 576, "Height": 1024}}]}},
+                    )
+                return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+
+            sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+            orch = sdk.video_upload_orchestrator
+            orch._dispatch_raw_request = fake_raw  # type: ignore[method-assign]
+            orch._dispatch_tos_with_retry = fake_raw  # type: ignore[method-assign]
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                clip = Path(tmpdir) / "poco.mp4"
+                clip.write_bytes(_minimal_mp4_bytes(2048))
+                res = orch.execute_upload(
+                    VideoUploadTask(
+                        video_path=str(clip),
+                        caption="Poco parity #test",
+                        privacy=VideoPrivacy.PRIVATE,
+                        emit_applog_precondition=False,
+                        upload_poster=False,
+                        post_commit_dwell_range=(0.0, 0.0),
+                    ),
+                    dry_run=False,
+                )
+            return raw_calls, res
+
+        calls, res = _run_case("7716514521204081697")
+        self.assertTrue(res.success, getattr(res, "error_message", ""))
+        apply_call = next(c for c in calls if "ApplyUploadInner" in str(c["url"]))
+        apply_url = str(apply_call["url"])
+        self.assertIn("version_code=2024001040", apply_url)
+        self.assertIn("update_version_code=2024001040", apply_url)
+        self.assertIn("uid=7716514521204081697", apply_url)
+        apply_hdrs = apply_call["headers"]
+        assert isinstance(apply_hdrs, dict)
+        self.assertRegex(str(apply_hdrs.get("User-Agent", "")), r"^BDFileUpload\(\d+\)$")
+        self.assertEqual(apply_hdrs.get("X-TT-Vod-File-Type"), "video")
+        self.assertEqual(apply_hdrs.get("X-TT-Vod-Space-Name"), "musical.ly")
+        self.assertEqual(apply_hdrs.get("Cookie"), "")
+
+        tos_call = next(c for c in calls if "/upload/v1/" in str(c["url"]))
+        tos_hdrs = tos_call["headers"]
+        assert isinstance(tos_hdrs, dict)
+        self.assertRegex(str(tos_hdrs.get("User-Agent", "")), r"^BDFileUpload\(\d+\)$")
+        self.assertEqual(tos_hdrs.get("X-TT-Vod-File-Type"), "video")
+        self.assertEqual(tos_hdrs.get("X-TT-Vod-Space-Name"), "musical.ly")
+        self.assertEqual(tos_hdrs.get("Accept-Encoding"), "identity")
+        self.assertEqual(tos_hdrs.get("x-tt-pba-enable"), "1")
+        self.assertEqual(tos_hdrs.get("rpc-persist-pyxis-policy-v-tnc"), "1")
+        self.assertIn("x-tt-trace-id", tos_hdrs)
+        self.assertEqual(tos_hdrs.get("Cookie"), "")
+
+        neg_calls, neg_res = _run_case("", extra_cookies={"uid_tt": "deadbeef1234"})
+        self.assertTrue(neg_res.success, getattr(neg_res, "error_message", ""))
+        neg_apply_url = str(next(c for c in neg_calls if "ApplyUploadInner" in str(c["url"]))["url"])
+        self.assertNotIn("uid=", neg_apply_url)
+
+
+if __name__ == "__main__":
+    unittest.main()

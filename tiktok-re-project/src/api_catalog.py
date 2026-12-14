@@ -39,6 +39,7 @@ import hashlib
 import hmac
 import json
 import random
+import re
 import secrets
 import struct
 import threading
@@ -1884,6 +1885,7 @@ class ExtendedPublishVideoSpec:
     new_post_flow: str = "1"
     post_mode: str = "0"
     upload_dur_sec: float = 0.0
+    selected_asr_lang: str = "en"
 
 
 class TikTokVideoUploadEngine:
@@ -2478,30 +2480,84 @@ class TikTokVideoUploadEngine:
         }
 
     @staticmethod
+    def _utf16_offset(text: str, idx: int) -> int:
+        return len(text[:idx].encode("utf-16-le")) // 2
+
+    @classmethod
+    def build_caption_markup_and_text_extra(cls, caption: str) -> tuple[str, list[dict[str, Any]]]:
+        """Build TikTok v40 Android `<h id="N">#tag</h>` `markup_text` and rich `text_extra` spans."""
+        if not caption:
+            return "", []
+        matches: list[tuple[int, int, int, str, str]] = []
+        for m in re.finditer(r"#([\w\u4e00-\u9fa5]+)", caption):
+            matches.append((m.start(), m.end(), 1, m.group(1), m.group(0)))
+        for m in re.finditer(r"@([\w.]+)", caption):
+            matches.append((m.start(), m.end(), 0, m.group(1), m.group(0)))
+        matches.sort(key=lambda item: item[0])
+
+        spans: list[dict[str, Any]] = []
+        markup_parts: list[str] = []
+        cursor = 0
+        tag_seq = 0
+        for start, end, kind, name, raw_tok in matches:
+            if start < cursor:
+                continue
+            markup_parts.append(caption[cursor:start])
+            span: dict[str, Any] = {
+                "start": cls._utf16_offset(caption, start),
+                "end": cls._utf16_offset(caption, end),
+                "type": kind,
+                "sub_type": 0,
+                "line_idx": 0,
+                "isDuet": False,
+                "is_preset": False,
+                "isTransient": False,
+            }
+            if kind == 1:
+                tag_seq += 1
+                tag_id = str(tag_seq)
+                span["hashtag_name"] = name
+                span["tag_id"] = tag_id
+                markup_parts.append(f'<h id="{tag_id}">{raw_tok}</h>')
+            else:
+                span["user_id"] = name
+                markup_parts.append(raw_tok)
+            spans.append(span)
+            cursor = end
+        markup_parts.append(caption[cursor:])
+        return "".join(markup_parts), spans
+
+    @staticmethod
     def build_create_aweme_form_payload(spec: ExtendedPublishVideoSpec) -> dict[str, str]:
-        """Map `ExtendedPublishVideoSpec` to the 28-field `/aweme/v1/create/aweme/` form body (`classes10.dex`)."""
+        """Map `ExtendedPublishVideoSpec` to the POCO F5 + `classes10.dex` `/aweme/v1/create/aweme/` form body."""
         import uuid
 
         c_id = spec.creation_id or str(uuid.uuid4())
         is_priv = "1" if spec.privacy == VideoPrivacy.PRIVATE else ("2" if spec.privacy == VideoPrivacy.FRIENDS else "0")
         init_priv = "private" if spec.privacy == VideoPrivacy.PRIVATE else ("friends" if spec.privacy == VideoPrivacy.FRIENDS else "public")
-        dur_str = f"{spec.video_duration_ms / 1000.0:.3f}"
+        dur_ms = int(spec.video_duration_ms)
+        dur_str = f"{dur_ms / 1000.0:.3f}"
+        upload_dur = round(max(0.01, float(spec.upload_dur_sec)), 2)
         c2pa_default = json.dumps(
             {
                 "aigc_src": "",
+                "c2pa_extra_data": json.dumps({"aigc_percentage_type": int(spec.aigc_label_type)}, separators=(",", ":")),
                 "dedup_src": "",
                 "is_capcut": False,
                 "is_tiktok": False,
+                "total_audio": 0,
                 "total_err": 0,
                 "total_img": 0,
                 "total_src": 1,
                 "total_vid": 1,
-                "upload_dur": round(max(0.01, float(spec.upload_dur_sec)), 2),
+                "upload_dur": upload_dur,
             },
             separators=(",", ":"),
         )
         c2pa_val = spec.c2pa_manifest if (spec.c2pa_manifest and spec.c2pa_manifest != "{}") else c2pa_default
         bitrate_kbps = max(1, int(spec.video_bitrate) // 1000) if int(spec.video_bitrate) > 10000 else max(1, int(spec.video_bitrate))
+        markup_text, text_extra_spans = TikTokVideoUploadEngine.build_caption_markup_and_text_extra(spec.caption)
+        shoot_pub_ms = int(max(8500, round(max(float(spec.upload_dur_sec), 0.0) * 1000.0) + 8500))
         out: dict[str, str] = {
             "video_id": spec.video_id,
             "material_id": spec.video_id,
@@ -2514,7 +2570,10 @@ class TikTokVideoUploadEngine:
             "now_media_type": "post",
             "cover_tsp": str(spec.cover_tsp),
             "text": spec.caption,
-            "text_extra": "[]",
+            "markup_text": markup_text,
+            "caption_word_cnt": str(len(spec.caption)),
+            "text_added": "0",
+            "text_extra": json.dumps(text_extra_spans, separators=(",", ":")),
             "privacy_setting": str(int(spec.privacy)),
             "is_private": is_priv,
             "initial_privacy_status": init_priv,
@@ -2528,6 +2587,11 @@ class TikTokVideoUploadEngine:
             "creation_id": c_id,
             "music_id": spec.music_id,
             "original": "1" if spec.is_original_sound else "0",
+            "origin_volume": "50" if spec.is_original_sound else "100",
+            "music_volume": "0" if not spec.music_id else "50",
+            "music_selected_from": "original" if not spec.music_id else "music_library",
+            "music_begin_time": "0",
+            "music_end_time": str(dur_ms),
             "aigc_info": json.dumps({"aigc_label_type": spec.aigc_label_type}, separators=(",", ":")),
             "c2pa_info": c2pa_val,
             "source_type": spec.source_type,
@@ -2544,7 +2608,7 @@ class TikTokVideoUploadEngine:
             "duration": dur_str,
             "segment_count": "1",
             "segment_durations": dur_str,
-            "is_long_video": "1" if spec.video_duration_ms >= 60000 else "0",
+            "is_long_video": "1" if dur_ms >= 60000 else "0",
             "is_tiktok_story": "0",
             "is_sub_only_video": "0",
             "is_hard_code": "1",
@@ -2552,6 +2616,85 @@ class TikTokVideoUploadEngine:
             "audio_codec": spec.audio_codec,
             "is_hash_tag": str(spec.is_hash_tag),
             "post_mode": spec.post_mode,
+            "fast_import": "1",
+            "h264_high_profile": "1",
+            "has_original_audio": "1",
+            "has_original_vframe": "2",
+            "encode_hdr_type": "0",
+            "is_multi_video_upload": "false",
+            "is_upload_audio_track": "false",
+            "is_composer": "1",
+            "is_draft": "0",
+            "is_trimmed": "0",
+            "is_dubbed": "0",
+            "is_subtitled": "0",
+            "is_text_reading": "0",
+            "is_pic_in_pic_used": "0",
+            "is_editor_pro_used": "0",
+            "is_from_edit_tab": "0",
+            "is_default_prop": "0",
+            "is_diy_prop": "0",
+            "is_original_filter": "1",
+            "is_music_looped": "0",
+            "is_commercial_sound_page": "0",
+            "is_star_atlas": "0",
+            "pre_check_music_copyright": "0",
+            "branded_content_type": "0",
+            "mature_theme_type": "0",
+            "studio_content_filter_type": "0",
+            "enable_auto_caption": "1",
+            "selected_asr_lang": str(spec.selected_asr_lang or "en"),
+            "beautify_used": "2",
+            "beautify_info": "",
+            "prettify": "0",
+            "filter_value": "-1.0",
+            "remove_background": "0",
+            "camera": "0",
+            "camera_compat_level": "0",
+            "use_camera_type": "0",
+            "tab_name": "video_60" if dur_ms >= 60000 else "video_15",
+            "retry_type": "0",
+            "has_text": "0",
+            "text_fonts": "",
+            "text_font_effect_ids": "",
+            "info_sticker": "",
+            "countdown_list": "",
+            "interact_sticker_check": "0",
+            "interaction_stickers": "[]",
+            "geofencing_regions": "[]",
+            "open_platform_auto_sync": "[]",
+            "open_platform_extra": "",
+            "open_platform_key": "",
+            "playlist_id": "",
+            "playlist_name": "",
+            "post_trends_id": "",
+            "post_trends_type": "0",
+            "follow_up_first_item_id": "",
+            "follow_up_item_id_groups": "",
+            "follow_up_publish_from_id": "-1",
+            "ibe_status_monitor": "0",
+            "tts_voice_attr": "[]",
+            "tts_voice_has_creator": "0",
+            "tts_voice_reuse_params": "[]",
+            "vc_filter_attr": "[]",
+            "use_original_ugc_template": "0",
+            "ugc_template_post_info": json.dumps(
+                {"has_change_music": False, "is_use_editor_pro_template": "0", "use_original_pugc_template": "0"},
+                separators=(",", ":"),
+            ),
+            "all_creation_used_functions": "select_music" if spec.music_id else "",
+            "all_editor_pro_used_functions": "",
+            "now_post_by": "0",
+            "cm_preview_info": "null",
+            "shoot_publish_duration": str(shoot_pub_ms),
+            "tracking_events": json.dumps(
+                {"content_source": "upload", "prop_selected_from": "", "last_group_id": "", "from_item_id": "-1", "follow_up_last_item_id": ""},
+                separators=(",", ":"),
+            ),
+            "publish_attribution_params": json.dumps(
+                {"last_play_gid": "", "lastpage_play_gid": "", "lastpage_name": "homepage_hot"},
+                separators=(",", ":"),
+            ),
         }
         if spec.video_codec:
             out["video_codec"] = spec.video_codec
