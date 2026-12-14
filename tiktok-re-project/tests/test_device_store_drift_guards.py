@@ -72,5 +72,16 @@ class SessionStoreTenantLookupTests(unittest.TestCase):
             self.assertIsNotNone(rec)
 
 
+class DeviceStorePragmaTests(unittest.TestCase):
+    def test_conn_sets_15s_busy_timeout_and_wal_mode(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = DeviceStore(Path(tmp) / "shard.sqlite")
+            with store._conn() as conn:
+                busy_timeout = conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+                journal_mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+            self.assertEqual(busy_timeout, 15000)
+            self.assertEqual(journal_mode, "wal")
+
+
 if __name__ == "__main__":
     unittest.main()
