@@ -486,8 +486,11 @@ class DeviceStore:
         ttreq_seq_id: int | None = None,
         ttreq_prev_url: str | None = None,
         cookies: dict[str, str] | None = None,
+        profile: DeviceProfile | None = None,
+        hardware_dna_hash: str | None = None,
+        proxy: str | None = None,
     ) -> None:
-        """Persist collected post-registration security tokens, IDC routing tags, and ECDSA key seed."""
+        """Persist collected post-registration security tokens, IDC routing tags, ECDSA key seed, and hardware alignment."""
         sets: list[str] = ["last_used_at = ?"]
         params: list[Any] = [time.time()]
         mapping: dict[str, Any] = {
@@ -504,11 +507,26 @@ class DeviceStore:
             "session_key": session_key,
             "ttreq_seq_id": ttreq_seq_id,
             "ttreq_prev_url": ttreq_prev_url,
+            "proxy": proxy,
         }
         for col, val in mapping.items():
             if val is not None and val != "":
                 sets.append(f"{col} = ?")
                 params.append(val)
+        if profile is not None:
+            prof_dict = asdict(profile)
+            eff_hash = hardware_dna_hash or profile.hardware_dna_hash or compute_hardware_dna_hash(profile)
+            sets.append("profile_json = ?")
+            params.append(json.dumps(prof_dict, separators=(",", ":")))
+            if profile.region:
+                sets.append("region = ?")
+                params.append(profile.region)
+            if eff_hash:
+                sets.append("hardware_dna_hash = ?")
+                params.append(eff_hash)
+        elif hardware_dna_hash:
+            sets.append("hardware_dna_hash = ?")
+            params.append(hardware_dna_hash)
         if cookies is not None:
             sets.append("cookies_json = ?")
             params.append(json.dumps(cookies, separators=(",", ":")))

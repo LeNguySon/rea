@@ -455,14 +455,18 @@ class TikTokCookieBridgeNormalizer:
         else:
             store_idc = raw_idc
 
-        store_country = (
-            raw_map.get("store-country-code")
-            or raw_map.get("store-country-sign")
-            or default_country_code
-            or "us"
-        ).strip().lower()
-        if len(store_country) > 2 and "-" in store_country:
-            store_country = store_country.split("-", 1)[0].lower()
+        raw_country = (raw_map.get("store-country-code") or "").strip().lower()
+        if len(raw_country) > 2 and "-" in raw_country:
+            raw_country = raw_country.split("-", 1)[0].strip().lower()
+        fallback_country = (default_country_code or "us").strip().lower()
+        if len(fallback_country) > 2 and "-" in fallback_country:
+            fallback_country = fallback_country.split("-", 1)[0].strip().lower()
+        if re.fullmatch(r"[a-z]{2}", raw_country):
+            store_country = raw_country
+        elif re.fullmatch(r"[a-z]{2}", fallback_country):
+            store_country = fallback_country
+        else:
+            store_country = "us"
 
         odin_tt = (raw_map.get("odin_tt") or "").strip()
         if not odin_tt and session_id:
@@ -713,6 +717,7 @@ _BANNED_TEXT_PHRASES: tuple[str, ...] = (
     "permanently banned",
     "account was banned",
     "account is banned",
+    "account banned",
     "account has been banned",
     "your account is suspended",
     "account has been suspended",
@@ -848,6 +853,8 @@ class MobileSessionElevationResult:
     openudid: str = ""
     cdid: str = ""
     device_model: str = ""
+    device_brand: str = ""
+    os_version: str = ""
     region: str = ""
     store_idc: str = ""
     store_country: str = ""
@@ -1042,9 +1049,23 @@ class TikTokTokenBeatManager:
                     raw_data=data,
                 )
             if explicit_not_logged_in:
+                resp_idc = str(
+                    low_hdrs.get("x-tt-store-idc")
+                    or harvested.get("store_idc")
+                    or cookies.store_idc
+                    or ""
+                ).strip().lower()
+                resp_cc = str(
+                    low_hdrs.get("x-tt-store-region")
+                    or harvested.get("store_country")
+                    or cookies.store_country_code
+                    or ""
+                ).strip().lower()
                 return TokenBeatResult(
                     success=False,
                     user_id=str(inner.get("user_id") or inner.get("user_id_str") or cookies.numeric_user_id or cookies.uid_tt or "").strip(),
+                    store_country=resp_cc,
+                    store_idc=resp_idc,
                     session_id=sess_val,
                     x_tt_token=hdr_token,
                     odin_tt=odin_val,
@@ -1132,6 +1153,16 @@ class TikTokTokenBeatManager:
                 raw_data=data,
             )
 
+        resp_idc = str(
+            low_hdrs.get("x-tt-store-idc")
+            or harvested.get("store_idc")
+            or ""
+        ).strip().lower()
+        resp_cc = str(
+            low_hdrs.get("x-tt-store-region")
+            or harvested.get("store_country")
+            or ""
+        ).strip().lower()
         err_msg = str(
             inner.get("description")
             or data.get("description")
@@ -1142,6 +1173,8 @@ class TikTokTokenBeatManager:
         return TokenBeatResult(
             success=False,
             user_id=cookies.uid_tt,
+            store_country=resp_cc,
+            store_idc=resp_idc,
             session_id=sess_val,
             x_tt_token=hdr_token,
             odin_tt=odin_val,
@@ -1221,9 +1254,44 @@ class TikTokTokenBeatManager:
 
         last_res = TokenBeatResult(success=False, error_message="No operational passport clusters available")
         harvested_xtt = ""
+        tried_clusters: set[str] = set()
+        idc_failover_attempts = 0
+        idx = 0
 
-        for cluster in candidate_clusters:
-            # Step 1: Send token beat v2 (or v1 fallback on 404 when no x-tt-token is bound yet) to exchange web sessionid for X-Tt-Token
+        def _should_failover_idc(res: TokenBeatResult) -> bool:
+            if res.account_banned or res.error_code in (407, 1002, 1003):
+                return False
+            low_err = (res.error_message or "").lower()
+            return res.error_code in (8, 1004) or any(
+                kw in low_err for kw in ("expired", "not login", "is_login=false", "idc")
+            )
+
+        def _enqueue_hinted_cluster(hint_idc: str, region_hint: str) -> None:
+            clean_idc = (hint_idc or "").strip().lower()
+            if not clean_idc:
+                return
+            hint_host = resolve_regional_host(
+                region=region_hint or cookies.store_country_code,
+                store_idc=clean_idc,
+                host_type="api",
+            ).rstrip("/")
+            if (
+                hint_host
+                and hint_host not in tried_clusters
+                and hint_host not in candidate_clusters[: idx + 1]
+                and self.sdk.waf_breaker.is_available(hint_host)
+            ):
+                if hint_host in candidate_clusters:
+                    candidate_clusters.remove(hint_host)
+                candidate_clusters.insert(idx + 1, hint_host)
+
+        while idx < len(candidate_clusters):
+            cluster = candidate_clusters[idx]
+            idx += 1
+            if cluster in tried_clusters:
+                continue
+            tried_clusters.add(cluster)
+
             beat_req = self.prepare_token_beat_v2_request(cookies, host=cluster, use_v2=True)
             beat_resp = self.sdk.client.execute(beat_req)
             low_beat_hdrs = {k.lower(): v for k, v in (beat_resp.headers or {}).items()}
@@ -1257,10 +1325,20 @@ class TikTokTokenBeatManager:
             )
             if beat_res.x_tt_token:
                 harvested_xtt = beat_res.x_tt_token
-            if not beat_res.success and (beat_res.account_banned or beat_res.error_code in (1002, 1003, 1004)):
-                return beat_res
+            if not beat_res.success:
+                if beat_res.account_banned or beat_res.error_code in (1002, 1003):
+                    return beat_res
+                if _should_failover_idc(beat_res) and idc_failover_attempts < 2:
+                    idc_failover_attempts += 1
+                    last_res = beat_res
+                    _enqueue_hinted_cluster(
+                        beat_res.store_idc or low_beat_hdrs.get("x-tt-store-idc", ""),
+                        beat_res.store_country or low_beat_hdrs.get("x-tt-store-region", ""),
+                    )
+                    continue
+                if beat_res.error_code in (8, 1004):
+                    return beat_res
 
-            # Step 2: Query /passport/account/info/v2/ on the working cluster
             info_req = self.prepare_account_info_v2_request(cookies, host=cluster, inject_cookies=False)
             info_resp = self.sdk.client.execute(info_req)
             low_info_hdrs = {k.lower(): v for k, v in (info_resp.headers or {}).items()}
@@ -1301,9 +1379,18 @@ class TikTokTokenBeatManager:
             if info_res.account_banned:
                 return info_res
 
-            if beat_res.success and beat_res.user_id:
+            if beat_res.success and beat_res.user_id and info_res.error_code not in (8, 1004):
                 return beat_res
             last_res = info_res
+            if _should_failover_idc(info_res) and idc_failover_attempts < 2:
+                idc_failover_attempts += 1
+                _enqueue_hinted_cluster(
+                    info_res.store_idc or low_info_hdrs.get("x-tt-store-idc", ""),
+                    info_res.store_country or low_info_hdrs.get("x-tt-store-region", ""),
+                )
+                continue
+            if _should_failover_idc(info_res):
+                return info_res
 
         return last_res
 
@@ -1521,6 +1608,9 @@ class TikTokBrowserToMobileSessionBridge:
                     ttreq_seq_id=self.sdk._ttreq_seq_id,
                     ttreq_prev_url=self.sdk._ttreq_prev_url,
                     cookies=self.sdk.client.export_cookies(),
+                    profile=self.sdk.profile,
+                    hardware_dna_hash=self.sdk.profile.hardware_dna_hash,
+                    proxy=self.sdk.proxy,
                 )
                 self.sdk.store.update_trust(
                     did,
@@ -1544,6 +1634,8 @@ class TikTokBrowserToMobileSessionBridge:
                 openudid=self.sdk.profile.openudid,
                 cdid=self.sdk.profile.cdid,
                 device_model=self.sdk.profile.device_model,
+                device_brand=self.sdk.profile.device_brand,
+                os_version=self.sdk.profile.os_version,
                 region=self.sdk.profile.region,
                 store_idc=norm.store_idc,
                 store_country=norm.store_country_code,
@@ -1592,6 +1684,8 @@ class TikTokBrowserToMobileSessionBridge:
                 openudid=self.sdk.profile.openudid,
                 cdid=self.sdk.profile.cdid,
                 device_model=self.sdk.profile.device_model,
+                device_brand=self.sdk.profile.device_brand,
+                os_version=self.sdk.profile.os_version,
                 region=self.sdk.profile.region,
                 store_idc=norm.store_idc,
                 store_country=norm.store_country_code,
@@ -1630,6 +1724,8 @@ class TikTokBrowserToMobileSessionBridge:
                         openudid=self.sdk.profile.openudid,
                         cdid=self.sdk.profile.cdid,
                         device_model=self.sdk.profile.device_model,
+                        device_brand=self.sdk.profile.device_brand,
+                        os_version=self.sdk.profile.os_version,
                         region=self.sdk.profile.region,
                         store_idc=beat_res.store_idc or norm.store_idc,
                         store_country=beat_res.store_country or norm.store_country_code,
@@ -1708,6 +1804,9 @@ class TikTokBrowserToMobileSessionBridge:
                 ttreq_seq_id=self.sdk._ttreq_seq_id,
                 ttreq_prev_url=self.sdk._ttreq_prev_url,
                 cookies=final_cookies,
+                profile=self.sdk.profile,
+                hardware_dna_hash=self.sdk.profile.hardware_dna_hash,
+                proxy=self.sdk.proxy,
             )
             self.sdk.store.update_trust(
                 did,
@@ -1740,6 +1839,8 @@ class TikTokBrowserToMobileSessionBridge:
             openudid=self.sdk.profile.openudid,
             cdid=self.sdk.profile.cdid,
             device_model=self.sdk.profile.device_model,
+            device_brand=self.sdk.profile.device_brand,
+            os_version=self.sdk.profile.os_version,
             region=self.sdk.profile.region,
             store_idc=final_idc,
             store_country=final_cc,
