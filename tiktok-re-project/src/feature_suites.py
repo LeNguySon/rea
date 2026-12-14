@@ -45,6 +45,7 @@ from enum import Enum
 import hashlib
 import hmac
 import json
+import os
 import random
 import re
 import time
@@ -7598,6 +7599,19 @@ MIN_MP4_HEADER_BYTES: Final[bytes] = (
 )
 
 
+def _resolve_tos_slice_workers(slice_count: int, env_raw: str | None = None) -> int:
+    raw = os.environ.get("TUP_TOS_SLICE_WORKERS") if env_raw is None else env_raw
+    cap = 3
+    if raw is not None and str(raw).strip():
+        try:
+            parsed = int(str(raw).strip())
+            if parsed >= 1:
+                cap = min(3, parsed)
+        except ValueError:
+            cap = 3
+    return min(cap, max(1, int(slice_count)))
+
+
 def upload_timeout_for(nbytes: int | None, base_timeout: float = 35.0) -> float:
     """Scale HTTP request timeout with payload size so multi-megabyte TOS slice uploads
     over residential/4G proxies do not abort prematurely (`upload_transport.py:21`)."""
@@ -9397,10 +9411,10 @@ class TikTokVideoUploadOrchestrator:
                         raise RuntimeError(f"TOS chunk {chunk.part_number} failed: {last_exc}")
                     return chunk.part_number, f"{chunk.part_number}:{chunk.crc32_hex}", part_resp
 
-                if can_parallel_slices and active_transport is not None:
+                max_tos_workers = _resolve_tos_slice_workers(len(slices))
+                if can_parallel_slices and active_transport is not None and max_tos_workers > 1:
                     worker_local = threading.local()
                     progress_lock = threading.Lock()
-                    max_tos_workers = min(3, len(slices))
 
                     def _run_worker_part(chunk: Any) -> tuple[Any, str, ApiResponse]:
                         wt = getattr(worker_local, "transport", None)

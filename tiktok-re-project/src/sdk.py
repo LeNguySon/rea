@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
@@ -3690,13 +3691,85 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _WorkerTeeStderr:
+    def __init__(self, primary: Any, capture: Any) -> None:
+        self._primary = primary
+        self._capture = capture
+        self._primary_broken = False
+
+    def write(self, s: str) -> int:
+        self._capture.write(s)
+        if not self._primary_broken:
+            try:
+                self._primary.write(s)
+                if "\n" in s:
+                    self._primary.flush()
+            except OSError:
+                self._primary_broken = True
+        return len(s)
+
+    def flush(self) -> None:
+        if not self._primary_broken:
+            try:
+                self._primary.flush()
+            except OSError:
+                self._primary_broken = True
+
+    def reconfigure(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._primary, name)
+
+
+def _emit_upload_progress_line(
+    percent: float,
+    stage: str,
+    message: str = "",
+    stream: Any = None,
+) -> None:
+    target = sys.stderr if stream is None else stream
+    clean_stage = str(stage or "upload_video").strip() or "upload_video"
+    if clean_stage == "publish_to_feed" and float(percent) >= 100.0:
+        clamped = 100
+    else:
+        clamped = max(1, min(99, int(round(float(percent)))))
+    clean_msg = str(message or "").replace("\r", " ").replace("\n", " ").strip()
+    try:
+        target.write(f"[{clamped}%] {clean_stage}: {clean_msg}\n")
+        target.flush()
+    except OSError:
+        pass
+
+
+def _make_upload_progress_reporter(stream: Any = None) -> Any:
+    last_key: tuple[str, int] | None = None
+
+    def _report(progress: Any) -> None:
+        nonlocal last_key
+        stage_name = str(getattr(progress, "stage_name", "upload_video") or "upload_video").strip()
+        raw_pct = float(getattr(progress, "percent_complete", 1.0) or 1.0)
+        int_pct = 100 if (stage_name == "publish_to_feed" and raw_pct >= 100.0) else max(1, min(99, int(round(raw_pct))))
+        key = (stage_name, int_pct)
+        if key == last_key:
+            return
+        last_key = key
+        msg = str(getattr(progress, "message", "") or "")
+        _emit_upload_progress_line(float(int_pct), stage_name, msg, stream=stream)
+
+    return _report
+
+
 def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
     import contextlib
     import io
     import os
-    import sys
 
     real_stdout = sys.stdout
+    real_stderr = sys.stderr
     real_stdout.write(json.dumps({"ready": True}) + "\n")
     real_stdout.flush()
 
@@ -3725,7 +3798,8 @@ def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
                         saved_env[ek] = os.environ.get(ek)
                         os.environ[ek] = str(ev)
             str_args = [str(a) for a in job_args]
-            with contextlib.redirect_stdout(cap_out), contextlib.redirect_stderr(cap_err):
+            tee_err = _WorkerTeeStderr(real_stderr, cap_err)
+            with contextlib.redirect_stdout(cap_out), contextlib.redirect_stderr(tee_err):
                 parsed = parser.parse_args(str_args)
                 if parsed.cmd == "worker-daemon":
                     raise ValueError("nested worker-daemon call rejected")
@@ -4491,6 +4565,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                             return 1
                         sdk.client.import_cookies(web_cookies)
                     else:
+                        _emit_upload_progress_line(4.0, "cookie_session", "Đang đồng bộ phiên điện thoại")
                         if sdk.device_id:
                             sdk.ensure_session_trust_ready(dwell_sec=0.0, send_applog=False)
                         imp_res = sdk.convert_browser_cookies_to_mobile_session(
@@ -4538,6 +4613,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 upload_binary_only=args.binary_only,
                 upload_poster=not bool(getattr(args, "no_poster", False)),
                 slice_size=max(0, int(args.slice_size)),
+                progress_callback=_make_upload_progress_reporter(),
                 dry_run=not args.live,
             )
             out_payload = res.to_dict()
