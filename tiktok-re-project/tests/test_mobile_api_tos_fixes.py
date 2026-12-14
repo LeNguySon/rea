@@ -261,6 +261,7 @@ class TestMobileApiTosFixes(unittest.TestCase):
                         privacy=VideoPrivacy.PRIVATE,
                         emit_applog_precondition=False,
                         upload_poster=False,
+                        sanitize_container=True,
                     ),
                     dry_run=False,
                 )

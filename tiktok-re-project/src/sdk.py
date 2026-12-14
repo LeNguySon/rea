@@ -2315,7 +2315,7 @@ class TikTokSDK:
         music_id: str = "",
         aigc_label_type: int = 0,
         schedule_time: int = 0,
-        sanitize_container: bool = True,
+        sanitize_container: bool = False,
         reencode_audio: bool = False,
         unique_dna: bool = False,
         use_studio_web_publish: bool = False,
@@ -4525,6 +4525,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             if hasattr(sdk.client.transport, "timeout"):
                 sdk.client.transport.timeout = eff_timeout
         cookie_elevated = False
+        session_warmed = False
         try:
             if args.live and args.cookie_file:
                 raw_cookie = resolve_secret_cli_arg(None, args.cookie_file)
@@ -4567,7 +4568,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     else:
                         _emit_upload_progress_line(4.0, "cookie_session", "Đang đồng bộ phiên điện thoại")
                         if sdk.device_id:
-                            sdk.ensure_session_trust_ready(dwell_sec=0.0, send_applog=False)
+                            sdk.ensure_session_trust_ready(dwell_sec=1.2, send_applog=True)
+                            session_warmed = True
                         imp_res = sdk.convert_browser_cookies_to_mobile_session(
                             raw_cookie,
                             proxy_url=upload_proxy,
@@ -4593,8 +4595,9 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 if args.tags
                 else []
             )
-            if args.live and not args.studio_web:
-                sdk.ensure_session_trust_ready(dwell_sec=0.0, send_applog=False)
+            if args.live and not args.studio_web and not session_warmed:
+                sdk.ensure_session_trust_ready(dwell_sec=1.2, send_applog=True)
+                session_warmed = True
             res = sdk.upload_video(
                 video_path=args.video,
                 caption=args.caption,
@@ -4606,9 +4609,9 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 cover_tsp=float(getattr(args, "cover_tsp", 0.5)),
                 aigc_label_type=int(getattr(args, "aigc_label", 0)),
                 schedule_time=args.schedule_time,
-                sanitize_container=not args.no_sanitize,
-                reencode_audio=args.reencode_audio,
-                unique_dna=bool(getattr(args, "unique_dna", False)),
+                sanitize_container=False,
+                reencode_audio=False,
+                unique_dna=False,
                 use_studio_web_publish=args.studio_web,
                 upload_binary_only=args.binary_only,
                 upload_poster=not bool(getattr(args, "no_poster", False)),

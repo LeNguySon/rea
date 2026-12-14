@@ -1625,13 +1625,16 @@ class AppLogPreconditionBuilder:
         is_hash_tag: int = 1,
         hw_codec: str = "c2.qti.avc.encoder",
         device_score: float = 88.5,
+        upload_elapsed_ms: int = 0,
     ) -> list[dict[str, Any]]:
         """Synthesize the 4 organic BDTracker editing & publish events preceding `/aweme/v1/create/aweme/`."""
         now_ms = int(time.time() * 1000)
-        t_enter = now_ms - random.randint(3600, 5800)
-        t_edit = t_enter + random.randint(900, 1700)
-        t_cover = t_edit + random.randint(800, 1600)
-        t_pub = max(t_cover + random.randint(250, 900), now_ms - random.randint(90, 320))
+        elapsed_ms = max(0, int(upload_elapsed_ms))
+        total_span_ms = max(random.randint(3600, 5800), elapsed_ms + random.randint(2200, 3600))
+        t_enter = now_ms - total_span_ms
+        t_edit = t_enter + max(900, int(total_span_ms * 0.30))
+        t_cover = t_edit + max(800, int(total_span_ms * 0.35))
+        t_pub = min(now_ms, max(t_cover + random.randint(250, 900), now_ms - random.randint(90, 320)))
         return [
             {
                 "event": "enter_video_edit_page",
@@ -1880,6 +1883,7 @@ class ExtendedPublishVideoSpec:
     is_hash_tag: int = 1
     new_post_flow: str = "1"
     post_mode: str = "0"
+    upload_dur_sec: float = 0.0
 
 
 class TikTokVideoUploadEngine:
@@ -2482,7 +2486,20 @@ class TikTokVideoUploadEngine:
         is_priv = "1" if spec.privacy == VideoPrivacy.PRIVATE else ("2" if spec.privacy == VideoPrivacy.FRIENDS else "0")
         init_priv = "private" if spec.privacy == VideoPrivacy.PRIVATE else ("friends" if spec.privacy == VideoPrivacy.FRIENDS else "public")
         dur_str = f"{spec.video_duration_ms / 1000.0:.3f}"
-        c2pa_default = '{"aigc_src":"","dedup_src":"","is_capcut":false,"is_tiktok":false,"total_err":0,"total_img":0,"total_src":0,"total_vid":0,"upload_dur":0.0}'
+        c2pa_default = json.dumps(
+            {
+                "aigc_src": "",
+                "dedup_src": "",
+                "is_capcut": False,
+                "is_tiktok": False,
+                "total_err": 0,
+                "total_img": 0,
+                "total_src": 1,
+                "total_vid": 1,
+                "upload_dur": round(max(0.01, float(spec.upload_dur_sec)), 2),
+            },
+            separators=(",", ":"),
+        )
         c2pa_val = spec.c2pa_manifest if (spec.c2pa_manifest and spec.c2pa_manifest != "{}") else c2pa_default
         bitrate_kbps = max(1, int(spec.video_bitrate) // 1000) if int(spec.video_bitrate) > 10000 else max(1, int(spec.video_bitrate))
         out: dict[str, str] = {

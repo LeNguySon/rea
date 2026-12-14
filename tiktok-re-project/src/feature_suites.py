@@ -7837,10 +7837,49 @@ def parse_mp4_box_metadata(video_path_or_bytes: str | Any) -> dict[str, int] | N
             yield btype, pos + hdr, pos + size
             pos += size
 
-    def _parse_moov(moov: bytes) -> dict[str, int] | None:
+    def _parse_video_mdia_fps(mdia_bytes: bytes) -> int:
+        md_timescale = 0
+        is_video = False
+        stts_samples = 0
+        stts_delta_sum = 0
+        for mtype, ms_start, ms_end in _iter_boxes(mdia_bytes, 0, len(mdia_bytes)):
+            if mtype == b"mdhd":
+                mbody = mdia_bytes[ms_start:ms_end]
+                if len(mbody) >= 16 and mbody[0] == 0:
+                    md_timescale = struct.unpack(">I", mbody[12:16])[0]
+                elif len(mbody) >= 24 and mbody[0] == 1:
+                    md_timescale = struct.unpack(">I", mbody[20:24])[0]
+            elif mtype == b"hdlr":
+                hbody = mdia_bytes[ms_start:ms_end]
+                if len(hbody) >= 12 and hbody[8:12] == b"vide":
+                    is_video = True
+            elif mtype == b"minf":
+                for mint, mi_start, mi_end in _iter_boxes(mdia_bytes, ms_start, ms_end):
+                    if mint != b"stbl":
+                        continue
+                    for stype, st_start, st_end in _iter_boxes(mdia_bytes, mi_start, mi_end):
+                        if stype != b"stts":
+                            continue
+                        sbody = mdia_bytes[st_start:st_end]
+                        if len(sbody) < 8:
+                            continue
+                        count = struct.unpack(">I", sbody[4:8])[0]
+                        for idx in range(count):
+                            off = 8 + idx * 8
+                            if off + 8 > len(sbody):
+                                break
+                            sc, sd = struct.unpack(">II", sbody[off : off + 8])
+                            stts_samples += sc
+                            stts_delta_sum += sc * sd
+        if is_video and md_timescale > 0 and stts_samples > 0 and stts_delta_sum > 0:
+            return max(1, int(round((stts_samples * md_timescale) / stts_delta_sum)))
+        return 0
+
+    def _parse_moov(moov: bytes, total_file_size: int = 0) -> dict[str, int] | None:
         duration_ms = 0
         width = 0
         height = 0
+        fps = 0
         for btype, body_start, body_end in _iter_boxes(moov, 0, len(moov)):
             if btype == b"mvhd":
                 body = moov[body_start:body_end]
@@ -7857,6 +7896,11 @@ def parse_mp4_box_metadata(video_path_or_bytes: str | Any) -> dict[str, int] | N
                     duration_ms = max(duration_ms, int(round((duration * 1000.0) / timescale)))
             elif btype == b"trak":
                 for ttype, t_start, t_end in _iter_boxes(moov, body_start, body_end):
+                    if ttype == b"mdia":
+                        cand_fps = _parse_video_mdia_fps(moov[t_start:t_end])
+                        if cand_fps > 0:
+                            fps = cand_fps
+                        continue
                     if ttype != b"tkhd":
                         continue
                     tbody = moov[t_start:t_end]
@@ -7878,7 +7922,13 @@ def parse_mp4_box_metadata(video_path_or_bytes: str | Any) -> dict[str, int] | N
                     if w_px * h_px > width * height:
                         width, height = w_px, h_px
         if width > 0 and height > 0 and duration_ms > 0:
-            return {"width": width, "height": height, "duration_ms": max(1000, duration_ms)}
+            eff_dur_ms = max(1000, duration_ms)
+            out = {"width": width, "height": height, "duration_ms": eff_dur_ms}
+            if total_file_size > 0:
+                out["bitrate"] = max(1, int((total_file_size * 8) / (eff_dur_ms / 1000.0)))
+            if fps > 0:
+                out["fps"] = fps
+            return out
         return None
 
     try:
@@ -7886,7 +7936,7 @@ def parse_mp4_box_metadata(video_path_or_bytes: str | Any) -> dict[str, int] | N
             raw_bytes = bytes(video_path_or_bytes)
             for btype, b_start, b_end in _iter_boxes(raw_bytes, 0, len(raw_bytes)):
                 if btype == b"moov":
-                    return _parse_moov(raw_bytes[b_start:b_end])
+                    return _parse_moov(raw_bytes[b_start:b_end], len(raw_bytes))
             return None
 
         p = Path(video_path_or_bytes)
@@ -7916,7 +7966,7 @@ def parse_mp4_box_metadata(video_path_or_bytes: str | Any) -> dict[str, int] | N
                     if body_len > 64 * 1024 * 1024:
                         return None
                     fh.seek(pos + hdr)
-                    return _parse_moov(fh.read(body_len))
+                    return _parse_moov(fh.read(body_len), file_size)
                 pos += size
     except OSError:
         return None
@@ -8301,9 +8351,10 @@ class VideoUploadTask:
     cover_tsp: float = 0.5
     music_id: str = ""
     schedule_time: int = 0
-    sanitize_container: bool = True
+    sanitize_container: bool = False
     reencode_audio: bool = False
     unique_dna: bool = False
+    post_commit_dwell_range: tuple[float, float] = (2.5, 5.0)
     use_studio_web_publish: bool = False
     run_content_precheck: bool = False
     emit_applog_precondition: bool = True
@@ -8489,6 +8540,7 @@ class TikTokVideoUploadOrchestrator:
         video_cover_uri: str = "",
         video_meta: dict[str, int] | None = None,
         creation_id: str = "",
+        upload_dur_sec: float = 0.0,
     ) -> ExtendedPublishVideoSpec:
         """Build a 28-field `ExtendedPublishVideoSpec` from a `VideoUploadTask` and probed MP4 box dimensions."""
         meta = video_meta or {"width": 720, "height": 1280, "duration_ms": 7000}
@@ -8526,6 +8578,7 @@ class TikTokVideoUploadOrchestrator:
             video_codec=hw_codec,
             is_hash_tag=has_hashtag,
             post_mode="1" if task.schedule_time > 0 else "0",
+            upload_dur_sec=upload_dur_sec,
         )
 
     def build_studio_web_post_payload(
@@ -8914,6 +8967,13 @@ class TikTokVideoUploadOrchestrator:
             return ""
         return uri
 
+    @staticmethod
+    def _sleep_post_commit(dwell_range: tuple[float, float]) -> None:
+        lo, hi = dwell_range
+        if hi <= 0.0:
+            return
+        time.sleep(random.uniform(max(0.0, lo), max(lo, hi)))
+
     def execute_upload(
         self,
         task: VideoUploadTask,
@@ -9062,12 +9122,13 @@ class TikTokVideoUploadOrchestrator:
             # Overlap local Stage 0 (FFmpeg remux + MP4 probe + disk read) behind Stage 1/2 network RTTs.
             from dataclasses import replace as _dc_replace
 
+            upload_flow_t0 = time.perf_counter()
             eff_task = task if task.android_version else _dc_replace(task, android_version=self._resolve_android_version())
             media_executor = ThreadPoolExecutor(max_workers=1)
             media_future = media_executor.submit(
                 self._load_task_video_bytes_and_meta,
                 eff_task,
-                allow_sanitize=True,
+                allow_sanitize=bool(eff_task.sanitize_container or eff_task.unique_dna),
             )
 
             # --- LIVE STAGE 1: Fetch STS2 Upload AuthKey (`/aweme/v1/upload/authkey/` or `/api/v1/video/upload/auth/`) ---
@@ -9271,6 +9332,7 @@ class TikTokVideoUploadOrchestrator:
                 )
             slices = self.sdk.video_uploader.slice_video_bytes(video_bytes, slice_size=eff_slice_size)
             base_tos_url = f"https://{upload_host}/upload/v1/{store_uri}"
+            tos_t0 = time.perf_counter()
 
             if len(slices) == 1:
                 chunk0 = slices[0]
@@ -9547,6 +9609,7 @@ class TikTokVideoUploadOrchestrator:
                     )
 
             stages_completed.append("transfer_tos_slices")
+            tos_upload_dur = max(0.01, round(time.perf_counter() - tos_t0, 2))
 
             # --- LIVE STAGE 4: VOD `CommitUploadInner` (`/top/v1?Action=CommitUploadInner`) ---
             commit_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -9674,8 +9737,9 @@ class TikTokVideoUploadOrchestrator:
                         _logging.getLogger(__name__).warning("Best-effort poster upload skipped: %s", poster_exc)
 
             # --- LIVE STAGE 5: Feed Publication (`/aweme/v1/create/aweme/` or `/tiktok/web/project/post/v1/`) ---
+            use_web_post = task.use_studio_web_publish or used_studio_auth
             content_check_id = ""
-            if task.run_content_precheck:
+            if task.run_content_precheck and use_web_post:
                 try:
                     pre_req = self.sdk.studio_analytics_suite.prepare_content_precheck_create(
                         creation_id,
@@ -9691,6 +9755,15 @@ class TikTokVideoUploadOrchestrator:
                 except Exception:
                     content_check_id = ""
 
+            if not use_web_post:
+                self._sleep_post_commit(task.post_commit_dwell_range)
+
+            eff_bitrate = committed_bitrate if committed_bitrate > 0 else int(meta.get("bitrate") or 0)
+            eff_fps = (
+                int(round(committed_fps))
+                if committed_fps > 0
+                else int(round(float(meta.get("fps") or 0)))
+            )
             spec = self.build_extended_publish_spec(
                 task,
                 video_id=final_vid,
@@ -9699,13 +9772,12 @@ class TikTokVideoUploadOrchestrator:
                     "width": width,
                     "height": height,
                     "duration_ms": duration_ms,
-                    "bitrate": committed_bitrate,
-                    "fps": int(round(committed_fps)) if committed_fps > 0 else 0,
+                    "bitrate": eff_bitrate,
+                    "fps": eff_fps,
                 },
                 creation_id=creation_id,
+                upload_dur_sec=tos_upload_dur,
             )
-
-            use_web_post = task.use_studio_web_publish or used_studio_auth
 
             if task.emit_applog_precondition and not use_web_post:
                 try:
@@ -9719,6 +9791,7 @@ class TikTokVideoUploadOrchestrator:
                         is_hash_tag=spec.is_hash_tag,
                         hw_codec=spec.video_codec,
                         device_score=dev_score,
+                        upload_elapsed_ms=int((time.perf_counter() - upload_flow_t0) * 1000),
                     )
                     self.sdk.send_app_log(events, encrypt=True)
                 except Exception as applog_exc:
