@@ -6,7 +6,7 @@ import json
 import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlencode
 
 try:
@@ -67,6 +67,7 @@ class TikTokClient:
         self.quic_engine = TikTokQuicCronetEngine()
         self._cookie_lock = threading.RLock()
         self._cookie_cache: dict[str, str] = {}
+        self._deleted_cookies: set[str] = set()
         self.session: Any = None
         self._web_transport: TikTokTransportAdapter | None = None
         self.transport: TikTokTransportAdapter = self._init_transport()
@@ -150,13 +151,21 @@ class TikTokClient:
                         try:
                             c_map = self.session.get_cookies(dom)
                             if isinstance(c_map, dict):
-                                merged.update({str(k): str(v) for k, v in c_map.items() if k and v is not None})
+                                for k, v in c_map.items():
+                                    sk = str(k)
+                                    if sk and sk not in self._deleted_cookies and v is not None and str(v) != "":
+                                        merged[sk] = str(v)
                         except Exception:
                             pass
                 elif hasattr(self.session, "cookies"):
-                    merged.update(dict(self.session.cookies))
+                    for k, v in dict(self.session.cookies).items():
+                        sk = str(k)
+                        if sk and sk not in self._deleted_cookies and v is not None and str(v) != "":
+                            merged[sk] = str(v)
             except Exception:
                 pass
+            for dk in self._deleted_cookies:
+                merged.pop(dk, None)
             self._cookie_cache = dict(merged)
             return merged
 
@@ -164,7 +173,9 @@ class TikTokClient:
         if not cookies:
             return
         with self._cookie_lock:
-            clean = {str(k): str(v) for k, v in cookies.items() if k and v is not None}
+            clean = {str(k): str(v) for k, v in cookies.items() if k and v is not None and str(v) != ""}
+            for k in clean:
+                self._deleted_cookies.discard(k)
             self._cookie_cache.update(clean)
             try:
                 if hasattr(self.session, "set_cookies"):
@@ -182,6 +193,45 @@ class TikTokClient:
                             pass
                 elif hasattr(self.session, "cookies"):
                     self.session.cookies.update(clean)
+            except Exception:
+                pass
+
+    def delete_cookies(self, names: Iterable[str]) -> None:
+        clean_names = [str(n).strip() for n in (names or ()) if str(n).strip()]
+        if not clean_names:
+            return
+        with self._cookie_lock:
+            cleared = {n: "" for n in clean_names}
+            for n in clean_names:
+                self._cookie_cache.pop(n, None)
+                self._deleted_cookies.add(n)
+            try:
+                if hasattr(self.session, "set_cookies"):
+                    for dom in (
+                        "https://api16-normal-c-useast1a.tiktokv.com",
+                        "https://api16-normal-c-useast2a.tiktokv.com",
+                        "https://api16-normal-useast5.tiktokv.us",
+                        "https://api16-normal-c-alisg.tiktokv.com",
+                        "https://api16-normal-no1a.tiktokv.eu",
+                        "https://www.tiktok.com",
+                    ):
+                        try:
+                            self.session.set_cookies(dom, cleared)
+                        except Exception:
+                            pass
+                elif hasattr(self.session, "cookies"):
+                    jar = self.session.cookies
+                    for n in clean_names:
+                        if hasattr(jar, "delete"):
+                            try:
+                                jar.delete(n)
+                            except Exception:
+                                pass
+                        elif hasattr(jar, "pop"):
+                            try:
+                                jar.pop(n, None)
+                            except Exception:
+                                pass
             except Exception:
                 pass
 

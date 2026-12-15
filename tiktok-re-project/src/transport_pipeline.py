@@ -30,7 +30,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import timezone
 import enum
+from email.utils import parsedate_to_datetime
 import gzip
 import hashlib
 import hmac
@@ -1373,7 +1375,7 @@ class TikTokCookie:
     def is_expired(self, now: float | None = None) -> bool:
         if self.expires is None:
             return False
-        return (now if now is not None else time.time()) > self.expires
+        return (now if now is not None else time.time()) >= self.expires
 
     def matches(self, host: str, req_path: str = "/") -> bool:
         if not host:
@@ -1418,12 +1420,23 @@ class TikTokPersistentCookieJar:
             self._prev_url = current_url
             return tok
 
+    def delete_cookie(self, name: str) -> bool:
+        if not name:
+            return False
+        with self._lock:
+            keys = [k for k in self._cookies if k[0] == name]
+            for k in keys:
+                self._cookies.pop(k, None)
+            return bool(keys)
+
     def set_cookie(self, name: str, value: str, domain: str = ".tiktokv.com", path: str = "/") -> None:
         if not name:
             return
         c = TikTokCookie(name=name, value=value, domain=domain, path=path)
+        key = (name, domain.lower(), path)
         with self._lock:
-            self._cookies[(name, domain.lower(), path)] = c
+            self._cookies.pop(key, None)
+            self._cookies[key] = c
 
     def import_dict(self, cookies: dict[str, str], domain: str = ".tiktokv.com") -> None:
         with self._lock:
@@ -1435,9 +1448,10 @@ class TikTokPersistentCookieJar:
         now = time.time()
         dom_needle = domain.strip().lower().lstrip(".") if domain else ""
         with self._lock:
+            ordered = sorted(self._cookies.values(), key=lambda c: c.created_at)
             return {
                 c.name: c.value
-                for c in self._cookies.values()
+                for c in ordered
                 if not c.is_expired(now)
                 and (not dom_needle or dom_needle in c.domain.lower().lstrip("."))
             }
@@ -1453,7 +1467,9 @@ class TikTokPersistentCookieJar:
         domain = fallback_host or ".tiktokv.com"
         path = "/"
         expires: int | None = None
+        max_age_seen = False
         secure = True
+        now = int(time.time())
         for attr in parts[1:]:
             if "=" in attr:
                 ak, av = attr.split("=", 1)
@@ -1462,26 +1478,88 @@ class TikTokPersistentCookieJar:
                     domain = av
                 elif ak_low == "path" and av:
                     path = av
-                elif ak_low == "max-age" and av.lstrip("-").isdigit():
-                    expires = int(time.time() + int(av))
+                elif ak_low == "max-age" and av.lstrip("+-").isdigit():
+                    max_age_seen = True
+                    sec = int(av)
+                    expires = 0 if sec <= 0 else now + sec
+                elif ak_low == "expires" and not max_age_seen and av:
+                    try:
+                        dt = parsedate_to_datetime(av)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        exp_ts = int(dt.timestamp())
+                        expires = 0 if exp_ts <= now else exp_ts
+                    except Exception:
+                        pass
             elif attr.strip().lower() == "secure":
                 secure = True
         return TikTokCookie(name=c_name, value=c_val, domain=domain, path=path, expires=expires, secure=secure)
 
+    @staticmethod
+    def _split_set_cookie_items(raw: Any) -> list[str]:
+        if isinstance(raw, (list, tuple)):
+            out: list[str] = []
+            for item in raw:
+                out.extend(TikTokPersistentCookieJar._split_set_cookie_items(item))
+            return out
+        text = str(raw or "")
+        if not text.strip():
+            return []
+        if "\n" in text or "\r" in text:
+            return [line.strip() for line in re.split(r"[\r\n]+", text) if line.strip()]
+        return [
+            part.strip()
+            for part in re.split(
+                r",\s*(?=(?!(?:expires|max-age|domain|path|samesite|secure|httponly)=)[A-Za-z0-9_-]+=)",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if part.strip()
+        ]
+
+    def extract_from_headers_detailed(self, request_url: str, headers: dict[str, Any]) -> tuple[dict[str, str], set[str]]:
+        """Extract rotated cookies and deleted cookie names from `Set-Cookie` and `x-ss-set-cookie`."""
+        host = urllib.parse.urlparse(request_url).hostname or ".tiktokv.com"
+        now = time.time()
+        updated: dict[str, str] = {}
+        deleted: set[str] = set()
+        with self._lock:
+            for k, v in (headers or {}).items():
+                if k.lower() not in ("set-cookie", "x-ss-set-cookie"):
+                    continue
+                for sub in self._split_set_cookie_items(v):
+                    c = self._parse_single_set_cookie(host, sub)
+                    if c is None:
+                        continue
+                    if c.is_expired(now) or (not c.value and c.expires is not None):
+                        self.delete_cookie(c.name)
+                        updated.pop(c.name, None)
+                        deleted.add(c.name)
+                        continue
+                    deleted.discard(c.name)
+                    existing_keys = [ck for ck in self._cookies if ck[0] == c.name]
+                    for ck in existing_keys:
+                        prev = self._cookies.pop(ck)
+                        self._cookies[ck] = TikTokCookie(
+                            name=c.name,
+                            value=c.value,
+                            domain=prev.domain,
+                            path=prev.path,
+                            expires=c.expires,
+                            secure=c.secure,
+                            http_only=c.http_only,
+                            created_at=c.created_at,
+                        )
+                    target_key = (c.name, c.domain.lower(), c.path)
+                    self._cookies.pop(target_key, None)
+                    self._cookies[target_key] = c
+                    updated[c.name] = c.value
+        return updated, deleted
+
     def extract_from_headers(self, request_url: str, headers: dict[str, Any]) -> int:
         """Extract cookies from `Set-Cookie` and ByteDance `x-ss-set-cookie` headers."""
-        host = urllib.parse.urlparse(request_url).hostname or ".tiktokv.com"
-        count = 0
-        for k, v in (headers or {}).items():
-            if k.lower() in ("set-cookie", "x-ss-set-cookie"):
-                raw_items = v if isinstance(v, list) else [v]
-                for raw in raw_items:
-                    for sub in re.split(r"(?:,\s*|[\r\n]+\s*)(?=[a-zA-Z0-9_-]+=)", str(raw)):
-                        c = self._parse_single_set_cookie(host, sub.strip())
-                        if c is not None:
-                            self._cookies[(c.name, c.domain.lower(), c.path)] = c
-                            count += 1
-        return count
+        updated, deleted = self.extract_from_headers_detailed(request_url, headers)
+        return len(updated) + len(deleted)
 
     def compile_cookie_header(
         self,
@@ -2115,15 +2193,27 @@ class PrimpBoringSSLTransport(TikTokTransportAdapter):
 def _collapse_response_headers(raw_hdrs: Any) -> dict[str, str]:
     if not raw_hdrs:
         return {}
-    if hasattr(raw_hdrs, "get_all"):
-        out: dict[str, str] = {}
-        for k in raw_hdrs.keys():
-            lk = str(k).lower()
-            if lk not in out:
-                vals = raw_hdrs.get_all(k)
-                out[lk] = "\n".join(str(x) for x in vals)
-        return out
-    return {str(k).lower(): str(v) for k, v in dict(raw_hdrs).items()}
+    for attr in ("get_all", "get_list"):
+        getter = getattr(raw_hdrs, attr, None)
+        if callable(getter):
+            out: dict[str, str] = {}
+            for k in raw_hdrs.keys():
+                lk = str(k).lower()
+                if lk not in out:
+                    vals = getter(k)
+                    out[lk] = "\n".join(str(x) for x in vals)
+            return out
+    multi_items = getattr(raw_hdrs, "multi_items", None)
+    if callable(multi_items):
+        grouped: dict[str, list[str]] = {}
+        for k, v in multi_items():
+            grouped.setdefault(str(k).lower(), []).append(str(v))
+        return {k: "\n".join(vs) for k, vs in grouped.items()}
+    out_plain: dict[str, str] = {}
+    for k, v in dict(raw_hdrs).items():
+        lk = str(k).lower()
+        out_plain[lk] = "\n".join(str(x) for x in v) if isinstance(v, (list, tuple)) else str(v)
+    return out_plain
 
 
 def format_transport_error_detail(

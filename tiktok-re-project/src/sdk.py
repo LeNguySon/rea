@@ -79,6 +79,7 @@ from .cookie_bridge import (
     TikTokRealDeviceCookieBridge,
     TikTokTokenBeatManager,
     TokenBeatResult,
+    _strip_web_only_cookies,
 )
 from .device_register import (
     DEFAULT_LOG_HOST,
@@ -365,6 +366,33 @@ from .transport_pipeline import (
 from .warmup_orchestrator import WarmupOrchestrator
 
 DEFAULT_API_HOST = DEFAULT_BASE_URL
+
+
+def _attach_rotated_mobile_session_fields(
+    payload: dict[str, Any],
+    sdk: TikTokSDK,
+    *,
+    always_include_keys: bool = False,
+) -> dict[str, Any]:
+    snap = sdk.collected_keys_snapshot()
+    merged_cookies = {**sdk.client.export_cookies(), **sdk.cookie_jar.export_dict()}
+    clean_cookies = _strip_web_only_cookies(merged_cookies)
+    cookie_header = "; ".join(f"{k}={v}" for k, v in clean_cookies.items() if k and v)
+    sid = str(clean_cookies.get("sessionid") or clean_cookies.get("sessionid_ss") or "")
+    x_tt = str(snap.get("x_tt_token") or "")
+    cmpl = str(snap.get("cmpl_token") or "")
+    idc = str(snap.get("store_idc") or clean_cookies.get("store-idc") or "")
+    if cookie_header or always_include_keys:
+        payload.setdefault("mobile_cookie_header", cookie_header)
+    if sid or always_include_keys:
+        payload.setdefault("session_id", sid)
+    if x_tt or always_include_keys:
+        payload.setdefault("x_tt_token", x_tt)
+    if cmpl or always_include_keys:
+        payload.setdefault("cmpl_token", cmpl)
+    if idc or always_include_keys:
+        payload.setdefault("store_idc", idc)
+    return payload
 
 
 class TikTokSDK:
@@ -665,12 +693,22 @@ class TikTokSDK:
         low_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
         with self._cookie_lock:
             client_fresh = self.client.export_cookies()
-            cookies = {**self.cookie_jar.export_dict(), **client_fresh}
-            for dom in (".tiktokv.com", ".tiktokv.eu", ".tiktokv.us", ".tiktok.com"):
-                self.cookie_jar.import_dict(cookies, domain=dom)
-            self.cookie_jar.extract_from_headers(resp.url, resp.headers)
-            cookies = {**cookies, **self.cookie_jar.export_dict()}
-            self.client.import_cookies(cookies)
+            existing_jar = self.cookie_jar.export_dict()
+            for ck, cv in client_fresh.items():
+                if ck and cv and existing_jar.get(ck) != cv:
+                    self.cookie_jar.set_cookie(ck, cv)
+            updated_cookies, deleted_cookies = self.cookie_jar.extract_from_headers_detailed(resp.url, resp.headers)
+            cookies = {**existing_jar, **client_fresh}
+            for del_name in deleted_cookies:
+                cookies.pop(del_name, None)
+            if deleted_cookies:
+                self.client.delete_cookies(deleted_cookies)
+            cookies = {**cookies, **self.cookie_jar.export_dict(), **updated_cookies}
+            if cookies:
+                self.client.import_cookies(cookies)
+            self._ttreq_seq_id = max(self._ttreq_seq_id, self.cookie_jar.current_sequence_id)
+            if self.cookie_jar.previous_url:
+                self._ttreq_prev_url = self.cookie_jar.previous_url
         data = resp.json_data if isinstance(resp.json_data, dict) else {}
         inner = data.get("data") if isinstance(data.get("data"), dict) else {}
 
@@ -778,6 +816,7 @@ class TikTokSDK:
                 harvested[body_key] = bval
 
         if self.store is not None and self.device_id:
+            clean_mobile_cookies = _strip_web_only_cookies(cookies)
             self.store.update_security_keys(
                 self.device_id,
                 device_token=harvested.get("device_token"),
@@ -791,7 +830,7 @@ class TikTokSDK:
                 session_key=harvested.get("session_key"),
                 ttreq_seq_id=self._ttreq_seq_id,
                 ttreq_prev_url=self._ttreq_prev_url,
-                cookies=cookies,
+                cookies=clean_mobile_cookies,
             )
         return harvested
 
@@ -4407,7 +4446,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         if args.live:
             sdk.ensure_session_trust_ready(send_applog=False)
             rep = sdk.organic_funnel.execute_funnel(f_spec)
-            print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+            out_funnel = _attach_rotated_mobile_session_fields(rep.to_dict(), sdk)
+            print(json.dumps(out_funnel, indent=2, ensure_ascii=False))
             return 0 if rep.success else 1
         bundle = sdk.organic_funnel.prepare_funnel_bundle(f_spec)
         safe_bundle = {
@@ -4636,13 +4676,9 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             )
             out_payload = res.to_dict()
             out_payload["cookie_elevated"] = bool(cookie_elevated or out_payload.get("cookie_elevated"))
-            snap = sdk.collected_keys_snapshot()
             out_payload.setdefault("device_id", str(sdk.device_id or ""))
             out_payload.setdefault("install_id", str(sdk.install_id or ""))
-            out_payload.setdefault("session_id", str(sdk.client.export_cookies().get("sessionid") or ""))
-            out_payload.setdefault("x_tt_token", str(snap.get("x_tt_token") or ""))
-            out_payload.setdefault("cmpl_token", str(snap.get("cmpl_token") or ""))
-            out_payload.setdefault("store_idc", str(snap.get("store_idc") or ""))
+            _attach_rotated_mobile_session_fields(out_payload, sdk, always_include_keys=True)
             print(json.dumps(out_payload, indent=2, ensure_ascii=False))
             return 0 if res.success else 1
         except Exception as exc:
@@ -4676,13 +4712,9 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 avatar_path=args.avatar,
                 dry_run=not args.live,
             )
-            snap = sdk.collected_keys_snapshot()
             out_payload.setdefault("device_id", str(sdk.device_id or ""))
             out_payload.setdefault("install_id", str(sdk.install_id or ""))
-            out_payload.setdefault("session_id", str(sdk.client.export_cookies().get("sessionid") or ""))
-            out_payload.setdefault("x_tt_token", str(snap.get("x_tt_token") or ""))
-            out_payload.setdefault("cmpl_token", str(snap.get("cmpl_token") or ""))
-            out_payload.setdefault("store_idc", str(snap.get("store_idc") or ""))
+            _attach_rotated_mobile_session_fields(out_payload, sdk, always_include_keys=True)
             print(json.dumps(out_payload, indent=2, ensure_ascii=False))
             return 0 if out_payload.get("success") else 1
         except Exception as exc:

@@ -1989,8 +1989,11 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             read_comments=not bool(args.no_read),
         )
         if getattr(args, "live", False):
+            from .sdk import _attach_rotated_mobile_session_fields
+
             rep = sdk.organic_funnel.execute_funnel(f_spec)
-            print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+            out_funnel = _attach_rotated_mobile_session_fields(rep.to_dict(), sdk)
+            print(json.dumps(out_funnel, indent=2, ensure_ascii=False))
             return 0 if rep.success else 1
         bundle = sdk.organic_funnel.prepare_funnel_bundle(f_spec)
         out = {
@@ -2188,6 +2191,10 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         data["http_status"] = resp.status_code
         if not ok and not data.get("error_message"):
             data["error_message"] = str(data.get("status_msg") or data.get("message") or f"status_code={code_num}")
+        if not dry_run:
+            from .sdk import _attach_rotated_mobile_session_fields
+
+            _attach_rotated_mobile_session_fields(data, sdk)
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return 0 if ok else 1
 
@@ -2224,34 +2231,46 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             print(json.dumps(out, indent=2, ensure_ascii=False))
             return 0
         if subact == "diagnose":
+            from .sdk import _attach_rotated_mobile_session_fields
+
             diag = sdk.creator_reapply_engine.diagnose_reapply_status(
                 account_id=getattr(args, "account_id", "") or sdk.device_id,
             )
-            print(json.dumps(asdict(diag), indent=2, ensure_ascii=False))
+            diag_out = _attach_rotated_mobile_session_fields(asdict(diag), sdk)
+            print(json.dumps(diag_out, indent=2, ensure_ascii=False))
             return 0
         if subact == "reapply":
+            from .sdk import _attach_rotated_mobile_session_fields
+
             res = sdk.creator_reapply_engine.execute_reapply_bypass(
                 preferred_deep_link=getattr(args, "schema", DEFAULT_CREATOR_DEEP_LINK),
                 package_name=getattr(args, "package", "com.zhiliaoapp.musically"),
             )
-            print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+            reapply_out = _attach_rotated_mobile_session_fields(res.to_dict(), sdk)
+            print(json.dumps(reapply_out, indent=2, ensure_ascii=False))
             return 0 if res.success else 1
         if subact == "scan-penalty":
+            from .sdk import _attach_rotated_mobile_session_fields
+
             rep = sdk.penalty_scanner.scan_account(
                 account_id=getattr(args, "account_id", "") or sdk.device_id,
                 username=getattr(args, "account_id", "") or "creator",
                 auto_reapply=bool(getattr(args, "auto_reapply", False)),
             )
-            print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+            scan_out = _attach_rotated_mobile_session_fields(rep.to_dict(), sdk)
+            print(json.dumps(scan_out, indent=2, ensure_ascii=False))
             return 0
         if subact in ("strikes", "account-check", "health"):
             from .creator_cli_ops import fetch_violations_and_health, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
 
             rep_h = fetch_violations_and_health(sdk, account_id=getattr(args, "account_id", "") or sdk.device_id)
+            _attach_rotated_mobile_session_fields(rep_h, sdk)
             print(json_dumps_pretty(rep_h))
             return 0
         if subact in ("stats", "analytics", "monetization"):
             from .creator_cli_ops import build_full_creator_stats, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
 
             include_videos = bool(getattr(args, "include_videos", False)) if subact == "stats" else False
             videos_size = max(1, min(100, int(getattr(args, "videos_size", 50) or 50)))
@@ -2268,6 +2287,7 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             if subact in ("analytics", "monetization"):
                 print(json_dumps_pretty(report_dict[subact]))
             else:
+                _attach_rotated_mobile_session_fields(report_dict, sdk)
                 print(json_dumps_pretty(report_dict))
             return 0
         if subact == "videos":
