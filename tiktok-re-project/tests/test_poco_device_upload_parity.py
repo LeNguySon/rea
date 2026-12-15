@@ -340,6 +340,100 @@ class TestPocoDeviceUploadParity(unittest.TestCase):
         self.assertTrue(dry_res.success)
         self.assertTrue(dry_res.is_scheduled)
 
+    def test_dispatch_raw_request_preserves_web_space_without_bdfileupload_leak(self) -> None:
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        sdk = TikTokSDK(fallback_python=True)
+        sdk.client.user_agent = ""
+        captured: list[dict[str, object]] = []
+
+        def fake_execute_prepared(prepared: dict[str, object], timeout: float = 30.0) -> ApiResponse:
+            captured.append(prepared)
+            return ApiResponse(status_code=200, url=str(prepared["url"]), headers={}, body=b"{}", json_data={})
+
+        sdk.client.transport.execute_prepared = fake_execute_prepared  # type: ignore[method-assign]
+        orch = sdk.video_upload_orchestrator
+        web_hdrs = orch._mobile_vod_headers({"Host": "tos-va.tiktokcdn.com"}, is_web_space=True)
+        orch._dispatch_raw_request(method="GET", url="https://vod-va.tiktokv.com/", headers=web_hdrs)
+
+        self.assertEqual(len(captured), 1)
+        sent_hdrs = captured[0]["headers"]
+        assert isinstance(sent_hdrs, dict)
+        self.assertNotIn("BDFileUpload", str(sent_hdrs.get("User-Agent", "")))
+        for mobile_hdr in (
+            "X-TT-Vod-File-Type",
+            "X-TT-Vod-Space-Name",
+            "x-tt-pba-enable",
+            "rpc-persist-pyxis-policy-v-tnc",
+        ):
+            self.assertNotIn(mobile_hdr, sent_hdrs)
+
+    def test_origin_volume_zero_for_non_original_sound_and_caption_regex_ignores_emails_and_urls(self) -> None:
+        spec = ExtendedPublishVideoSpec(
+            video_id="v1",
+            caption="x",
+            is_original_sound=False,
+            music_id="123",
+        )
+        form = TikTokVideoUploadEngine.build_create_aweme_form_payload(spec)
+        self.assertEqual(form["origin_volume"], "0")
+        self.assertEqual(form["original"], "0")
+        self.assertEqual(form["music_volume"], "50")
+
+        markup, spans = TikTokVideoUploadEngine.build_caption_markup_and_text_extra(
+            "Email contact@gmail.com https://a.com/#top C#dev #real @alice"
+        )
+        self.assertEqual(
+            markup,
+            'Email contact@gmail.com https://a.com/#top C#dev <h id="1">#real</h> @alice',
+        )
+        self.assertEqual(len(spans), 2)
+        self.assertEqual(spans[0]["type"], 1)
+        self.assertEqual(spans[0]["hashtag_name"], "real")
+        self.assertEqual(spans[1]["type"], 0)
+        self.assertEqual(spans[1]["user_id"], "alice")
+
+    def test_cli_upload_video_rejects_live_mobile_schedule_before_warmup_or_elevation(self) -> None:
+        import contextlib
+        import io
+        from unittest.mock import patch
+        from src import sdk as sdk_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = str(Path(tmpdir) / "probe.db")
+            clip = Path(tmpdir) / "clip.mp4"
+            clip.write_bytes(_minimal_mp4_bytes(1024))
+            buf = io.StringIO()
+            with (
+                patch.object(
+                    sdk_mod.TikTokSDK,
+                    "from_store",
+                    side_effect=AssertionError("TikTokSDK.from_store must not run"),
+                ),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = sdk_mod.main(
+                    [
+                        "--db",
+                        tmp_db,
+                        "--region",
+                        "US",
+                        "upload-video",
+                        "--live",
+                        "--video",
+                        str(clip),
+                        "--schedule-time",
+                        "1797299400",
+                    ]
+                )
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(rc, 1)
+        self.assertIs(payload["success"], False)
+        self.assertIs(payload["is_scheduled"], True)
+        self.assertIs(payload["is_ambiguous"], False)
+        self.assertEqual(payload["error_code"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

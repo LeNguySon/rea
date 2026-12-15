@@ -2489,9 +2489,9 @@ class TikTokVideoUploadEngine:
         if not caption:
             return "", []
         matches: list[tuple[int, int, int, str, str]] = []
-        for m in re.finditer(r"#([\w\u4e00-\u9fa5]+)", caption):
+        for m in re.finditer(r"(?<![\w/])#([\w\u4e00-\u9fa5]+)", caption):
             matches.append((m.start(), m.end(), 1, m.group(1), m.group(0)))
-        for m in re.finditer(r"@([\w.]+)", caption):
+        for m in re.finditer(r"(?<![\w.])@([\w.]+)", caption):
             matches.append((m.start(), m.end(), 0, m.group(1), m.group(0)))
         matches.sort(key=lambda item: item[0])
 
@@ -2587,7 +2587,7 @@ class TikTokVideoUploadEngine:
             "creation_id": c_id,
             "music_id": spec.music_id,
             "original": "1" if spec.is_original_sound else "0",
-            "origin_volume": "50" if spec.is_original_sound else "100",
+            "origin_volume": "50" if spec.is_original_sound else "0",
             "music_volume": "0" if not spec.music_id else "50",
             "music_selected_from": "original" if not spec.music_id else "music_library",
             "music_begin_time": "0",

@@ -8823,7 +8823,7 @@ class TikTokVideoUploadOrchestrator:
             {
                 "method": method,
                 "url": url,
-                "headers": self._mobile_vod_headers(headers),
+                "headers": dict(headers),
                 "body": body,
             },
             timeout=timeout_sec,
@@ -9878,13 +9878,8 @@ class TikTokVideoUploadOrchestrator:
 
             try:
                 if not use_web_post:
-                    text_extra = self.sdk.advanced_video_manager.parse_caption_text_extra(spec.caption)
                     create_form = self.sdk.video_uploader.build_create_aweme_form_payload(spec)
                     create_form["creation_id"] = creation_id
-                    create_form["text_extra"] = json.dumps(text_extra, separators=(",", ":"))
-                    if task.schedule_time > 0:
-                        create_form["schedule_time"] = str(int(task.schedule_time))
-                        create_form["post_mode"] = "1"
                     pub_resp = self.sdk.call_catalog("create_aweme", payload=create_form)
                     pub_status_http = pub_resp.status_code
                     pub_json = pub_resp.json_data if isinstance(pub_resp.json_data, dict) else {}

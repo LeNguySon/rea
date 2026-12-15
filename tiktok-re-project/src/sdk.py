@@ -4508,6 +4508,21 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         print(json.dumps(safe_plan, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "upload-video":
+        if args.live and int(getattr(args, "schedule_time", 0) or 0) > 0 and not args.studio_web:
+            err_out = {
+                "success": False,
+                "is_scheduled": True,
+                "is_ambiguous": False,
+                "cookie_elevated": False,
+                "error_code": 5,
+                "error_message": (
+                    "Mobile API /aweme/v1/create/aweme/ does not support server-side schedule_time "
+                    "(status_code=5); use TikTok Studio (Orbita 139 ApiBrowserCookie/BrowserDom) "
+                    "or local-app scheduling."
+                ),
+            }
+            print(json.dumps(err_out, indent=2, ensure_ascii=False))
+            return 1
         raw_upload_proxy = resolve_secret_cli_arg(None, args.proxy_file) if args.proxy_file else args.proxy
         upload_proxy = _require_proxy_if_enforced(raw_upload_proxy, args) if args.live else raw_upload_proxy
         sdk_region = (args.country or args.region).upper() if args.country else args.region
