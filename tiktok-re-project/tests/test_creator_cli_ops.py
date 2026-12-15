@@ -1300,5 +1300,219 @@ def test_cli_creator_stats_parses_tz_offset_and_include_flags() -> None:
     assert captured["tz_offset"] == 25200
 
 
+def test_tiktok_interact_like_comment_and_comments_replies_dry_run_and_normalized_items() -> None:
+    parser = _build_parser()
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    class _CommentFakeSdk:
+        def collected_keys_snapshot(self) -> dict[str, str]:
+            return {}
+
+        def prepare_like_comment(self, cid: str, *, aweme_id: str, digg_type: int = 1):
+            calls.append(("prepare_like_comment", {"cid": cid, "aweme_id": aweme_id, "digg_type": str(digg_type)}))
+            return {"url": f"https://api16-va.tiktokv.com/aweme/v1/comment/digg/?cid={cid}&aweme_id={aweme_id}&digg_type={digg_type}"}
+
+        def like_comment(self, cid: str, *, aweme_id: str, digg_type: int = 1):
+            calls.append(("live_like_comment", {"cid": cid, "aweme_id": aweme_id, "digg_type": str(digg_type)}))
+            return SimpleNamespace(status_code=200, json_data={"status_code": 0})
+
+        def prepare_catalog_request(self, spec_name: str, *, params=None):
+            calls.append(("prepare_catalog", {"spec_name": spec_name, **{k: str(v) for k, v in (params or {}).items()}}))
+            if spec_name == "comment_replies":
+                return {"url": "https://api16-va.tiktokv.com/aweme/v1/comment/list/reply/"}
+            return {"url": "https://api16-va.tiktokv.com/aweme/v2/comment/list/"}
+
+        def call_catalog(self, spec_name: str, *, params=None):
+            p = {k: str(v) for k, v in (params or {}).items()}
+            calls.append(("call_catalog", {"spec_name": spec_name, **p}))
+            if spec_name == "comment_replies":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "status_code": 0,
+                        "cursor": 10,
+                        "has_more": 0,
+                        "comments": [
+                            {
+                                "cid": "7712296955028603679",
+                                "aweme_id": p["item_id"],
+                                "text": "Cảm ơn bạn nhé",
+                                "digg_count": 3,
+                                "reply_comment_total": 0,
+                                "create_time": 1700000100,
+                                "reply_id": p["comment_id"],
+                                "user_digged": 0,
+                                "user": {"unique_id": "reply_user", "nickname": "Reply User"},
+                            }
+                        ],
+                    },
+                )
+            return SimpleNamespace(
+                status_code=200,
+                json_data={
+                    "status_code": 0,
+                    "cursor": 20,
+                    "has_more": 1,
+                    "total": 42,
+                    "comments": [
+                        {
+                            "cid": "7712232125274424094",
+                            "aweme_id": p["aweme_id"],
+                            "text": "Video hay quá!",
+                            "digg_count": 15,
+                            "reply_comment_total": 2,
+                            "create_time": 1700000000,
+                            "reply_id": "0",
+                            "user_digged": 0,
+                            "user": {"unique_id": "top_author", "nickname": "Top Author"},
+                        }
+                    ],
+                },
+            )
+
+    fake_sdk = _CommentFakeSdk()
+    with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=fake_sdk):
+        buf = io.StringIO()
+        args_like = parser.parse_args([
+            "tiktok-interact",
+            "like",
+            "--aweme-id",
+            "https://www.tiktok.com/@a/video/7712232096965676318",
+            "--cid",
+            "7712232125274424094",
+            "--dry-run",
+            "--json",
+        ])
+        with redirect_stdout(buf):
+            assert dispatch_legacy_cli_command(args_like) == 0
+        out_like = json.loads(buf.getvalue())
+        assert out_like["success"] is True
+        assert out_like["cid"] == "7712232125274424094"
+        assert "digg_type=1" in out_like["url"]
+
+        buf_unlike = io.StringIO()
+        args_unlike = parser.parse_args([
+            "tiktok-interact",
+            "like",
+            "--aweme-id",
+            "7712232096965676318",
+            "--cid",
+            "7712232125274424094",
+            "--unlike",
+            "--dry-run",
+            "--json",
+        ])
+        with redirect_stdout(buf_unlike):
+            assert dispatch_legacy_cli_command(args_unlike) == 0
+        out_unlike = json.loads(buf_unlike.getvalue())
+        assert out_unlike["cid"] == "7712232125274424094"
+        assert "digg_type=2" in out_unlike["url"]
+
+        buf_top_dry = io.StringIO()
+        args_top_dry = parser.parse_args([
+            "tiktok-interact",
+            "comments",
+            "--aweme-id",
+            "7712232096965676318",
+            "--cursor",
+            "0",
+            "--count",
+            "20",
+            "--dry-run",
+            "--json",
+        ])
+        with redirect_stdout(buf_top_dry):
+            assert dispatch_legacy_cli_command(args_top_dry) == 0
+        out_top_dry = json.loads(buf_top_dry.getvalue())
+        assert "/aweme/v2/comment/list/" in out_top_dry["url"]
+        assert ("prepare_catalog", {
+            "spec_name": "comment_list",
+            "aweme_id": "7712232096965676318",
+            "cursor": "0",
+            "count": "20",
+            "channel_id": "0",
+            "enter_from": "homepage_hot",
+        }) in calls
+
+        buf_rep_dry = io.StringIO()
+        args_rep_dry = parser.parse_args([
+            "tiktok-interact",
+            "comments",
+            "--aweme-id",
+            "7712232096965676318",
+            "--cid",
+            "7712232125274424094",
+            "--cursor",
+            "0",
+            "--count",
+            "10",
+            "--dry-run",
+            "--json",
+        ])
+        with redirect_stdout(buf_rep_dry):
+            assert dispatch_legacy_cli_command(args_rep_dry) == 0
+        out_rep_dry = json.loads(buf_rep_dry.getvalue())
+        assert "/aweme/v1/comment/list/reply/" in out_rep_dry["url"]
+        assert out_rep_dry["parent_cid"] == "7712232125274424094"
+        rep_prep = [c[1] for c in calls if c[0] == "prepare_catalog" and c[1]["spec_name"] == "comment_replies"][-1]
+        assert rep_prep["item_id"] == "7712232096965676318"
+        assert "aweme_id" not in rep_prep
+        assert rep_prep["comment_id"] == "7712232125274424094"
+
+        buf_top_live = io.StringIO()
+        args_top_live = parser.parse_args([
+            "tiktok-interact",
+            "comments",
+            "--aweme-id",
+            "7712232096965676318",
+            "--json",
+        ])
+        with redirect_stdout(buf_top_live):
+            assert dispatch_legacy_cli_command(args_top_live) == 0
+        top_json = json.loads(buf_top_live.getvalue())
+        assert top_json["success"] is True
+        assert top_json["aweme_id"] == "7712232096965676318"
+        assert top_json["parent_cid"] == ""
+        assert top_json["has_more"] is True
+        assert top_json["cursor"] == 20
+        assert top_json["total"] == 42
+        assert len(top_json["comments"]) == 1
+        assert top_json["items"] == [
+            {
+                "cid": "7712232125274424094",
+                "aweme_id": "7712232096965676318",
+                "text": "Video hay quá!",
+                "author_unique_id": "top_author",
+                "author_nickname": "Top Author",
+                "digg_count": 15,
+                "reply_comment_total": 2,
+                "create_time": 1700000000,
+                "reply_id": "0",
+                "user_digged": 0,
+            }
+        ]
+
+        buf_rep_live = io.StringIO()
+        args_rep_live = parser.parse_args([
+            "tiktok-interact",
+            "comments",
+            "--aweme-id",
+            "7712232096965676318",
+            "--cid",
+            "7712232125274424094",
+            "--json",
+        ])
+        with redirect_stdout(buf_rep_live):
+            assert dispatch_legacy_cli_command(args_rep_live) == 0
+        rep_json = json.loads(buf_rep_live.getvalue())
+        assert rep_json["success"] is True
+        assert rep_json["parent_cid"] == "7712232125274424094"
+        assert rep_json["has_more"] is False
+        assert rep_json["items"][0]["cid"] == "7712296955028603679"
+        assert rep_json["items"][0]["author_unique_id"] == "reply_user"
+        assert rep_json["items"][0]["reply_id"] == "7712232125274424094"
+
+
+
 
 

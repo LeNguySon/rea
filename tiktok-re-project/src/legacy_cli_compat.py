@@ -1194,6 +1194,7 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     p_cl = sub_int.add_parser("comments")
     _add_interact_net_args(p_cl)
     p_cl.add_argument("--aweme-id", type=str, required=True)
+    p_cl.add_argument("--comment-id", "--cid", dest="comment_id", type=str, default="", help="Parent comment ID to fetch replies via /aweme/v1/comment/list/reply/")
     p_cl.add_argument("--cursor", type=int, default=0)
     p_cl.add_argument("--count", type=int, default=20)
 
@@ -2099,20 +2100,58 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 pass
             return uid, sec
 
+        def _normalize_comment_items(raw_comments: Any, default_aweme_id: str) -> list[dict[str, Any]]:
+            if not isinstance(raw_comments, list):
+                return []
+            items: list[dict[str, Any]] = []
+            for c in raw_comments:
+                if not isinstance(c, dict):
+                    continue
+                cid_val = str(c.get("cid") or "").strip()
+                if not cid_val:
+                    continue
+                user = c.get("user") if isinstance(c.get("user"), dict) else {}
+                items.append({
+                    "cid": cid_val,
+                    "aweme_id": str(c.get("aweme_id") or default_aweme_id),
+                    "text": str(c.get("text") or ""),
+                    "author_unique_id": str(user.get("unique_id") or user.get("uniqueId") or ""),
+                    "author_nickname": str(user.get("nickname") or ""),
+                    "digg_count": _safe_int_val(c.get("digg_count"), 0),
+                    "reply_comment_total": _safe_int_val(c.get("reply_comment_total"), 0),
+                    "create_time": _safe_int_val(c.get("create_time"), 0),
+                    "reply_id": str(c.get("reply_id") or "0"),
+                    "user_digged": _safe_int_val(c.get("user_digged"), 0),
+                })
+            return items
+
+        def _safe_int_val(val: Any, default: int = 0) -> int:
+            try:
+                return int(val) if val is not None else default
+            except (TypeError, ValueError):
+                return default
+
         sdk = _resolve_sdk_for_args(args)
         subact = getattr(args, "interact_subaction", "")
         dry_run = bool(getattr(args, "dry_run", False))
+        like_cid = ""
+        comments_aweme_id = ""
+        comments_parent_cid = ""
         if subact == "like":
             aweme_id = _extract_aweme_id(args.aweme_id)
             act = 0 if getattr(args, "unlike", False) else 1
             cid = str(getattr(args, "comment_id", "") or "").strip()
+            like_cid = cid
             if dry_run:
                 prep = (
                     sdk.prepare_like_comment(cid, aweme_id=aweme_id, digg_type=1 if act == 1 else 2)
                     if cid
                     else sdk.prepare_like_video(aweme_id, digg_type=act)
                 )
-                print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "like", "aweme_id": aweme_id, "unlike": act == 0, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                dry_out: dict[str, Any] = {"success": True, "dry_run": True, "status_code": 0, "action": "like", "aweme_id": aweme_id, "unlike": act == 0, "url": prep.get("url", "")}
+                if cid:
+                    dry_out["cid"] = cid
+                print(json.dumps(dry_out, indent=2, ensure_ascii=False))
                 return 0
             resp = sdk.like_comment(cid, aweme_id=aweme_id, digg_type=1 if act == 1 else 2) if cid else sdk.like_video(aweme_id, digg_type=act)
         elif subact == "comment":
@@ -2162,12 +2201,45 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             resp = sdk.call_catalog("feed_v1", params=p)
         elif subact == "comments":
             aweme_id = _extract_aweme_id(args.aweme_id)
-            p = {"aweme_id": aweme_id, "cursor": str(args.cursor), "count": str(args.count)}
+            parent_cid = str(getattr(args, "comment_id", "") or "").strip()
+            comments_aweme_id = aweme_id
+            comments_parent_cid = parent_cid
+            if parent_cid:
+                spec_name = "comment_replies"
+                p = {
+                    "item_id": aweme_id,
+                    "comment_id": parent_cid,
+                    "cursor": str(args.cursor),
+                    "count": str(args.count),
+                    "channel_id": "0",
+                    "user_avatar_shrink": "64_64",
+                    "enter_from": "homepage_hot",
+                    "top_ids": "",
+                    "insert_ids": "",
+                    "need_translation": "false",
+                }
+            else:
+                spec_name = "comment_list"
+                p = {
+                    "aweme_id": aweme_id,
+                    "cursor": str(args.cursor),
+                    "count": str(args.count),
+                    "channel_id": "0",
+                    "enter_from": "homepage_hot",
+                }
             if dry_run:
-                prep = sdk.prepare_catalog_request("comment_list", params=p)
-                print(json.dumps({"success": True, "dry_run": True, "status_code": 200, "action": "comments", "aweme_id": aweme_id, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                prep = sdk.prepare_catalog_request(spec_name, params=p)
+                print(json.dumps({
+                    "success": True,
+                    "dry_run": True,
+                    "status_code": 0,
+                    "action": "comment_replies" if parent_cid else "comments",
+                    "aweme_id": aweme_id,
+                    "parent_cid": parent_cid,
+                    "url": prep.get("url", ""),
+                }, indent=2, ensure_ascii=False))
                 return 0
-            resp = sdk.call_catalog("comment_list", params=p)
+            resp = sdk.call_catalog(spec_name, params=p)
         elif subact == "detail":
             aweme_id = _extract_aweme_id(args.aweme_id)
             p = {"aweme_id": aweme_id}
@@ -2187,6 +2259,16 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         ok = resp.status_code == 200 and code_num == 0
         if subact == "comment" and ok and isinstance(data.get("comment"), dict):
             data["cid"] = str(data["comment"].get("cid") or "")
+        if subact == "like" and ok and like_cid:
+            data["cid"] = like_cid
+        if subact == "comments":
+            norm_items = _normalize_comment_items(data.get("comments"), comments_aweme_id)
+            data["aweme_id"] = comments_aweme_id
+            data["parent_cid"] = comments_parent_cid
+            data["items"] = norm_items
+            data["cursor"] = _safe_int_val(data.get("cursor"), 0)
+            data["total"] = _safe_int_val(data.get("total"), len(norm_items))
+            data["has_more"] = bool(data.get("has_more"))
         data["success"] = ok
         data["http_status"] = resp.status_code
         if not ok and not data.get("error_message"):
