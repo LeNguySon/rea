@@ -34,7 +34,7 @@ class UploadHardeningGuardsTest(unittest.TestCase):
         self.assertEqual(ts_list, sorted(ts_list))
 
     def test_upload_calls_real_send_app_log_never_phantom_method(self) -> None:
-        sdk = TikTokSDK.from_store(auto_register=False)
+        sdk = TikTokSDK(fallback_python=True)
         called: list[tuple[Any, bool]] = []
         sdk.send_app_log = lambda events, encrypt=True: called.append((events, encrypt))  # type: ignore[method-assign]
 
@@ -132,7 +132,7 @@ class UploadHardeningGuardsTest(unittest.TestCase):
         self.assertTrue(all(ua for ua in vod_uas))
 
     def test_create_aweme_empty_200_never_retries(self) -> None:
-        sdk = TikTokSDK.from_store(auto_register=False)
+        sdk = TikTokSDK(fallback_python=True)
         calls = 0
 
         def fake_exec(req: dict[str, Any]) -> ApiResponse:
@@ -152,7 +152,7 @@ class UploadHardeningGuardsTest(unittest.TestCase):
         self.assertEqual(calls, 1)
 
     def test_mobile_upload_never_silently_falls_back_to_studio_web(self) -> None:
-        sdk = TikTokSDK.from_store(auto_register=False)
+        sdk = TikTokSDK(fallback_python=True)
         seen: list[str] = []
 
         def fake_call_catalog(name: str, **kwargs: Any) -> ApiResponse:
@@ -224,7 +224,7 @@ class UploadHardeningGuardsTest(unittest.TestCase):
     def test_create_aweme_default_is_uncompressed_form_to_avoid_status_code_5(self) -> None:
         import gzip
 
-        sdk = TikTokSDK.from_store(auto_register=False)
+        sdk = TikTokSDK(fallback_python=True)
         req = sdk.prepare_catalog_request("create_aweme", payload={"video_id": "v26044gc0000test"})
         self.assertNotIn("content-encoding", req["headers"])
         self.assertFalse(req["body"].startswith(b"\x1f\x8b"))
@@ -306,7 +306,7 @@ class UploadHardeningGuardsTest(unittest.TestCase):
             self.assertNotIn("curl: (28)", out["error_message"])
 
     def test_single_slice_direct_tos_retries_transient_502_and_exception(self) -> None:
-        sdk = TikTokSDK.from_store(auto_register=False)
+        sdk = TikTokSDK(fallback_python=True)
 
         def fake_call_catalog(name: str, **kwargs: Any) -> ApiResponse:
             if name == "upload_authkey":
@@ -396,7 +396,7 @@ class UploadHardeningGuardsTest(unittest.TestCase):
         self.assertEqual(tos_attempts, 3)
 
     def test_execute_upload_uploads_poster_to_image_bucket_and_fails_safe_on_error(self) -> None:
-        sdk = TikTokSDK.from_store(auto_register=False)
+        sdk = TikTokSDK(fallback_python=True)
         captured_create_payloads: list[dict[str, Any]] = []
         image_apply_urls: list[str] = []
 
@@ -556,6 +556,182 @@ class UploadHardeningGuardsTest(unittest.TestCase):
         self.assertTrue(res_safe.success, res_safe.error_message)
         self.assertEqual(res_safe.video_cover_uri, "")
         self.assertNotIn("video_cover_uri", captured_create_payloads[-1])
+
+    def test_parse_apply_upload_inner_filters_quic_and_fails_over_to_fallback_tcp_node_without_secret_leak(self) -> None:
+        import logging
+
+        apply_payload = {
+            "Result": {
+                "InnerUploadAddress": {
+                    "UploadNodes": [
+                        {
+                            "Vid": "v26044failover01",
+                            "UploadHost": "tos-useast2b16-up.tiktokcdn-eu.com",
+                            "Protocol": "tcp",
+                            "SessionKey": "SECRET_SKEY_NODE0",
+                            "NodeConfig": {"UploadMode": "stream"},
+                            "StoreInfos": [
+                                {
+                                    "StoreUri": "tos-useast2a-v-0068-euttp/node0_primary",
+                                    "Auth": "SECRET_AUTH_NODE0",
+                                    "UploadID": "upid_node0",
+                                }
+                            ],
+                        },
+                        {
+                            "Vid": "v26044failover01",
+                            "UploadHost": "tos-quic-mad3a.tiktokcdn-eu.com",
+                            "Protocol": "quic",
+                            "SessionKey": "SECRET_SKEY_QUIC",
+                            "NodeConfig": {"UploadMode": "stream"},
+                            "StoreInfos": [
+                                {
+                                    "StoreUri": "drts-eumad3a-vt-0000-edge/quic_skip",
+                                    "Auth": "SECRET_AUTH_QUIC",
+                                    "UploadID": "upid_quic",
+                                }
+                            ],
+                        },
+                        {
+                            "Vid": "v26044failover01",
+                            "UploadHost": "tos-useast2b19-up.tiktokcdn-eu.com",
+                            "Protocol": "tcp",
+                            "SessionKey": "SECRET_SKEY_NODE2",
+                            "NodeConfig": {"UploadMode": "stream"},
+                            "StoreInfos": [
+                                {
+                                    "StoreUri": "tos-useast2a-v-0068c001-euttp/node2_backup",
+                                    "Auth": "SECRET_AUTH_NODE2",
+                                    "UploadID": "upid_node2",
+                                }
+                            ],
+                        },
+                    ]
+                },
+                "SDKParam": {
+                    "dynamic_slice_mode": 1,
+                    "merge_request": 1,
+                    "low_slice_size": 1048576,
+                    "normal_slice_size": 1048576,
+                    "high_slice_size": 1048576,
+                    "slice_retry_count": 3,
+                },
+            }
+        }
+        parsed = TikTokVideoUploadEngine.parse_apply_upload_inner_response(apply_payload)
+        fallbacks = parsed.get("fallback_tcp_nodes")
+        self.assertIsInstance(fallbacks, list)
+        assert isinstance(fallbacks, list)
+        self.assertEqual(len(fallbacks), 1)
+        self.assertEqual(fallbacks[0]["upload_host"], "tos-useast2b19-up.tiktokcdn-eu.com")
+        self.assertEqual(fallbacks[0]["store_uri"], "tos-useast2a-v-0068c001-euttp/node2_backup")
+
+        sdk = TikTokSDK(fallback_python=True)
+
+        def fake_call_catalog(name: str, **kwargs: Any) -> ApiResponse:
+            if name == "upload_authkey":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/upload/authkey/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "video_config": {
+                            "fileHostName": "api16-core-no1a.tiktokv.eu",
+                            "uploadRegion": "DE",
+                            "authorization2": {
+                                "access_key_id": "AK_FO",
+                                "secret_access_key": "SK_SECRET_999",
+                                "session_token": "ST_SECRET_999",
+                                "space_name": "musical.ly",
+                            },
+                        }
+                    },
+                )
+            return ApiResponse(
+                status_code=200,
+                url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/create/aweme/",
+                headers={},
+                body=b"{}",
+                json_data={"status_code": 0, "aweme": {"aweme_id": "7719000111222333444"}},
+            )
+
+        called_hosts: list[str] = []
+
+        def fake_raw(*, method: str, url: str, headers: dict[str, str], body: bytes = b"", timeout_sec: float = 30.0) -> ApiResponse:
+            called_hosts.append(url)
+            if "Action=ApplyUploadInner" in url:
+                return ApiResponse(status_code=200, url=url, headers={}, body=b"{}", json_data=apply_payload)
+            if "tos-useast2b16-up.tiktokcdn-eu.com" in url:
+                return ApiResponse(status_code=503, url=url, headers={}, body=b'{"code":5030}', json_data={"code": 5030})
+            if "phase=batch_finish" in url and "tos-useast2b19-up.tiktokcdn-eu.com" in url:
+                bf_payload = json.loads(body.decode("utf-8"))
+                self.assertEqual(bf_payload["post_upload_param"]["session_key"], "SECRET_SKEY_NODE2")
+                self.assertEqual(
+                    bf_payload["post_upload_param"]["success_vids"],
+                    ["tos-useast2a-v-0068c001-euttp/node2_backup"],
+                )
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "code": 2000,
+                        "data": {
+                            "post_upload_resp": {
+                                "results": [
+                                    {
+                                        "vid": "v26044failover01",
+                                        "video_meta": {
+                                            "Uri": "tos-useast2a-v-0068c001-euttp/node2_backup",
+                                            "Width": 1080,
+                                            "Height": 1920,
+                                            "Duration": 8.0,
+                                        },
+                                    }
+                                ]
+                            }
+                        },
+                    },
+                )
+            return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+
+        sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+        orch = TikTokVideoUploadOrchestrator(sdk)
+        orch._dispatch_raw_request = fake_raw  # type: ignore[method-assign]
+        orch._dispatch_tos_with_retry = fake_raw  # type: ignore[method-assign]
+
+        log_buf = io.StringIO()
+        handler = logging.StreamHandler(log_buf)
+        logging.getLogger().addHandler(handler)
+        try:
+            with (
+                patch("time.sleep", return_value=None),
+                patch("src.feature_suites.sign_request", return_value={"x-gorgon": "8404fo", "x-khronos": "1700000300"}),
+            ):
+                res = orch.execute_upload(
+                    VideoUploadTask(
+                        video_bytes=b"\x00\x00\x00\x18ftypmp42" + b"\x22" * (2_200_000),
+                        caption="failover tcp test",
+                        emit_applog_precondition=False,
+                        upload_poster=False,
+                        post_commit_dwell_range=(0.0, 0.0),
+                        post_publish_dwell_range=(0.0, 0.0),
+                    ),
+                    dry_run=False,
+                )
+        finally:
+            logging.getLogger().removeHandler(handler)
+
+        self.assertTrue(res.success, res.error_message)
+        self.assertEqual(res.upload_host, "tos-useast2b19-up.tiktokcdn-eu.com")
+        self.assertEqual(res.tos_key, "tos-useast2a-v-0068c001-euttp/node2_backup")
+        self.assertIn("batch_finish_commit", res.stages_completed)
+        self.assertFalse(any("tos-quic-mad3a.tiktokcdn-eu.com" in u for u in called_hosts))
+        self.assertTrue(any("tos-useast2b19-up.tiktokcdn-eu.com" in u for u in called_hosts))
+        for secret in ("SECRET_AUTH_NODE0", "SECRET_AUTH_NODE2", "SECRET_SKEY_NODE0", "SECRET_SKEY_NODE2", "SK_SECRET_999", "ST_SECRET_999"):
+            self.assertNotIn(secret, log_buf.getvalue())
 
 
 if __name__ == "__main__":

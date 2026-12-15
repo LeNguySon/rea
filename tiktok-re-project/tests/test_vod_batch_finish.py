@@ -135,6 +135,9 @@ class TestVodBatchFinishAndStage6(unittest.TestCase):
         self.assertEqual(pup["session_key"], "skey_002")
         self.assertEqual(pup["sts2_secret"], "SK_POCO_002")
         self.assertEqual(pup["sts2_token"], "ST_POCO_002")
+        self.assertEqual(pup["success_vids"], ["tos-no1a-v-0037/poco002"])
+        self.assertIn("used_hosts", pup)
+        self.assertIsNone(pup["used_hosts"])
 
         ok_resp = parse_batch_finish_response(
             {

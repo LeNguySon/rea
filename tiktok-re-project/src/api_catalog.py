@@ -2295,10 +2295,44 @@ class TikTokVideoUploadEngine:
         )
 
     @staticmethod
+    def _parse_vod_sdk_param_block(raw_sdk: Any) -> dict[str, Any]:
+        if isinstance(raw_sdk, dict):
+            return dict(raw_sdk)
+        if isinstance(raw_sdk, str) and raw_sdk.strip():
+            try:
+                parsed_sdk = json.loads(raw_sdk)
+                if isinstance(parsed_sdk, dict):
+                    return parsed_sdk
+            except Exception:
+                return {}
+        return {}
+
+    @staticmethod
+    def _extract_vod_upload_node(
+        node: dict[str, Any],
+        *,
+        fallback_vid: str = "",
+        adv_opt: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
+        store_infos = node.get("StoreInfos") if isinstance(node.get("StoreInfos"), list) else []
+        store0 = store_infos[0] if (store_infos and isinstance(store_infos[0], dict)) else {}
+        node_cfg = node.get("NodeConfig") if isinstance(node.get("NodeConfig"), dict) else {}
+        adv = adv_opt if isinstance(adv_opt, dict) else {}
+        raw_mode = str(node_cfg.get("UploadMode") or adv.get("UploadMode") or "").strip().lower()
+        return {
+            "vid": str(node.get("Vid") or fallback_vid or ""),
+            "upload_host": str(node.get("UploadHost") or ""),
+            "session_key": str(node.get("SessionKey") or ""),
+            "store_uri": str(store0.get("StoreUri") or ""),
+            "auth": str(store0.get("Auth") or ""),
+            "upload_id": str(store0.get("UploadID") or ""),
+            "upload_mode": raw_mode,
+        }
+
+    @staticmethod
     def parse_apply_upload_inner_response(response: dict[str, Any]) -> dict[str, Any]:
-        """Parse ByteDance VOD `ApplyUploadInner` JSON response (`Result.InnerUploadAddress.UploadNodes[0]`)
-        into normalized `vid`, `upload_host`, `session_key`, `store_uri`, `auth`, `upload_id`,
-        plus optional `upload_mode` and `sdk_param`."""
+        """Parse ByteDance VOD `ApplyUploadInner` JSON response (`Result.InnerUploadAddress.UploadNodes`
+        & `Result.SDKParam`) into normalized primary TCP node, `upload_mode`, `sdk_param`, and `fallback_tcp_nodes`."""
         empty: dict[str, Any] = {
             "vid": "",
             "upload_host": "",
@@ -2308,6 +2342,7 @@ class TikTokVideoUploadEngine:
             "upload_id": "",
             "upload_mode": "",
             "sdk_param": {},
+            "fallback_tcp_nodes": [],
         }
         if not isinstance(response, dict):
             return empty
@@ -2317,26 +2352,43 @@ class TikTokVideoUploadEngine:
             if isinstance(result.get("InnerUploadAddress"), dict)
             else (result.get("UploadAddress") if isinstance(result.get("UploadAddress"), dict) else {})
         )
-        nodes = addr.get("UploadNodes") if isinstance(addr.get("UploadNodes"), list) else []
-        node = nodes[0] if (nodes and isinstance(nodes[0], dict)) else {}
-        store_infos = node.get("StoreInfos") if isinstance(node.get("StoreInfos"), list) else []
-        store0 = store_infos[0] if (store_infos and isinstance(store_infos[0], dict)) else {}
-
-        node_cfg = node.get("NodeConfig") if isinstance(node.get("NodeConfig"), dict) else {}
+        raw_nodes = addr.get("UploadNodes") if isinstance(addr.get("UploadNodes"), list) else []
         adv_opt = addr.get("AdvanceOption") if isinstance(addr.get("AdvanceOption"), dict) else {}
-        raw_mode = str(node_cfg.get("UploadMode") or adv_opt.get("UploadMode") or "").strip().lower()
+        fallback_vid = str(result.get("Vid") or "")
 
-        raw_sdk = node.get("SdkParam")
-        sdk_dict: dict[str, Any] = {}
-        if isinstance(raw_sdk, str) and raw_sdk.strip():
-            try:
-                parsed_sdk = json.loads(raw_sdk)
-                if isinstance(parsed_sdk, dict):
-                    sdk_dict = parsed_sdk
-            except Exception:
-                sdk_dict = {}
-        elif isinstance(raw_sdk, dict):
-            sdk_dict = dict(raw_sdk)
+        tcp_nodes = [
+            n
+            for n in raw_nodes
+            if isinstance(n, dict) and str(n.get("Protocol") or "tcp").strip().lower() != "quic"
+        ]
+        node = tcp_nodes[0] if tcp_nodes else (raw_nodes[0] if (raw_nodes and isinstance(raw_nodes[0], dict)) else {})
+        primary = TikTokVideoUploadEngine._extract_vod_upload_node(node, fallback_vid=fallback_vid, adv_opt=adv_opt)
+        node_cfg = node.get("NodeConfig") if isinstance(node.get("NodeConfig"), dict) else {}
+
+        fallback_tcp_nodes: list[dict[str, str]] = []
+        for cand_node in tcp_nodes[1:]:
+            extracted = TikTokVideoUploadEngine._extract_vod_upload_node(
+                cand_node,
+                fallback_vid=primary["vid"] or fallback_vid,
+                adv_opt=adv_opt,
+            )
+            if (
+                extracted["upload_host"]
+                and extracted["store_uri"]
+                and extracted["auth"]
+                and extracted["session_key"]
+            ):
+                fallback_tcp_nodes.append(extracted)
+
+        result_sdk = TikTokVideoUploadEngine._parse_vod_sdk_param_block(
+            result.get("SDKParam") if "SDKParam" in result else result.get("SdkParam")
+        )
+        addr_sdk = TikTokVideoUploadEngine._parse_vod_sdk_param_block(
+            addr.get("SDKParam") if "SDKParam" in addr else addr.get("SdkParam")
+        )
+        node_sdk = TikTokVideoUploadEngine._parse_vod_sdk_param_block(
+            node.get("SDKParam") if "SDKParam" in node else node.get("SdkParam")
+        )
 
         sdk_norm: dict[str, Any] = {}
         key_aliases = (
@@ -2344,12 +2396,26 @@ class TikTokVideoUploadEngine:
             ("encryption_mode", ("encryption_mode", "EncryptionMode", "encryptionMode")),
             ("enable_omit_initupload", ("enable_omit_initupload", "EnableOmitInitupload", "enableOmitInitupload")),
             ("cover_time", ("cover_time", "CoverTime", "coverTime")),
+            ("dynamic_slice_mode", ("dynamic_slice_mode", "DynamicSliceMode", "dynamicSliceMode")),
             ("low_slice_size", ("low_slice_size", "LowSliceSize", "lowSliceSize")),
             ("normal_slice_size", ("normal_slice_size", "NormalSliceSize", "normalSliceSize")),
             ("high_slice_size", ("high_slice_size", "HighSliceSize", "highSliceSize")),
+            (
+                "low_normal_network_threshold",
+                ("low_normal_network_threshold", "LowNormalNetworkThreshold", "lowNormalNetworkThreshold"),
+            ),
+            (
+                "normal_high_network_threshold",
+                ("normal_high_network_threshold", "NormalHighNetworkThreshold", "normalHighNetworkThreshold"),
+            ),
+            ("slice_size_up_threshold", ("slice_size_up_threshold", "SliceSizeUpThreshold", "sliceSizeUpThreshold")),
+            ("slice_size_down_threshold", ("slice_size_down_threshold", "SliceSizeDownThreshold", "sliceSizeDownThreshold")),
+            ("slice_timeout", ("slice_timeout", "SliceTimeout", "sliceTimeout")),
+            ("slice_retry_count", ("slice_retry_count", "SliceRetryCount", "sliceRetryCount")),
             ("max_socket_parallelism", ("max_socket_parallelism", "MaxSocketParallelism", "maxSocketParallelism")),
+            ("socket_number", ("socket_number", "SocketNumber", "socketNumber")),
         )
-        for src in (adv_opt, node_cfg, sdk_dict):
+        for src in (result_sdk, addr_sdk, adv_opt, node_cfg, node_sdk):
             if not isinstance(src, dict):
                 continue
             for norm_k, aliases in key_aliases:
@@ -2359,14 +2425,9 @@ class TikTokVideoUploadEngine:
                         break
 
         return {
-            "vid": str(node.get("Vid") or result.get("Vid") or ""),
-            "upload_host": str(node.get("UploadHost") or ""),
-            "session_key": str(node.get("SessionKey") or ""),
-            "store_uri": str(store0.get("StoreUri") or ""),
-            "auth": str(store0.get("Auth") or ""),
-            "upload_id": str(store0.get("UploadID") or ""),
-            "upload_mode": raw_mode,
+            **primary,
             "sdk_param": sdk_norm,
+            "fallback_tcp_nodes": fallback_tcp_nodes,
         }
 
     @staticmethod

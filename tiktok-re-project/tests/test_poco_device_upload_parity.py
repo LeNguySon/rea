@@ -580,6 +580,165 @@ class TestPocoDeviceUploadParity(unittest.TestCase):
             self.assertEqual(json.loads(form["publish_attribution_params"])["lastpage_play_gid"], "7511223344556677889")
             self.assertEqual(json.loads(form["tracking_events"])["last_group_id"], "7511223344556677889")
 
+    def test_stream_upload_mode_batch_finish_dashed_uuid_and_omit_initupload(self) -> None:
+        import hashlib
+        from unittest.mock import patch
+        from urllib.parse import parse_qs, urlsplit
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        uuid_v4_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        orig_bytes = _minimal_mp4_bytes(3_500_000)
+        orig_sha256 = hashlib.sha256(orig_bytes).hexdigest()
+
+        def _run_stream_case(*, batch_finish_status: int) -> tuple[list[dict[str, object]], dict[int, tuple[int, bytes]], object]:
+            sdk = TikTokSDK(fallback_python=True)
+            raw_calls: list[dict[str, object]] = []
+            received_parts: dict[int, tuple[int, bytes]] = {}
+
+            def fake_call_catalog(name: str, **kwargs: object) -> ApiResponse:
+                if name == "upload_authkey":
+                    auth_data = {
+                        "video_config": {
+                            "fileHostName": "api16-core-no1a.tiktokv.eu",
+                            "uploadRegion": "DE",
+                            "authorization2": {"access_key_id": "AK_STRM", "secret_access_key": "SK_STRM", "session_token": "ST_STRM", "space_name": "musical.ly"},
+                        }
+                    }
+                    return ApiResponse(200, "https://api16-normal-no1a.tiktokv.eu/aweme/v1/upload/authkey/", {}, b"{}", auth_data)
+                return ApiResponse(200, "https://api16-normal-no1a.tiktokv.eu/aweme/v1/create/aweme/", {}, b"{}", {"status_code": 0, "aweme": {"aweme_id": "7719580039917915425"}})
+
+            def fake_raw(*, method: str, url: str, headers: dict[str, str], body: bytes = b"", timeout_sec: float = 30.0) -> ApiResponse:
+                raw_calls.append({"method": method, "url": url, "headers": dict(headers), "body": bytes(body)})
+                if "Action=ApplyUploadInner" in url and "FileType=image" not in url:
+                    node0 = {
+                        "Vid": "v26044gc0000stream01",
+                        "UploadHost": "tos-useast2b16-up.tiktokcdn-eu.com",
+                        "Protocol": "tcp",
+                        "SessionKey": "skey_stream_01",
+                        "NodeConfig": {"UploadMode": "stream"},
+                        "StoreInfos": [{"StoreUri": "tos-useast2a-v-0068-euttp/oU1AEhgCABi2", "Auth": "auth_stream_01", "UploadID": ""}],
+                    }
+                    sdk_p = {"dynamic_slice_mode": 1, "enable_omit_initupload": 1, "merge_request": 1, "low_slice_size": 1048576, "normal_slice_size": 2097152, "high_slice_size": 4194304, "max_socket_parallelism": 1}
+                    return ApiResponse(200, url, {}, b"{}", {"Result": {"InnerUploadAddress": {"UploadNodes": [node0]}, "SDKParam": sdk_p}})
+                if "phase=transfer" in url:
+                    qs = parse_qs(urlsplit(url).query)
+                    received_parts[int(qs["part_number"][0])] = (int(qs["part_offset"][0]), bytes(body))
+                    return ApiResponse(200, url, {}, b'{"code":2000}', {"code": 2000})
+                if "phase=batch_finish" in url:
+                    if batch_finish_status != 200:
+                        return ApiResponse(batch_finish_status, url, {}, b'{"code":5000}', {"code": 5000})
+                    meta = {"Uri": "tos-useast2a-v-0068-euttp/oU1AEhgCABi2", "Width": 1080, "Height": 1920, "Duration": 20.0, "Size": len(orig_bytes)}
+                    return ApiResponse(200, url, {}, b"{}", {"code": 2000, "data": {"post_upload_resp": {"results": [{"vid": "v26044gc0000stream01", "video_meta": meta}]}}})
+                if "Action=CommitUploadInner" in url:
+                    return ApiResponse(200, url, {}, b"{}", {"Result": {"Results": [{"Vid": "v26044gc0000stream01", "VideoMeta": {"Width": 1080, "Height": 1920}}]}})
+                return ApiResponse(200, url, {}, b'{"code":2000}', {"code": 2000})
+
+            sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+            orch = sdk.video_upload_orchestrator
+            orch._dispatch_raw_request = fake_raw  # type: ignore[method-assign]
+            orch._dispatch_tos_with_retry = fake_raw  # type: ignore[method-assign]
+
+            with (
+                tempfile.TemporaryDirectory() as tmpdir,
+                patch("src.feature_suites.sign_request", return_value={"x-gorgon": "8404strm", "x-khronos": "1700000200"}),
+            ):
+                clip = Path(tmpdir) / "stream_orig.mp4"
+                clip.write_bytes(orig_bytes)
+                res = orch.execute_upload(
+                    VideoUploadTask(
+                        video_path=str(clip),
+                        caption="poco stream parity",
+                        privacy=VideoPrivacy.PRIVATE,
+                        emit_applog_precondition=False,
+                        upload_poster=False,
+                        post_commit_dwell_range=(0.0, 0.0),
+                        post_publish_dwell_range=(0.0, 0.0),
+                    ),
+                    dry_run=False,
+                )
+            return raw_calls, received_parts, res
+
+        calls, parts, res = _run_stream_case(batch_finish_status=200)
+        self.assertTrue(res.success, getattr(res, "error_message", ""))
+        self.assertIn("batch_finish_commit", res.stages_completed)
+        self.assertFalse(any("phase=init" in str(c["url"]) for c in calls))
+        self.assertFalse(any("phase=finish" in str(c["url"]) for c in calls))
+        self.assertFalse(any("Action=CommitUploadInner" in str(c["url"]) for c in calls))
+
+        transfer_calls = [c for c in calls if "phase=transfer" in str(c["url"])]
+        self.assertGreaterEqual(len(transfer_calls), 2)
+        seen_upload_ids: set[str] = set()
+        for tc in transfer_calls:
+            qs = parse_qs(urlsplit(str(tc["url"])).query)
+            self.assertEqual(qs.get("uploadmode"), ["stream"])
+            self.assertEqual(qs.get("offset"), ["0"])
+            self.assertEqual(qs.get("retrans"), ["0"])
+            self.assertEqual(int(qs["size"][0]), len(bytes(tc["body"])))
+            seen_upload_ids.add(qs["uploadid"][0])
+        self.assertEqual(len(seen_upload_ids), 1)
+        gen_upload_id = next(iter(seen_upload_ids))
+        self.assertRegex(gen_upload_id, uuid_v4_re)
+
+        ordered = [chunk for _, (_, chunk) in sorted(parts.items(), key=lambda kv: kv[1][0])]
+        reassembled = b"".join(ordered)
+        self.assertEqual(len(reassembled), len(orig_bytes))
+        self.assertEqual(hashlib.sha256(reassembled).hexdigest(), orig_sha256)
+
+        bf_call = next(c for c in calls if "phase=batch_finish" in str(c["url"]))
+        bf_qs = parse_qs(urlsplit(str(bf_call["url"])).query)
+        self.assertEqual(bf_qs.get("uploadmode"), ["stream"])
+        self.assertEqual(bf_qs.get("uploadid"), [gen_upload_id])
+        self.assertRegex(bf_qs["batchid"][0], uuid_v4_re)
+        bf_body = json.loads(bytes(bf_call["body"]).decode("utf-8"))
+        self.assertEqual(bf_body["post_upload_param"]["success_vids"], ["tos-useast2a-v-0068-euttp/oU1AEhgCABi2"])
+        self.assertIn("used_hosts", bf_body["post_upload_param"])
+        self.assertIsNone(bf_body["post_upload_param"]["used_hosts"])
+
+        fb_calls, _, fb_res = _run_stream_case(batch_finish_status=500)
+        self.assertTrue(fb_res.success, getattr(fb_res, "error_message", ""))
+        fin_call = next(c for c in fb_calls if "phase=finish" in str(c["url"]))
+        self.assertEqual(parse_qs(urlsplit(str(fin_call["url"])).query).get("uploadmode"), ["stream"])
+        self.assertTrue(any("Action=CommitUploadInner" in str(c["url"]) for c in fb_calls))
+
+    def test_dynamic_slice_planner_adapts_1_2_4_mb_at_300_500_kbps(self) -> None:
+        from src.vod_batch_finish import VodDynamicSlicePlanner, parse_vod_dynamic_slice_config
+
+        cfg = parse_vod_dynamic_slice_config(
+            {
+                "dynamic_slice_mode": 1,
+                "low_slice_size": 1_048_576,
+                "normal_slice_size": 2_097_152,
+                "high_slice_size": 4_194_304,
+                "low_normal_network_threshold": 300,
+                "normal_high_network_threshold": 500,
+                "slice_size_up_threshold": 1,
+                "slice_size_down_threshold": 1,
+            }
+        )
+        self.assertTrue(cfg.enabled)
+        planner = VodDynamicSlicePlanner(cfg, total_bytes=16 * 1024 * 1024)
+        self.assertEqual(planner.current_slice_size, 2_097_152)
+
+        planner.record_transfer(bytes_sent=2_097_152, elapsed_sec=2.5, had_retry=False)
+        self.assertEqual(planner.current_slice_size, 4_194_304)
+
+        planner.record_transfer(bytes_sent=4_194_304, elapsed_sec=10.0, had_retry=False)
+        self.assertEqual(planner.current_slice_size, 2_097_152)
+
+        planner.record_transfer(bytes_sent=2_097_152, elapsed_sec=8.0, had_retry=False)
+        self.assertEqual(planner.current_slice_size, 1_048_576)
+
+        planner.record_transfer(bytes_sent=1_048_576, elapsed_sec=1.2, had_retry=False)
+        self.assertEqual(planner.current_slice_size, 4_194_304)
+
+        planner.record_transfer(bytes_sent=4_194_304, elapsed_sec=2.0, had_retry=True)
+        self.assertEqual(planner.current_slice_size, 1_048_576)
+
+        clamped = parse_vod_dynamic_slice_config({"dynamic_slice_mode": 1, "low_slice_size": 4096, "high_slice_size": 99_000_000})
+        self.assertEqual(clamped.low_slice_size, 262_144)
+        self.assertEqual(clamped.high_slice_size, 4_194_304)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,6 +66,7 @@ from .api_catalog import (
     TikTokCreatorMonetizationSuite,
     TikTokVideoUploadEngine,
     VideoPrivacy,
+    VideoSliceChunk,
     format_mobile_for_bytecode,
     get_api_spec,
     is_allowed_tiktok_hostname,
@@ -79,9 +80,16 @@ from .signer import DEFAULT_WEB_UA, TikTokWebSigner, TikTokWebSignResult, sign_r
 from .transport_pipeline import VideoPublishHardwareCodecEnricher
 from .ttencrypt import FrontierBinaryFrame
 from .vod_batch_finish import (
+    VodDynamicSlicePlanner,
     build_batch_finish_payload,
     build_multi_media_data,
+    build_tos_batch_finish_url,
+    build_tos_finish_url,
+    build_tos_init_url,
+    build_tos_transfer_url,
     parse_batch_finish_response,
+    parse_vod_dynamic_slice_config,
+    resolve_effective_vod_upload_mode,
 )
 
 if TYPE_CHECKING:
@@ -8920,11 +8928,12 @@ class TikTokVideoUploadOrchestrator:
         headers: dict[str, str],
         body: bytes = b"",
         timeout_sec: float = 30.0,
-        max_attempts: int = 3,
+        max_attempts: int | None = None,
     ) -> ApiResponse:
+        eff_attempts = max(1, int(max_attempts if max_attempts is not None else getattr(self, "_active_tos_max_attempts", 3)))
         resp: ApiResponse | None = None
         last_exc: Exception | None = None
-        for attempt in range(max_attempts):
+        for attempt in range(eff_attempts):
             try:
                 resp = self._dispatch_raw_request(
                     method=method,
@@ -8937,9 +8946,9 @@ class TikTokVideoUploadOrchestrator:
                     return resp
             except Exception as exc:
                 last_exc = exc
-                if attempt == max_attempts - 1:
+                if attempt == eff_attempts - 1:
                     raise
-            if attempt < max_attempts - 1:
+            if attempt < eff_attempts - 1:
                 time.sleep((0.6 * (2 ** attempt)) + random.uniform(0.1, 0.45))
         if resp is None:
             raise RuntimeError(f"TOS request failed for {url}: {last_exc}")
@@ -9404,6 +9413,8 @@ class TikTokVideoUploadOrchestrator:
             upload_id = str(vod_info.get("upload_id", ""))
             upload_mode = str(vod_info.get("upload_mode", ""))
             sdk_param = vod_info.get("sdk_param") if isinstance(vod_info.get("sdk_param"), dict) else {}
+            raw_fallbacks = vod_info.get("fallback_tcp_nodes")
+            fallback_tcp_nodes = [n for n in raw_fallbacks if isinstance(n, dict)] if isinstance(raw_fallbacks, list) else []
             raw_merge_req = sdk_param.get("merge_request")
             try:
                 sdk_merge_request = int(raw_merge_req) if raw_merge_req is not None else None
@@ -9467,10 +9478,15 @@ class TikTokVideoUploadOrchestrator:
                 message=f"Probed MP4 ({width}x{height}, {duration_ms}ms, {total_bytes} bytes)",
             )
 
+            dyn_cfg = parse_vod_dynamic_slice_config(sdk_param)
             explicit_slice = int(task.slice_size or task.chunk_size_bytes or 0)
             server_slice = int(getattr(sts2_auth, "server_slice_size", 0) or 0)
+            use_dynamic_slices = False
             if explicit_slice > 0:
                 eff_slice_size = max(65536, explicit_slice)
+            elif not is_web_space and dyn_cfg.enabled:
+                use_dynamic_slices = True
+                eff_slice_size = VodDynamicSlicePlanner(dyn_cfg, total_bytes=total_bytes).current_slice_size
             elif server_slice > 0:
                 eff_slice_size = min(4 * 1024 * 1024, max(65536, server_slice))
             else:
@@ -9479,40 +9495,87 @@ class TikTokVideoUploadOrchestrator:
                     int(sts2_auth.slice_size or 0),
                     AUTO_FAST_VIDEO_SLICE_SIZE,
                 )
-            slices = self.sdk.video_uploader.slice_video_bytes(video_bytes, slice_size=eff_slice_size)
-            base_tos_url = f"https://{upload_host}/upload/v1/{store_uri}"
+
+            primary_node: dict[str, str] = {
+                "vid": vid,
+                "upload_host": upload_host,
+                "session_key": session_key,
+                "store_uri": store_uri,
+                "auth": store_auth,
+                "upload_id": upload_id,
+                "upload_mode": upload_mode,
+            }
+            candidate_tcp_nodes: list[dict[str, str]] = [primary_node, *fallback_tcp_nodes]
+            use_multipart_path = total_bytes > eff_slice_size
             tos_t0 = time.perf_counter()
             try_batch_finish = bool(task.use_batch_finish and not is_web_space and sdk_merge_request != 0)
-            use_multipart_path = len(slices) > 1
             batch_finish_committed = False
             commit_json: dict[str, Any] = {}
             committed: dict[str, Any] = {}
+            base_slice_timeout = dyn_cfg.slice_timeout_sec if (not is_web_space and sdk_param) else 35.0
+            slice_retry_count = dyn_cfg.slice_retry_count if (not is_web_space and sdk_param) else 3
+            self._active_tos_max_attempts = slice_retry_count
+            slices: list[VideoSliceChunk] = []
 
             if not use_multipart_path:
+                slices = self.sdk.video_uploader.slice_video_bytes(video_bytes, slice_size=max(1, total_bytes))
                 chunk0 = slices[0]
-                direct_sig = self._sign_tos_gorgon_headers([base_tos_url], is_web_space=is_web_space)[0]
-                direct_headers: dict[str, str] = self._mobile_vod_headers(
-                    {
-                        "Host": upload_host,
-                        "Authorization": store_auth,
-                        "X-Upload-Content-CRC32": chunk0.crc32_hex,
-                        "Content-Type": "application/octet-stream",
-                        "Cookie": "",
-                        **direct_sig,
-                    },
-                    file_type="video",
-                    space_name=sts2_auth.space_name,
-                    is_tos_upload=True,
-                    is_web_space=is_web_space,
-                )
-                tos_resp = self._dispatch_tos_with_retry(
-                    method="POST",
-                    url=base_tos_url,
-                    headers=direct_headers,
-                    body=chunk0.data,
-                    timeout_sec=upload_timeout_for(len(chunk0.data)),
-                )
-                tos_json = tos_resp.json_data if isinstance(tos_resp.json_data, dict) else {}
+                tos_resp: ApiResponse | None = None
+                tos_json: dict[str, Any] = {}
+                for node_idx, cur_node in enumerate(candidate_tcp_nodes):
+                    vid = str(cur_node.get("vid") or vid)
+                    upload_host = str(cur_node.get("upload_host") or upload_host)
+                    session_key = str(cur_node.get("session_key") or session_key)
+                    store_uri = str(cur_node.get("store_uri") or store_uri)
+                    store_auth = str(cur_node.get("auth") or store_auth)
+                    base_tos_url = f"https://{upload_host}/upload/v1/{store_uri}"
+                    direct_sig = self._sign_tos_gorgon_headers([base_tos_url], is_web_space=is_web_space)[0]
+                    direct_headers: dict[str, str] = self._mobile_vod_headers(
+                        {
+                            "Host": upload_host,
+                            "Authorization": store_auth,
+                            "X-Upload-Content-CRC32": chunk0.crc32_hex,
+                            "Content-Type": "application/octet-stream",
+                            "Cookie": "",
+                            **direct_sig,
+                        },
+                        file_type="video",
+                        space_name=sts2_auth.space_name,
+                        is_tos_upload=True,
+                        is_web_space=is_web_space,
+                    )
+                    has_next_node = (node_idx + 1) < len(candidate_tcp_nodes)
+                    try:
+                        tos_resp = self._dispatch_tos_with_retry(
+                            method="POST",
+                            url=base_tos_url,
+                            headers=direct_headers,
+                            body=chunk0.data,
+                            timeout_sec=upload_timeout_for(len(chunk0.data), base_timeout=base_slice_timeout),
+                        )
+                    except Exception as direct_exc:
+                        if has_next_node:
+                            import logging as _logging
+
+                            _logging.getLogger(__name__).warning(
+                                "TOS primary TCP node %s failed (%s); failing over to backup TCP node",
+                                upload_host,
+                                type(direct_exc).__name__,
+                            )
+                            continue
+                        raise
+                    tos_json = tos_resp.json_data if isinstance(tos_resp.json_data, dict) else {}
+                    if has_next_node and tos_resp.status_code in (408, 429, 500, 502, 503, 504):
+                        import logging as _logging
+
+                        _logging.getLogger(__name__).warning(
+                            "TOS primary TCP node %s returned HTTP %s; failing over to backup TCP node",
+                            upload_host,
+                            tos_resp.status_code,
+                        )
+                        continue
+                    break
+                assert tos_resp is not None
                 tos_code = tos_json.get("code")
                 if tos_resp.status_code not in (200, 201, 204, 206) or (tos_code is not None and int(tos_code) != 2000):
                     return VideoUploadResult(
@@ -9542,66 +9605,8 @@ class TikTokVideoUploadOrchestrator:
                     message=f"Uploaded single TOS payload ({total_bytes} bytes, crc32={chunk0.crc32_hex})",
                 )
             else:
-                if not upload_id:
-                    init_url = f"{base_tos_url}?uploadmode=part&phase=init"
-                    init_sig = self._sign_tos_gorgon_headers([init_url], is_web_space=is_web_space)[0]
-                    init_headers: dict[str, str] = self._mobile_vod_headers(
-                        {
-                            "Host": upload_host,
-                            "Authorization": store_auth,
-                            "Cookie": "",
-                            **init_sig,
-                        },
-                        file_type="video",
-                        space_name=sts2_auth.space_name,
-                        is_tos_upload=True,
-                        is_web_space=is_web_space,
-                    )
-                    init_resp = self._dispatch_tos_with_retry(
-                        method="POST",
-                        url=init_url,
-                        headers=init_headers,
-                        timeout_sec=30.0,
-                    )
-                    init_json = init_resp.json_data if isinstance(init_resp.json_data, dict) else {}
-                    init_data = init_json.get("data") if isinstance(init_json.get("data"), dict) else (
-                        init_json.get("payload") if isinstance(init_json.get("payload"), dict) else {}
-                    )
-                    upload_id = str(
-                        init_data.get("uploadid")
-                        or init_data.get("upload_id")
-                        or (init_json.get("Result") or {}).get("UploadID")
-                        or ""
-                    )
-                    if not upload_id:
-                        return VideoUploadResult(
-                            success=False,
-                            video_id=vid,
-                            creation_id=creation_id,
-                            upload_host=upload_host,
-                            tos_key=store_uri,
-                            slice_count=len(slices),
-                            total_bytes=total_bytes,
-                            video_width=width,
-                            video_height=height,
-                            video_duration_ms=duration_ms,
-                            stages_completed=stages_completed,
-                            error_message=f"Stage 3a TOS multipart init returned no uploadid: {init_json}",
-                            duration_sec=_elapsed_sec(),
-                            raw_publish_response=init_json,
-                        )
-
                 import threading
 
-                part_urls = [
-                    f"{base_tos_url}?uploadid={upload_id}&part_number={c.part_number}&phase=transfer&part_offset={c.offset}"
-                    for c in slices
-                ]
-                part_gorgon_sigs = self._sign_tos_gorgon_headers(part_urls, is_web_space=is_web_space)
-                part_sig_by_num = {c.part_number: part_gorgon_sigs[i] for i, c in enumerate(slices)}
-
-                uploaded_bytes = 0
-                part_tokens_by_num: dict[int, str] = {}
                 active_transport = getattr(self.sdk.client, "transport", None)
                 uses_custom_dispatch = (
                     "_dispatch_raw_request" in self.__dict__
@@ -9611,161 +9616,440 @@ class TikTokVideoUploadOrchestrator:
                     not uses_custom_dispatch
                     and active_transport is not None
                     and bool(getattr(active_transport, "supports_worker_clone", False))
-                    and len(slices) > 1
                 )
+                max_par_cfg = dyn_cfg.max_socket_parallelism if (not is_web_space and sdk_param) else 3
+                eff_upload_mode = resolve_effective_vod_upload_mode(upload_mode, is_web_space=is_web_space)
+                part_tokens_by_num: dict[int, str] = {}
 
-                def _upload_one_part(chunk: Any, transport_override: Any = None) -> tuple[int, str, ApiResponse]:
-                    part_headers: dict[str, str] = self._mobile_vod_headers(
-                        {
-                            "Host": upload_host,
-                            "Authorization": store_auth,
-                            "Content-Type": "application/octet-stream",
-                            "X-Upload-Content-CRC32": chunk.crc32_hex,
-                            "Cookie": "",
-                            **part_sig_by_num.get(chunk.part_number, {}),
-                        },
-                        file_type="video",
-                        space_name=sts2_auth.space_name,
-                        is_tos_upload=True,
-                        is_web_space=is_web_space,
-                    )
-                    part_url = (
-                        f"{base_tos_url}?uploadid={upload_id}&part_number={chunk.part_number}"
-                        f"&phase=transfer&part_offset={chunk.offset}"
-                    )
-                    part_resp: ApiResponse | None = None
-                    last_exc: Exception | None = None
-                    for attempt in range(3):
-                        try:
-                            if transport_override is not None:
-                                part_resp = transport_override.execute_prepared(
-                                    {
-                                        "method": "POST",
-                                        "url": part_url,
-                                        "headers": part_headers,
-                                        "body": chunk.data,
-                                    },
-                                    timeout=upload_timeout_for(len(chunk.data)),
-                                )
-                            else:
-                                part_resp = self._dispatch_raw_request(
+                for node_idx, cur_node in enumerate(candidate_tcp_nodes):
+                    has_next_node = (node_idx + 1) < len(candidate_tcp_nodes)
+                    vid = str(cur_node.get("vid") or vid)
+                    upload_host = str(cur_node.get("upload_host") or upload_host)
+                    session_key = str(cur_node.get("session_key") or session_key)
+                    store_uri = str(cur_node.get("store_uri") or store_uri)
+                    store_auth = str(cur_node.get("auth") or store_auth)
+                    upload_id = str(cur_node.get("upload_id") or "")
+                    upload_mode = str(cur_node.get("upload_mode") or upload_mode)
+                    eff_upload_mode = resolve_effective_vod_upload_mode(upload_mode, is_web_space=is_web_space)
+                    base_tos_url = f"https://{upload_host}/upload/v1/{store_uri}"
+
+                    if not upload_id:
+                        if not is_web_space and dyn_cfg.enable_omit_initupload:
+                            upload_id = str(uuid.uuid4())
+                        else:
+                            init_url = build_tos_init_url(base_tos_url, upload_mode=eff_upload_mode)
+                            init_sig = self._sign_tos_gorgon_headers([init_url], is_web_space=is_web_space)[0]
+                            init_headers: dict[str, str] = self._mobile_vod_headers(
+                                {
+                                    "Host": upload_host,
+                                    "Authorization": store_auth,
+                                    "Cookie": "",
+                                    **init_sig,
+                                },
+                                file_type="video",
+                                space_name=sts2_auth.space_name,
+                                is_tos_upload=True,
+                                is_web_space=is_web_space,
+                            )
+                            try:
+                                init_resp = self._dispatch_tos_with_retry(
                                     method="POST",
-                                    url=part_url,
-                                    headers=part_headers,
-                                    body=chunk.data,
-                                    timeout_sec=upload_timeout_for(len(chunk.data)),
+                                    url=init_url,
+                                    headers=init_headers,
+                                    timeout_sec=30.0,
+                                    max_attempts=slice_retry_count,
                                 )
-                            if part_resp.status_code not in (408, 429, 500, 502, 503, 504):
-                                break
-                        except Exception as exc:
-                            last_exc = exc
-                            if attempt == 2:
+                            except Exception as init_exc:
+                                if has_next_node:
+                                    import logging as _logging
+
+                                    _logging.getLogger(__name__).warning(
+                                        "TOS primary TCP node %s init failed (%s); failing over to backup TCP node",
+                                        upload_host,
+                                        type(init_exc).__name__,
+                                    )
+                                    continue
                                 raise
-                        if attempt < 2:
-                            time.sleep((0.6 * (2 ** attempt)) + random.uniform(0.1, 0.45))
-                    if part_resp is None:
-                        raise RuntimeError(f"TOS chunk {chunk.part_number} failed: {last_exc}")
-                    return chunk.part_number, f"{chunk.part_number}:{chunk.crc32_hex}", part_resp
+                            init_json = init_resp.json_data if isinstance(init_resp.json_data, dict) else {}
+                            if has_next_node and init_resp.status_code in (408, 429, 500, 502, 503, 504):
+                                import logging as _logging
 
-                max_tos_workers = _resolve_tos_slice_workers(len(slices))
-                if can_parallel_slices and active_transport is not None and max_tos_workers > 1:
-                    worker_local = threading.local()
-                    progress_lock = threading.Lock()
-
-                    def _run_worker_part(chunk: Any) -> tuple[Any, str, ApiResponse]:
-                        wt = getattr(worker_local, "transport", None)
-                        if wt is None:
-                            wt = active_transport.clone_for_worker(min_timeout=upload_timeout_for(len(chunk.data)))
-                            worker_local.transport = wt
-                        _, tok, resp = _upload_one_part(chunk, wt)
-                        return chunk, tok, resp
-
-                    with ThreadPoolExecutor(max_workers=max_tos_workers) as slice_pool:
-                        futures = [slice_pool.submit(_run_worker_part, chunk) for chunk in slices]
-                        for fut in futures:
-                            chunk, token, part_resp = fut.result()
-                            part_json = part_resp.json_data if isinstance(part_resp.json_data, dict) else {}
-                            part_code = part_json.get("code")
-                            if part_resp.status_code not in (200, 201, 204, 206) or (
-                                part_code is not None and int(part_code) != 2000
-                            ):
-                                for pending_fut in futures:
-                                    pending_fut.cancel()
+                                _logging.getLogger(__name__).warning(
+                                    "TOS primary TCP node %s init HTTP %s; failing over to backup TCP node",
+                                    upload_host,
+                                    init_resp.status_code,
+                                )
+                                continue
+                            init_data = (
+                                init_json.get("data")
+                                if isinstance(init_json.get("data"), dict)
+                                else (init_json.get("payload") if isinstance(init_json.get("payload"), dict) else {})
+                            )
+                            upload_id = str(
+                                init_data.get("uploadid")
+                                or init_data.get("upload_id")
+                                or (init_json.get("Result") or {}).get("UploadID")
+                                or ""
+                            )
+                            if not upload_id:
+                                if has_next_node:
+                                    continue
+                                est_slices = max(2, (total_bytes + eff_slice_size - 1) // eff_slice_size)
                                 return VideoUploadResult(
                                     success=False,
                                     video_id=vid,
                                     creation_id=creation_id,
                                     upload_host=upload_host,
                                     tos_key=store_uri,
-                                    slice_count=len(slices),
+                                    slice_count=est_slices,
                                     total_bytes=total_bytes,
                                     video_width=width,
                                     video_height=height,
                                     video_duration_ms=duration_ms,
                                     stages_completed=stages_completed,
-                                    error_message=f"Stage 3b TOS slice {chunk.part_number} rejected: HTTP {part_resp.status_code} ({part_json})",
+                                    error_message=f"Stage 3a TOS multipart init returned no uploadid: {init_json}",
                                     duration_sec=_elapsed_sec(),
-                                    raw_publish_response=part_json,
+                                    raw_publish_response=init_json,
                                 )
-                            part_tokens_by_num[chunk.part_number] = token
-                            with progress_lock:
-                                uploaded_bytes += len(chunk.data)
-                                cur_bytes = uploaded_bytes
-                            pct = 25.0 + (50.0 * (cur_bytes / max(1, total_bytes)))
-                            self._emit_progress(
-                                progress_callback,
-                                stage_index=3,
-                                stage_name="transfer_tos_slices",
-                                percent=pct,
-                                bytes_uploaded=cur_bytes,
-                                total_bytes=total_bytes,
-                                video_id=vid,
-                                message=f"Transferred slice {chunk.part_number}/{len(slices)} ({cur_bytes}/{total_bytes} bytes)",
-                            )
-                else:
-                    for chunk in slices:
-                        _, token, part_resp = _upload_one_part(chunk)
-                        part_json = part_resp.json_data if isinstance(part_resp.json_data, dict) else {}
-                        part_code = part_json.get("code")
-                        if part_resp.status_code not in (200, 201, 204, 206) or (
-                            part_code is not None and int(part_code) != 2000
-                        ):
-                            return VideoUploadResult(
-                                success=False,
-                                video_id=vid,
-                                creation_id=creation_id,
-                                upload_host=upload_host,
-                                tos_key=store_uri,
-                                slice_count=len(slices),
-                                total_bytes=total_bytes,
-                                video_width=width,
-                                video_height=height,
-                                video_duration_ms=duration_ms,
-                                stages_completed=stages_completed,
-                                error_message=f"Stage 3b TOS slice {chunk.part_number} rejected: HTTP {part_resp.status_code} ({part_json})",
-                                duration_sec=_elapsed_sec(),
-                                raw_publish_response=part_json,
-                            )
-                        part_tokens_by_num[chunk.part_number] = token
-                        uploaded_bytes += len(chunk.data)
-                        pct = 25.0 + (50.0 * (uploaded_bytes / max(1, total_bytes)))
-                        self._emit_progress(
-                            progress_callback,
-                            stage_index=3,
-                            stage_name="transfer_tos_slices",
-                            percent=pct,
-                            bytes_uploaded=uploaded_bytes,
-                            total_bytes=total_bytes,
-                            video_id=vid,
-                            message=f"Transferred slice {chunk.part_number}/{len(slices)} ({uploaded_bytes}/{total_bytes} bytes)",
-                        )
 
+                    slices = []
+                    part_tokens_by_num = {}
+                    uploaded_bytes = 0
+
+                    def _upload_one_part(
+                        chunk: VideoSliceChunk,
+                        part_url: str,
+                        part_sig: dict[str, str],
+                        transport_override: Any = None,
+                    ) -> tuple[VideoSliceChunk, str, ApiResponse, float, bool]:
+                        part_headers: dict[str, str] = self._mobile_vod_headers(
+                            {
+                                "Host": upload_host,
+                                "Authorization": store_auth,
+                                "Content-Type": "application/octet-stream",
+                                "X-Upload-Content-CRC32": chunk.crc32_hex,
+                                "Cookie": "",
+                                **part_sig,
+                            },
+                            file_type="video",
+                            space_name=sts2_auth.space_name,
+                            is_tos_upload=True,
+                            is_web_space=is_web_space,
+                        )
+                        part_timeout = upload_timeout_for(len(chunk.data), base_timeout=base_slice_timeout)
+                        part_resp: ApiResponse | None = None
+                        last_exc: Exception | None = None
+                        had_retry = False
+                        t_start = time.perf_counter()
+                        for attempt in range(slice_retry_count):
+                            if attempt > 0:
+                                had_retry = True
+                            t_start = time.perf_counter()
+                            try:
+                                if transport_override is not None:
+                                    part_resp = transport_override.execute_prepared(
+                                        {
+                                            "method": "POST",
+                                            "url": part_url,
+                                            "headers": part_headers,
+                                            "body": chunk.data,
+                                        },
+                                        timeout=part_timeout,
+                                    )
+                                else:
+                                    part_resp = self._dispatch_raw_request(
+                                        method="POST",
+                                        url=part_url,
+                                        headers=part_headers,
+                                        body=chunk.data,
+                                        timeout_sec=part_timeout,
+                                    )
+                                if part_resp.status_code not in (408, 429, 500, 502, 503, 504):
+                                    break
+                                had_retry = True
+                            except Exception as exc:
+                                last_exc = exc
+                                had_retry = True
+                                if attempt == slice_retry_count - 1:
+                                    raise
+                            if attempt < slice_retry_count - 1:
+                                time.sleep((0.6 * (2 ** attempt)) + random.uniform(0.1, 0.45))
+                        elapsed = max(0.001, time.perf_counter() - t_start)
+                        if part_resp is None:
+                            raise RuntimeError(f"TOS chunk {chunk.part_number} failed: {last_exc}")
+                        return chunk, f"{chunk.part_number}:{chunk.crc32_hex}", part_resp, elapsed, had_retry
+
+                    if not use_dynamic_slices and not has_next_node:
+                        slices = self.sdk.video_uploader.slice_video_bytes(video_bytes, slice_size=eff_slice_size)
+                        part_urls = [
+                            build_tos_transfer_url(
+                                base_tos_url,
+                                upload_mode=eff_upload_mode,
+                                upload_id=upload_id,
+                                part_number=c.part_number,
+                                offset=c.offset,
+                                size=len(c.data),
+                            )
+                            for c in slices
+                        ]
+                        part_sigs = self._sign_tos_gorgon_headers(part_urls, is_web_space=is_web_space)
+                        max_tos_workers = min(_resolve_tos_slice_workers(len(slices)), max_par_cfg)
+                        if can_parallel_slices and active_transport is not None and max_tos_workers > 1:
+                            worker_local = threading.local()
+                            progress_lock = threading.Lock()
+
+                            def _run_fixed_worker(idx_chunk: tuple[int, VideoSliceChunk]) -> tuple[VideoSliceChunk, str, ApiResponse, float, bool]:
+                                idx, c = idx_chunk
+                                wt = getattr(worker_local, "transport", None)
+                                if wt is None:
+                                    wt = active_transport.clone_for_worker(
+                                        min_timeout=upload_timeout_for(len(c.data), base_timeout=base_slice_timeout)
+                                    )
+                                    worker_local.transport = wt
+                                return _upload_one_part(c, part_urls[idx], part_sigs[idx], wt)
+
+                            with ThreadPoolExecutor(max_workers=max_tos_workers) as slice_pool:
+                                futures = [slice_pool.submit(_run_fixed_worker, (i, chunk)) for i, chunk in enumerate(slices)]
+                                for fut in futures:
+                                    chunk, token, part_resp, _, _ = fut.result()
+                                    part_json = part_resp.json_data if isinstance(part_resp.json_data, dict) else {}
+                                    part_code = part_json.get("code")
+                                    if part_resp.status_code not in (200, 201, 204, 206) or (
+                                        part_code is not None and int(part_code) != 2000
+                                    ):
+                                        for pending_fut in futures:
+                                            pending_fut.cancel()
+                                        return VideoUploadResult(
+                                            success=False,
+                                            video_id=vid,
+                                            creation_id=creation_id,
+                                            upload_host=upload_host,
+                                            tos_key=store_uri,
+                                            slice_count=len(slices),
+                                            total_bytes=total_bytes,
+                                            video_width=width,
+                                            video_height=height,
+                                            video_duration_ms=duration_ms,
+                                            stages_completed=stages_completed,
+                                            error_message=f"Stage 3b TOS slice {chunk.part_number} rejected: HTTP {part_resp.status_code} ({part_json})",
+                                            duration_sec=_elapsed_sec(),
+                                            raw_publish_response=part_json,
+                                        )
+                                    part_tokens_by_num[chunk.part_number] = token
+                                    with progress_lock:
+                                        uploaded_bytes += len(chunk.data)
+                                        cur_bytes = uploaded_bytes
+                                    pct = 25.0 + (50.0 * (cur_bytes / max(1, total_bytes)))
+                                    self._emit_progress(
+                                        progress_callback,
+                                        stage_index=3,
+                                        stage_name="transfer_tos_slices",
+                                        percent=pct,
+                                        bytes_uploaded=cur_bytes,
+                                        total_bytes=total_bytes,
+                                        video_id=vid,
+                                        message=f"Transferred slice {chunk.part_number}/{len(slices)} ({cur_bytes}/{total_bytes} bytes)",
+                                    )
+                        else:
+                            for i, chunk in enumerate(slices):
+                                chunk, token, part_resp, _, _ = _upload_one_part(chunk, part_urls[i], part_sigs[i])
+                                part_json = part_resp.json_data if isinstance(part_resp.json_data, dict) else {}
+                                part_code = part_json.get("code")
+                                if part_resp.status_code not in (200, 201, 204, 206) or (
+                                    part_code is not None and int(part_code) != 2000
+                                ):
+                                    return VideoUploadResult(
+                                        success=False,
+                                        video_id=vid,
+                                        creation_id=creation_id,
+                                        upload_host=upload_host,
+                                        tos_key=store_uri,
+                                        slice_count=len(slices),
+                                        total_bytes=total_bytes,
+                                        video_width=width,
+                                        video_height=height,
+                                        video_duration_ms=duration_ms,
+                                        stages_completed=stages_completed,
+                                        error_message=f"Stage 3b TOS slice {chunk.part_number} rejected: HTTP {part_resp.status_code} ({part_json})",
+                                        duration_sec=_elapsed_sec(),
+                                        raw_publish_response=part_json,
+                                    )
+                                part_tokens_by_num[chunk.part_number] = token
+                                uploaded_bytes += len(chunk.data)
+                                pct = 25.0 + (50.0 * (uploaded_bytes / max(1, total_bytes)))
+                                self._emit_progress(
+                                    progress_callback,
+                                    stage_index=3,
+                                    stage_name="transfer_tos_slices",
+                                    percent=pct,
+                                    bytes_uploaded=uploaded_bytes,
+                                    total_bytes=total_bytes,
+                                    video_id=vid,
+                                    message=f"Transferred slice {chunk.part_number}/{len(slices)} ({uploaded_bytes}/{total_bytes} bytes)",
+                                )
+                        break
+
+                    planner = VodDynamicSlicePlanner(dyn_cfg, total_bytes=total_bytes) if use_dynamic_slices else None
+                    cursor = 0
+                    next_part_num = 1
+                    failover_to_next_node = False
+                    worker_local = threading.local()
+                    max_pool_workers = min(_resolve_tos_slice_workers(3), max_par_cfg) if can_parallel_slices else 1
+                    slice_pool = (
+                        ThreadPoolExecutor(max_workers=max_pool_workers)
+                        if (can_parallel_slices and active_transport is not None and max_pool_workers > 1)
+                        else None
+                    )
+                    try:
+                        while cursor < total_bytes:
+                            cur_unit = planner.current_slice_size if planner is not None else eff_slice_size
+                            if cursor == 0:
+                                wave_width = 1
+                            elif slice_pool is not None:
+                                rem_est = max(1, (total_bytes - cursor + cur_unit - 1) // cur_unit)
+                                wave_width = min(_resolve_tos_slice_workers(rem_est), max_par_cfg)
+                            else:
+                                wave_width = 1
+
+                            wave_chunks: list[VideoSliceChunk] = []
+                            for _ in range(wave_width):
+                                if cursor >= total_bytes:
+                                    break
+                                chunk_len = min(total_bytes - cursor, cur_unit)
+                                part_bytes = video_bytes[cursor : cursor + chunk_len]
+                                wave_chunks.append(
+                                    VideoSliceChunk(
+                                        part_number=next_part_num,
+                                        offset=cursor,
+                                        data=part_bytes,
+                                        crc32_hex=self.sdk.video_uploader.calculate_slice_crc32(part_bytes),
+                                    )
+                                )
+                                cursor += chunk_len
+                                next_part_num += 1
+
+                            wave_urls = [
+                                build_tos_transfer_url(
+                                    base_tos_url,
+                                    upload_mode=eff_upload_mode,
+                                    upload_id=upload_id,
+                                    part_number=c.part_number,
+                                    offset=c.offset,
+                                    size=len(c.data),
+                                )
+                                for c in wave_chunks
+                            ]
+                            wave_sigs = self._sign_tos_gorgon_headers(wave_urls, is_web_space=is_web_space)
+
+                            try:
+                                if slice_pool is not None and len(wave_chunks) > 1 and active_transport is not None:
+                                    def _run_dyn_worker(idx_c: tuple[int, VideoSliceChunk]) -> tuple[VideoSliceChunk, str, ApiResponse, float, bool]:
+                                        idx, c = idx_c
+                                        wt = getattr(worker_local, "transport", None)
+                                        if wt is None:
+                                            wt = active_transport.clone_for_worker(
+                                                min_timeout=upload_timeout_for(4_194_304, base_timeout=base_slice_timeout)
+                                            )
+                                            worker_local.transport = wt
+                                        return _upload_one_part(c, wave_urls[idx], wave_sigs[idx], wt)
+
+                                    futs = [slice_pool.submit(_run_dyn_worker, (i, c)) for i, c in enumerate(wave_chunks)]
+                                    wave_results = [f.result() for f in futs]
+                                else:
+                                    wave_results = [
+                                        _upload_one_part(c, wave_urls[i], wave_sigs[i]) for i, c in enumerate(wave_chunks)
+                                    ]
+                            except Exception as wave_exc:
+                                if uploaded_bytes == 0 and has_next_node:
+                                    import logging as _logging
+
+                                    _logging.getLogger(__name__).warning(
+                                        "TOS primary TCP node %s failed on slice 1 (%s); failing over to backup TCP node",
+                                        upload_host,
+                                        type(wave_exc).__name__,
+                                    )
+                                    failover_to_next_node = True
+                                    break
+                                raise
+
+                            rejected_resp: tuple[VideoSliceChunk, ApiResponse, dict[str, Any]] | None = None
+                            for chunk, token, part_resp, elapsed_s, had_retry in wave_results:
+                                part_json = part_resp.json_data if isinstance(part_resp.json_data, dict) else {}
+                                part_code = part_json.get("code")
+                                if part_resp.status_code not in (200, 201, 204, 206) or (
+                                    part_code is not None and int(part_code) != 2000
+                                ):
+                                    rejected_resp = (chunk, part_resp, part_json)
+                                    break
+                                slices.append(chunk)
+                                part_tokens_by_num[chunk.part_number] = token
+                                uploaded_bytes += len(chunk.data)
+                                if planner is not None:
+                                    planner.record_transfer(
+                                        bytes_sent=len(chunk.data),
+                                        elapsed_sec=elapsed_s,
+                                        had_retry=had_retry,
+                                    )
+                                pct = 25.0 + (50.0 * (uploaded_bytes / max(1, total_bytes)))
+                                self._emit_progress(
+                                    progress_callback,
+                                    stage_index=3,
+                                    stage_name="transfer_tos_slices",
+                                    percent=pct,
+                                    bytes_uploaded=uploaded_bytes,
+                                    total_bytes=total_bytes,
+                                    video_id=vid,
+                                    message=f"Transferred slice {chunk.part_number} ({len(chunk.data)} bytes, {uploaded_bytes}/{total_bytes})",
+                                )
+
+                            if rejected_resp is not None:
+                                bad_chunk, bad_resp, bad_json = rejected_resp
+                                if uploaded_bytes == 0 and has_next_node and bad_resp.status_code in (408, 429, 500, 502, 503, 504):
+                                    import logging as _logging
+
+                                    _logging.getLogger(__name__).warning(
+                                        "TOS primary TCP node %s HTTP %s on slice 1; failing over to backup TCP node",
+                                        upload_host,
+                                        bad_resp.status_code,
+                                    )
+                                    failover_to_next_node = True
+                                    break
+                                return VideoUploadResult(
+                                    success=False,
+                                    video_id=vid,
+                                    creation_id=creation_id,
+                                    upload_host=upload_host,
+                                    tos_key=store_uri,
+                                    slice_count=max(1, len(slices) + len(wave_chunks)),
+                                    total_bytes=total_bytes,
+                                    video_width=width,
+                                    video_height=height,
+                                    video_duration_ms=duration_ms,
+                                    stages_completed=stages_completed,
+                                    error_message=f"Stage 3b TOS slice {bad_chunk.part_number} rejected: HTTP {bad_resp.status_code} ({bad_json})",
+                                    duration_sec=_elapsed_sec(),
+                                    raw_publish_response=bad_json,
+                                )
+                    finally:
+                        if slice_pool is not None:
+                            slice_pool.shutdown(wait=True)
+
+                    if failover_to_next_node:
+                        continue
+                    break
+
+                base_tos_url = f"https://{upload_host}/upload/v1/{store_uri}"
                 part_tokens = [part_tokens_by_num[c.part_number] for c in slices]
                 part_info_str = ",".join(part_tokens)
 
                 if try_batch_finish and upload_id:
-                    batch_id = uuid.uuid4().hex
-                    bf_url = f"{base_tos_url}?uploadmode=part&batchid={batch_id}&phase=batch_finish&uploadid={upload_id}"
+                    batch_id = str(uuid.uuid4())
+                    bf_url = build_tos_batch_finish_url(
+                        base_tos_url,
+                        upload_mode=eff_upload_mode,
+                        batch_id=batch_id,
+                        upload_id=upload_id,
+                    )
                     bf_sig = self._sign_tos_gorgon_headers([bf_url], is_web_space=False)[0]
                     hw_codec = VideoPublishHardwareCodecEnricher.select_hardware_video_codec(self.sdk.profile)
                     mm_json = build_multi_media_data(
@@ -9849,7 +10133,11 @@ class TikTokVideoUploadOrchestrator:
                         )
 
                 if not batch_finish_committed:
-                    fin_url = f"{base_tos_url}?uploadmode=part&phase=finish&uploadid={upload_id}"
+                    fin_url = build_tos_finish_url(
+                        base_tos_url,
+                        upload_mode=eff_upload_mode,
+                        upload_id=upload_id,
+                    )
                     fin_sig = self._sign_tos_gorgon_headers([fin_url], is_web_space=is_web_space)[0]
                     fin_headers: dict[str, str] = self._mobile_vod_headers(
                         {
