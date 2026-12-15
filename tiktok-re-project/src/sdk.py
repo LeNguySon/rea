@@ -375,7 +375,10 @@ def _attach_rotated_mobile_session_fields(
     always_include_keys: bool = False,
 ) -> dict[str, Any]:
     snap = sdk.collected_keys_snapshot()
-    merged_cookies = {**sdk.client.export_cookies(), **sdk.cookie_jar.export_dict()}
+    client_cookies = sdk.client.export_cookies() if hasattr(sdk, "client") and hasattr(sdk.client, "export_cookies") else {}
+    jar = getattr(sdk, "cookie_jar", None)
+    jar_cookies = jar.export_dict() if jar is not None and hasattr(jar, "export_dict") else {}
+    merged_cookies = {**client_cookies, **jar_cookies}
     clean_cookies = _strip_web_only_cookies(merged_cookies)
     cookie_header = "; ".join(f"{k}={v}" for k, v in clean_cookies.items() if k and v)
     sid = str(clean_cookies.get("sessionid") or clean_cookies.get("sessionid_ss") or "")
@@ -535,6 +538,7 @@ class TikTokSDK:
         self._bd_kmsv = ""
         self._aweme_detail_cache: dict[str, dict[str, Any]] = {}
         self._user_unique_id_cache: dict[str, str] = {}
+        self._last_seen_aweme_id: str = ""
         self.packet_pipeline = PolymorphicPacketPipeline(include_defaults=True)
         self.video_uploader = TikTokVideoUploadEngine(aid=self.client.aid)
         self.creator_suite = TikTokCreatorMonetizationSuite()
@@ -783,6 +787,15 @@ class TikTokSDK:
         if lanusk and lanusv:
             self._bd_client_key = lanusk
             self._bd_kmsv = lanusv
+
+        feed_items = data.get("aweme_list") or inner.get("aweme_list")
+        if isinstance(feed_items, list):
+            for entry in reversed(feed_items):
+                if isinstance(entry, dict):
+                    raw_aweme_id = str(entry.get("aweme_id") or "").strip()
+                    if raw_aweme_id.isdigit() and len(raw_aweme_id) >= 10:
+                        self._last_seen_aweme_id = raw_aweme_id
+                        break
             harvested["x_bd_client_key"] = lanusk
             harvested["x_bd_kmsv"] = lanusv
 
@@ -1782,11 +1795,16 @@ class TikTokSDK:
         watch_duration_sec: float = 4.2,
     ) -> ApiResponse:
         """Synthesize and dispatch AppLog browsing precondition (`launch` -> `feed_show` -> `video_play` -> `slide_slip` -> `terminate`)."""
+        eff_aweme_id = str(aweme_id or "").strip()
+        if eff_aweme_id == "7290123456789012345" and self._last_seen_aweme_id:
+            eff_aweme_id = self._last_seen_aweme_id
+        elif eff_aweme_id != "7290123456789012345" and eff_aweme_id.isdigit() and len(eff_aweme_id) >= 10:
+            self._last_seen_aweme_id = eff_aweme_id
         persisted = self.store.get(self.device_id) if (self.store and self.device_id) else None
         launches = persisted.launch_times if persisted else (15 if self.profile.user_period == 1 else 1)
         is_first = 0 if (self.profile.user_period == 1 or launches > 1) else 1
         events = self.applog_precondition.build_browsing_chain(
-            aweme_id=aweme_id,
+            aweme_id=eff_aweme_id,
             watch_duration_sec=watch_duration_sec,
             sensor_snapshot=self.sensor.to_dict(),
             is_first_time=is_first,
@@ -2350,7 +2368,7 @@ class TikTokSDK:
         allow_duet: bool = True,
         allow_stitch: bool = True,
         allow_react: bool = True,
-        cover_tsp: float = 0.5,
+        cover_tsp: float = 0.0,
         music_id: str = "",
         aigc_label_type: int = 0,
         schedule_time: int = 0,
@@ -3687,7 +3705,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_upload.add_argument("--no-duet", dest="allow_duet", action="store_false", help="Disable duet")
     p_upload.add_argument("--allow-stitch", dest="allow_stitch", action="store_true", default=True, help="Allow stitch (default)")
     p_upload.add_argument("--no-stitch", dest="allow_stitch", action="store_false", help="Disable stitch")
-    p_upload.add_argument("--cover-tsp", type=float, default=0.5, help="Cover frame timestamp in seconds")
+    p_upload.add_argument("--cover-tsp", type=float, default=0.0, help="Cover frame timestamp in seconds")
     p_upload.add_argument("--aigc-label", type=int, default=0, help="AIGC disclosure label type (0=none)")
     p_upload.add_argument("--studio-web", action="store_true", help="Publish via TikTok Studio Web /tiktok/web/project/post/v1/")
     p_upload.add_argument("--binary-only", action="store_true", help="Execute Stages 1-4 (STS2 -> ApplyUploadInner -> TOS -> CommitUploadInner) without feed publish")
@@ -4661,7 +4679,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 allow_comment=bool(getattr(args, "allow_comment", True)),
                 allow_duet=bool(getattr(args, "allow_duet", True)),
                 allow_stitch=bool(getattr(args, "allow_stitch", True)),
-                cover_tsp=float(getattr(args, "cover_tsp", 0.5)),
+                cover_tsp=float(getattr(args, "cover_tsp", 0.0)),
                 aigc_label_type=int(getattr(args, "aigc_label", 0)),
                 schedule_time=args.schedule_time,
                 sanitize_container=False,

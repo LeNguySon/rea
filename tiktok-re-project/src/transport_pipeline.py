@@ -361,7 +361,12 @@ class CommonParamTimestampEnricher:
     def enrich(self, ctx: MutablePacketContext) -> None:
         region = str(getattr(ctx.profile, "region", "US") or "US").upper()
         ts_ms = str(ctx.anchor.epoch_ms)
-        if ctx.method.upper() == "POST" and ctx.json_body is None and ctx.form_body is not None:
+        if (
+            ctx.method.upper() == "POST"
+            and ctx.json_body is None
+            and ctx.form_body is not None
+            and not (ctx.normalized_path == "/aweme/v1/upload/authkey" and not ctx.form_body)
+        ):
             ctx.form_body.setdefault("priority_region", region)
             ctx.form_body.setdefault("send_request_timestamp", ts_ms)
         else:
@@ -922,12 +927,10 @@ class VideoPublishHardwareCodecEnricher:
             ctx.form_body.setdefault("video_bitrate", "4500000")
             ctx.form_body.setdefault("video_codec", hw_codec)
             ctx.form_body.setdefault("audio_codec", "c2.android.aac.encoder")
-            ctx.form_body.setdefault("is_hard_code", "1")
+            ctx.form_body.setdefault("is_hard_code", "0")
             ctx.form_body.setdefault("device_score", dev_score)
-            ctx.form_body.setdefault("shoot_way", "direct_shoot")
+            ctx.form_body.setdefault("shoot_way", "upload")
             ctx.form_body.setdefault("source_type", "1")
-        elif ctx.normalized_path == "/aweme/v1/upload/authkey" and ctx.form_body is not None:
-            ctx.form_body.setdefault("device_score", dev_score)
 
 
 class DirectMessageFrontierTokenEnricher:
@@ -3399,7 +3402,7 @@ class NetworkPacketAuditEngine:
             and "current_network_quality_info=" in live_req["url"]
             and live_req["headers"].get("tt-ticket-guard-enabled") == "true"
             and "video_codec=c2." in create_body_str
-            and "is_hard_code=1" in create_body_str
+            and "is_hard_code=0" in create_body_str
             and "device_score=" in create_body_str
             and bool(dm_req["headers"].get("x-tt-dm-token"))
             and "search_channel=tiktok_video" in search_body_str

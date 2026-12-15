@@ -73,6 +73,14 @@ class UploadHardeningGuardsTest(unittest.TestCase):
                         },
                     },
                 )
+            if name == "user_profile_self":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/user/profile/self/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "user": {"uid": "123"}},
+                )
             raise AssertionError(f"unexpected catalog call {name}")
 
         sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
@@ -118,8 +126,8 @@ class UploadHardeningGuardsTest(unittest.TestCase):
             dry_run=False,
         )
         self.assertTrue(res.success, res.error_message)
-        self.assertEqual(len(called), 1)
-        self.assertTrue(called[0][1])
+        self.assertEqual(len(called), 2)
+        self.assertTrue(all(enc for _, enc in called))
         self.assertTrue(res.in_reviewing)
         self.assertTrue(all(ua for ua in vod_uas))
 
@@ -432,6 +440,14 @@ class UploadHardeningGuardsTest(unittest.TestCase):
                     headers={},
                     body=b"{}",
                     json_data={"status_code": 0, "aweme": {"aweme_id": "7715441304599037777"}},
+                )
+            if name == "user_profile_self":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/user/profile/self/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "user": {"uid": "123"}},
                 )
             raise AssertionError(f"unexpected catalog call {name}")
 

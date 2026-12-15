@@ -74,9 +74,15 @@ from .api_catalog import (
 from .cookie_bridge import TikTokCookieBridgeNormalizer
 from .device_store import DEFAULT_DB_PATH, DeviceStore
 from .protocols import ApiResponse
-from .signer import DEFAULT_WEB_UA, TikTokWebSigner, TikTokWebSignResult
+from .remote_mobile_signer import REMOTE_MOBILE_SIGNER, is_cloud_mobile_signing_enabled, redact_lease_tokens
+from .signer import DEFAULT_WEB_UA, TikTokWebSigner, TikTokWebSignResult, sign_request
 from .transport_pipeline import VideoPublishHardwareCodecEnricher
 from .ttencrypt import FrontierBinaryFrame
+from .vod_batch_finish import (
+    build_batch_finish_payload,
+    build_multi_media_data,
+    parse_batch_finish_response,
+)
 
 if TYPE_CHECKING:
     from .sdk import TikTokSDK
@@ -8329,13 +8335,16 @@ class VideoUploadTask:
     allow_duet: bool = True
     allow_stitch: bool = True
     allow_react: bool = True
-    cover_tsp: float = 0.5
+    cover_tsp: float = 0.0
     music_id: str = ""
     schedule_time: int = 0
     sanitize_container: bool = False
     reencode_audio: bool = False
     unique_dna: bool = False
     post_commit_dwell_range: tuple[float, float] = (2.5, 5.0)
+    post_publish_dwell_range: tuple[float, float] = (0.8, 1.8)
+    use_batch_finish: bool = True
+    emit_post_publish_stage6: bool = True
     use_studio_web_publish: bool = False
     run_content_precheck: bool = False
     emit_applog_precondition: bool = True
@@ -8534,6 +8543,7 @@ class TikTokVideoUploadOrchestrator:
             safe_cover_uri = ""
         probed_bitrate = int(meta.get("bitrate") or 0)
         probed_fps = int(round(float(meta.get("fps") or 0)))
+        from_gid = str(getattr(self.sdk, "_last_seen_aweme_id", "") or "").strip()
         return ExtendedPublishVideoSpec(
             video_id=video_id,
             caption=full_text,
@@ -8546,6 +8556,7 @@ class TikTokVideoUploadOrchestrator:
             allow_react=task.allow_react,
             shoot_way="upload",
             creation_id=creation_id or task.creation_id or str(uuid.uuid4()),
+            from_group_id=from_gid,
             music_id=task.music_id,
             is_original_sound=not bool(task.music_id),
             aigc_label_type=task.aigc_label_type,
@@ -8810,6 +8821,73 @@ class TikTokVideoUploadOrchestrator:
             merged.setdefault("x-tt-trace-id", f"00-{uuid.uuid4().hex}-{uuid.uuid4().hex[:16]}-01")
         return merged
 
+    def _sign_tos_gorgon_headers(
+        self,
+        urls: list[str],
+        *,
+        is_web_space: bool,
+    ) -> list[dict[str, str]]:
+        if is_web_space or not urls:
+            return [{} for _ in urls]
+        did = str(getattr(self.sdk, "device_id", "") or "")
+        iid = str(getattr(self.sdk, "install_id", "") or "")
+        aid = int(getattr(self.sdk.client, "aid", 1233) or 1233)
+        now_ts = int(time.time())
+        dev_prof = self.sdk.profile.to_unidbg_device_profile(device_id=did, install_id=iid) if hasattr(self.sdk.profile, "to_unidbg_device_profile") else None
+
+        def _pick_gorgon(raw_hdrs: dict[str, str]) -> dict[str, str]:
+            out: dict[str, str] = {}
+            xg = str(raw_hdrs.get("x-gorgon") or raw_hdrs.get("X-Gorgon") or "").strip()
+            xk = str(raw_hdrs.get("x-khronos") or raw_hdrs.get("X-Khronos") or "").strip()
+            if xg:
+                out["X-Gorgon"] = xg
+            if xk:
+                out["X-Khronos"] = xk
+            return out
+
+        try:
+            if len(urls) > 1 and is_cloud_mobile_signing_enabled():
+                batch_items: list[dict[str, Any]] = []
+                for idx, u in enumerate(urls):
+                    from urllib.parse import urlparse as _urlparse
+
+                    batch_items.append(
+                        {
+                            "mode": "fast",
+                            "url": u,
+                            "params": _urlparse(u).query,
+                            "cookie": "",
+                            "device_id": did,
+                            "iid": iid,
+                            "data": "",
+                            "aid": aid,
+                            "timestamp": now_ts + (idx // 20),
+                            **({"device_profile": dev_prof} if dev_prof is not None else {}),
+                        }
+                    )
+                signed_list = REMOTE_MOBILE_SIGNER.sign_batch(batch_items, timeout=15.0)
+                return [_pick_gorgon(item) for item in signed_list]
+            out_list: list[dict[str, str]] = []
+            for u in urls:
+                sig = sign_request(
+                    u,
+                    cookies="",
+                    device_id=did,
+                    iid=iid,
+                    aid=aid,
+                    khronos=now_ts,
+                    use_unidbg=False,
+                    fallback_python=bool(getattr(self.sdk, "fallback_python", True)),
+                    device_profile=dev_prof,
+                )
+                out_list.append(_pick_gorgon(sig))
+            return out_list
+        except Exception as exc:
+            import logging as _logging
+
+            _logging.getLogger(__name__).warning("TOS fast-sign warning (non-fatal): %s", redact_lease_tokens(str(exc)))
+            return [{} for _ in urls]
+
     def _dispatch_raw_request(
         self,
         *,
@@ -8919,6 +8997,7 @@ class TikTokVideoUploadOrchestrator:
             return ""
         crc_hex = self.sdk.video_uploader.calculate_slice_crc32(poster_bytes)
         tos_url = f"https://{info['upload_host']}/upload/v1/{info['store_uri']}"
+        poster_sig = self._sign_tos_gorgon_headers([tos_url], is_web_space=is_web_space)[0]
         tos_resp = self._dispatch_tos_with_retry(
             method="POST",
             url=tos_url,
@@ -8929,6 +9008,7 @@ class TikTokVideoUploadOrchestrator:
                     "Content-Type": "application/octet-stream",
                     "X-Upload-Content-CRC32": crc_hex,
                     "Cookie": "",
+                    **poster_sig,
                 },
                 file_type="image",
                 space_name=sts2_auth.space_name,
@@ -8986,6 +9066,13 @@ class TikTokVideoUploadOrchestrator:
 
     @staticmethod
     def _sleep_post_commit(dwell_range: tuple[float, float]) -> None:
+        lo, hi = dwell_range
+        if hi <= 0.0:
+            return
+        time.sleep(random.uniform(max(0.0, lo), max(lo, hi)))
+
+    @staticmethod
+    def _sleep_post_publish(dwell_range: tuple[float, float]) -> None:
         lo, hi = dwell_range
         if hi <= 0.0:
             return
@@ -9176,7 +9263,7 @@ class TikTokVideoUploadOrchestrator:
                 if "video_token_v5" in web_auth_json or "video_config" in web_auth_json:
                     used_studio_auth = True
             else:
-                auth_resp = self.sdk.call_catalog("upload_authkey")
+                auth_resp = self.sdk.call_catalog("upload_authkey", payload={})
                 auth_json = auth_resp.json_data if isinstance(auth_resp.json_data, dict) else {}
             if "video_config" not in auth_json and "video_token_v5" not in auth_json and not auth_json.get("access_key_id"):
                 err_msg = str(auth_json.get("status_msg") or auth_json.get("message") or f"HTTP {auth_resp.status_code}")
@@ -9274,7 +9361,7 @@ class TikTokVideoUploadOrchestrator:
                     candidate_vod_hosts.append(auth_resp_host)
             apply_resp = None
             apply_json: dict[str, Any] = {}
-            vod_info: dict[str, str] = {}
+            vod_info: dict[str, Any] = {}
             for cand_host in candidate_vod_hosts:
                 apply_req = self.sdk.video_uploader.build_vod_top_v1_request(
                     method="GET",
@@ -9301,12 +9388,19 @@ class TikTokVideoUploadOrchestrator:
                 if vod_info.get("vid") and vod_info.get("upload_host") and vod_info.get("store_uri") and vod_info.get("session_key"):
                     vod_host = cand_host
                     break
-            vid = vod_info.get("vid", "")
-            upload_host = vod_info.get("upload_host", "")
-            session_key = vod_info.get("session_key", "")
-            store_uri = vod_info.get("store_uri", "")
-            store_auth = vod_info.get("auth", "")
-            upload_id = vod_info.get("upload_id", "")
+            vid = str(vod_info.get("vid", ""))
+            upload_host = str(vod_info.get("upload_host", ""))
+            session_key = str(vod_info.get("session_key", ""))
+            store_uri = str(vod_info.get("store_uri", ""))
+            store_auth = str(vod_info.get("auth", ""))
+            upload_id = str(vod_info.get("upload_id", ""))
+            upload_mode = str(vod_info.get("upload_mode", ""))
+            sdk_param = vod_info.get("sdk_param") if isinstance(vod_info.get("sdk_param"), dict) else {}
+            raw_merge_req = sdk_param.get("merge_request")
+            try:
+                sdk_merge_request = int(raw_merge_req) if raw_merge_req is not None else None
+            except (TypeError, ValueError):
+                sdk_merge_request = None
 
             if not vid or not upload_host or not store_uri or not session_key:
                 meta_err = (
@@ -9379,9 +9473,17 @@ class TikTokVideoUploadOrchestrator:
             slices = self.sdk.video_uploader.slice_video_bytes(video_bytes, slice_size=eff_slice_size)
             base_tos_url = f"https://{upload_host}/upload/v1/{store_uri}"
             tos_t0 = time.perf_counter()
+            try_batch_finish = bool(task.use_batch_finish and not is_web_space and sdk_merge_request != 0)
+            use_multipart_path = len(slices) > 1 or (
+                try_batch_finish and (bool(upload_id) or upload_mode == "part" or sdk_merge_request == 1)
+            )
+            batch_finish_committed = False
+            commit_json: dict[str, Any] = {}
+            committed: dict[str, Any] = {}
 
-            if len(slices) == 1:
+            if not use_multipart_path:
                 chunk0 = slices[0]
+                direct_sig = self._sign_tos_gorgon_headers([base_tos_url], is_web_space=is_web_space)[0]
                 direct_headers: dict[str, str] = self._mobile_vod_headers(
                     {
                         "Host": upload_host,
@@ -9389,6 +9491,7 @@ class TikTokVideoUploadOrchestrator:
                         "X-Upload-Content-CRC32": chunk0.crc32_hex,
                         "Content-Type": "application/octet-stream",
                         "Cookie": "",
+                        **direct_sig,
                     },
                     file_type="video",
                     space_name=sts2_auth.space_name,
@@ -9432,11 +9535,14 @@ class TikTokVideoUploadOrchestrator:
                 )
             else:
                 if not upload_id:
+                    init_url = f"{base_tos_url}?uploadmode=part&phase=init"
+                    init_sig = self._sign_tos_gorgon_headers([init_url], is_web_space=is_web_space)[0]
                     init_headers: dict[str, str] = self._mobile_vod_headers(
                         {
                             "Host": upload_host,
                             "Authorization": store_auth,
                             "Cookie": "",
+                            **init_sig,
                         },
                         file_type="video",
                         space_name=sts2_auth.space_name,
@@ -9445,7 +9551,7 @@ class TikTokVideoUploadOrchestrator:
                     )
                     init_resp = self._dispatch_tos_with_retry(
                         method="POST",
-                        url=f"{base_tos_url}?uploadmode=part&phase=init",
+                        url=init_url,
                         headers=init_headers,
                         timeout_sec=30.0,
                     )
@@ -9478,6 +9584,13 @@ class TikTokVideoUploadOrchestrator:
 
                 import threading
 
+                part_urls = [
+                    f"{base_tos_url}?uploadid={upload_id}&part_number={c.part_number}&phase=transfer&part_offset={c.offset}"
+                    for c in slices
+                ]
+                part_gorgon_sigs = self._sign_tos_gorgon_headers(part_urls, is_web_space=is_web_space)
+                part_sig_by_num = {c.part_number: part_gorgon_sigs[i] for i, c in enumerate(slices)}
+
                 uploaded_bytes = 0
                 part_tokens_by_num: dict[int, str] = {}
                 active_transport = getattr(self.sdk.client, "transport", None)
@@ -9500,6 +9613,7 @@ class TikTokVideoUploadOrchestrator:
                             "Content-Type": "application/octet-stream",
                             "X-Upload-Content-CRC32": chunk.crc32_hex,
                             "Cookie": "",
+                            **part_sig_by_num.get(chunk.part_number, {}),
                         },
                         file_type="video",
                         space_name=sts2_auth.space_name,
@@ -9636,32 +9750,179 @@ class TikTokVideoUploadOrchestrator:
                         )
 
                 part_tokens = [part_tokens_by_num[c.part_number] for c in slices]
+                part_info_str = ",".join(part_tokens)
 
-                fin_headers: dict[str, str] = self._mobile_vod_headers(
-                    {
-                        "Host": upload_host,
-                        "Authorization": store_auth,
-                        "Content-Type": "text/plain;charset=UTF-8",
-                        "Cookie": "",
-                    },
+                if try_batch_finish and upload_id:
+                    batch_id = uuid.uuid4().hex
+                    bf_url = f"{base_tos_url}?uploadmode=part&batchid={batch_id}&phase=batch_finish&uploadid={upload_id}"
+                    bf_sig = self._sign_tos_gorgon_headers([bf_url], is_web_space=False)[0]
+                    hw_codec = VideoPublishHardwareCodecEnricher.select_hardware_video_codec(self.sdk.profile)
+                    mm_json = build_multi_media_data(
+                        profile=self.sdk.profile,
+                        video_meta={**meta, "width": width, "height": height, "duration_ms": duration_ms},
+                        creation_id=creation_id,
+                        vid=vid,
+                        total_bytes=total_bytes,
+                        from_group_id=str(getattr(self.sdk, "_last_seen_aweme_id", "") or ""),
+                        shoot_way="upload",
+                        hw_codec=hw_codec,
+                        user_id=str(getattr(self.sdk, "user_id", "") or ""),
+                        device_id=str(getattr(self.sdk, "device_id", "") or ""),
+                        aid=int(getattr(self.sdk.client, "aid", 1233) or 1233),
+                    )
+                    bf_body_dict = build_batch_finish_payload(
+                        vid=vid,
+                        store_uri=store_uri,
+                        upload_id=upload_id,
+                        part_info=part_info_str,
+                        session_key=session_key,
+                        multi_media_data_json=mm_json,
+                        snapshot_time=float(task.cover_tsp),
+                    )
+                    bf_body_bytes = json.dumps(bf_body_dict, separators=(",", ":")).encode("utf-8")
+                    bf_headers = self._mobile_vod_headers(
+                        {
+                            "Host": upload_host,
+                            "Authorization": store_auth,
+                            "Content-Type": "application/json; charset=utf-8",
+                            "X-Upload-With-PostUpload": "1",
+                            "Cookie": "",
+                            **bf_sig,
+                        },
+                        file_type="video",
+                        space_name=sts2_auth.space_name,
+                        is_tos_upload=True,
+                        is_web_space=False,
+                    )
+                    try:
+                        bf_resp = self._dispatch_tos_with_retry(
+                            method="POST",
+                            url=bf_url,
+                            headers=bf_headers,
+                            body=bf_body_bytes,
+                            timeout_sec=30.0,
+                        )
+                        bf_json = bf_resp.json_data if isinstance(bf_resp.json_data, dict) else {}
+                        parsed_bf = (
+                            parse_batch_finish_response(bf_json, fallback_vid=vid)
+                            if bf_resp.status_code == 200
+                            else None
+                        )
+                        if parsed_bf is not None:
+                            batch_finish_committed = True
+                            commit_json = bf_json
+                            committed = parsed_bf
+                        else:
+                            import logging as _logging
+
+                            _bf_data = bf_json.get("data") if isinstance(bf_json.get("data"), dict) else {}
+                            _bf_msg = redact_lease_tokens(str(bf_json.get("message") or bf_json.get("msg") or ""))
+                            _logging.getLogger(__name__).warning(
+                                "Stage 3c TOS batch_finish fallback (http=%s code=%s msg=%s keys=%s); using phase=finish + CommitUploadInner",
+                                bf_resp.status_code,
+                                bf_json.get("code"),
+                                _bf_msg,
+                                sorted(_bf_data.keys()) if _bf_data else sorted(bf_json.keys()),
+                            )
+                    except Exception as bf_exc:
+                        import logging as _logging
+
+                        _logging.getLogger(__name__).warning(
+                            "Stage 3c TOS batch_finish error (%s); falling back to phase=finish + CommitUploadInner",
+                            redact_lease_tokens(str(bf_exc)),
+                        )
+
+                if not batch_finish_committed:
+                    fin_url = f"{base_tos_url}?uploadmode=part&phase=finish&uploadid={upload_id}"
+                    fin_sig = self._sign_tos_gorgon_headers([fin_url], is_web_space=is_web_space)[0]
+                    fin_headers: dict[str, str] = self._mobile_vod_headers(
+                        {
+                            "Host": upload_host,
+                            "Authorization": store_auth,
+                            "Content-Type": "text/plain;charset=UTF-8",
+                            "Cookie": "",
+                            **fin_sig,
+                        },
+                        file_type="video",
+                        space_name=sts2_auth.space_name,
+                        is_tos_upload=True,
+                        is_web_space=is_web_space,
+                    )
+                    fin_body = part_info_str.encode("utf-8")
+                    fin_resp = self._dispatch_tos_with_retry(
+                        method="POST",
+                        url=fin_url,
+                        headers=fin_headers,
+                        body=fin_body,
+                        timeout_sec=30.0,
+                    )
+                    fin_json = fin_resp.json_data if isinstance(fin_resp.json_data, dict) else {}
+                    fin_code = fin_json.get("code")
+                    if fin_resp.status_code not in (200, 201, 204, 206) or (
+                        fin_code is not None and int(fin_code) != 2000
+                    ):
+                        return VideoUploadResult(
+                            success=False,
+                            video_id=vid,
+                            creation_id=creation_id,
+                            upload_host=upload_host,
+                            tos_key=store_uri,
+                            slice_count=len(slices),
+                            total_bytes=total_bytes,
+                            video_width=width,
+                            video_height=height,
+                            video_duration_ms=duration_ms,
+                            stages_completed=stages_completed,
+                            error_message=f"Stage 3c TOS finish rejected: HTTP {fin_resp.status_code} ({fin_json})",
+                            raw_publish_response=fin_json,
+                        )
+
+            stages_completed.append("transfer_tos_slices")
+            tos_upload_dur = max(0.01, round(time.perf_counter() - tos_t0, 2))
+
+            # --- LIVE STAGE 4: VOD `CommitUploadInner` (skipped if `batch_finish` already returned `video_meta`) ---
+            if batch_finish_committed:
+                stages_completed.append("batch_finish_commit")
+            else:
+                commit_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                commit_body = json.dumps(
+                    {"SessionKey": session_key, "Functions": [{"Name": "GetMeta"}]},
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                commit_req = self.sdk.video_uploader.build_vod_top_v1_request(
+                    method="POST",
+                    action="CommitUploadInner",
+                    auth=sts2_auth,
+                    extra_params={"SpaceName": sts2_auth.space_name},
+                    body=commit_body,
+                    host=vod_host,
+                    date_iso=commit_ts,
+                )
+                commit_headers = self._mobile_vod_headers(
+                    {**dict(commit_req["headers"]), "Cookie": ""},
                     file_type="video",
                     space_name=sts2_auth.space_name,
-                    is_tos_upload=True,
                     is_web_space=is_web_space,
                 )
-                fin_body = ",".join(part_tokens).encode("utf-8")
-                fin_resp = self._dispatch_tos_with_retry(
+                commit_resp = self._dispatch_raw_request(
                     method="POST",
-                    url=f"{base_tos_url}?uploadmode=part&phase=finish&uploadid={upload_id}",
-                    headers=fin_headers,
-                    body=fin_body,
+                    url=commit_req["url"],
+                    headers=commit_headers,
+                    body=commit_body,
                     timeout_sec=30.0,
                 )
-                fin_json = fin_resp.json_data if isinstance(fin_resp.json_data, dict) else {}
-                fin_code = fin_json.get("code")
-                if fin_resp.status_code not in (200, 201, 204, 206) or (
-                    fin_code is not None and int(fin_code) != 2000
-                ):
+                commit_json = commit_resp.json_data if isinstance(commit_resp.json_data, dict) else {}
+                commit_err = (
+                    (commit_json.get("ResponseMetadata") or {}).get("Error")
+                    if isinstance(commit_json.get("ResponseMetadata"), dict)
+                    else None
+                )
+                if commit_resp.status_code != 200 or (isinstance(commit_err, dict) and (commit_err.get("Code") or commit_err.get("CodeN"))):
+                    err_str = (
+                        commit_err.get("Message")
+                        if isinstance(commit_err, dict) and commit_err.get("Message")
+                        else f"HTTP {commit_resp.status_code}"
+                    )
                     return VideoUploadResult(
                         success=False,
                         video_id=vid,
@@ -9674,70 +9935,12 @@ class TikTokVideoUploadOrchestrator:
                         video_height=height,
                         video_duration_ms=duration_ms,
                         stages_completed=stages_completed,
-                        error_message=f"Stage 3c TOS finish rejected: HTTP {fin_resp.status_code} ({fin_json})",
-                        raw_publish_response=fin_json,
+                        error_message=f"Stage 4 CommitUploadInner failed: {err_str}",
+                        raw_publish_response=commit_json,
                     )
 
-            stages_completed.append("transfer_tos_slices")
-            tos_upload_dur = max(0.01, round(time.perf_counter() - tos_t0, 2))
+                committed = self.sdk.video_uploader.parse_commit_upload_inner_response(commit_json, fallback_vid=vid)
 
-            # --- LIVE STAGE 4: VOD `CommitUploadInner` (`/top/v1?Action=CommitUploadInner`) ---
-            commit_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            commit_body = json.dumps(
-                {"SessionKey": session_key, "Functions": [{"Name": "GetMeta"}]},
-                separators=(",", ":"),
-            ).encode("utf-8")
-            commit_req = self.sdk.video_uploader.build_vod_top_v1_request(
-                method="POST",
-                action="CommitUploadInner",
-                auth=sts2_auth,
-                extra_params={"SpaceName": sts2_auth.space_name},
-                body=commit_body,
-                host=vod_host,
-                date_iso=commit_ts,
-            )
-            commit_headers = self._mobile_vod_headers(
-                {**dict(commit_req["headers"]), "Cookie": ""},
-                file_type="video",
-                space_name=sts2_auth.space_name,
-                is_web_space=is_web_space,
-            )
-            commit_resp = self._dispatch_raw_request(
-                method="POST",
-                url=commit_req["url"],
-                headers=commit_headers,
-                body=commit_body,
-                timeout_sec=30.0,
-            )
-            commit_json = commit_resp.json_data if isinstance(commit_resp.json_data, dict) else {}
-            commit_err = (
-                (commit_json.get("ResponseMetadata") or {}).get("Error")
-                if isinstance(commit_json.get("ResponseMetadata"), dict)
-                else None
-            )
-            if commit_resp.status_code != 200 or (isinstance(commit_err, dict) and (commit_err.get("Code") or commit_err.get("CodeN"))):
-                err_str = (
-                    commit_err.get("Message")
-                    if isinstance(commit_err, dict) and commit_err.get("Message")
-                    else f"HTTP {commit_resp.status_code}"
-                )
-                return VideoUploadResult(
-                    success=False,
-                    video_id=vid,
-                    creation_id=creation_id,
-                    upload_host=upload_host,
-                    tos_key=store_uri,
-                    slice_count=len(slices),
-                    total_bytes=total_bytes,
-                    video_width=width,
-                    video_height=height,
-                    video_duration_ms=duration_ms,
-                    stages_completed=stages_completed,
-                    error_message=f"Stage 4 CommitUploadInner failed: {err_str}",
-                    raw_publish_response=commit_json,
-                )
-
-            committed = self.sdk.video_uploader.parse_commit_upload_inner_response(commit_json, fallback_vid=vid)
             final_vid = committed["video_id"] or vid
             raw_cover_uri = str(committed["video_cover_uri"] or "").strip()
             cover_uri = "" if (raw_cover_uri == store_uri or re.search(r"-(?:v|ve|vod)-", raw_cover_uri.split("/")[0])) else raw_cover_uri
@@ -9779,7 +9982,10 @@ class TikTokVideoUploadOrchestrator:
                     raw_publish_response=commit_json,
                 )
 
-            if not cover_uri and task.upload_poster:
+            if batch_finish_committed:
+                if not cover_uri:
+                    cover_uri = "null"
+            elif not cover_uri and task.upload_poster:
                 from pathlib import Path as _Path
 
                 active_file = (
@@ -9866,6 +10072,7 @@ class TikTokVideoUploadOrchestrator:
                         hw_codec=spec.video_codec,
                         device_score=dev_score,
                         upload_elapsed_ms=int((time.perf_counter() - upload_flow_t0) * 1000),
+                        shoot_way=spec.shoot_way,
                     )
                     self.sdk.send_app_log(events, encrypt=True)
                 except Exception as applog_exc:
@@ -9944,6 +10151,33 @@ class TikTokVideoUploadOrchestrator:
                     telemetry.get("share_url") or f"https://www.tiktok.com/@tiktok/video/{aweme_id}"
                 )
                 stages_completed.append("publish_to_feed")
+                if not use_web_post and task.emit_post_publish_stage6:
+                    self._sleep_post_publish(task.post_publish_dwell_range)
+                    stage6_ok = True
+                    try:
+                        self.sdk.call_catalog("user_profile_self")
+                    except Exception as prof_exc:
+                        stage6_ok = False
+                        import logging as _logging
+
+                        _logging.getLogger(__name__).warning("Stage 6 user_profile_self warning: %s", redact_lease_tokens(str(prof_exc)))
+                    try:
+                        finish_events = self.sdk.applog_precondition.build_video_publish_finish_events(
+                            aweme_id=aweme_id,
+                            creation_id=creation_id,
+                            video_id=final_vid,
+                            duration_ms=duration_ms,
+                            privacy=int(spec.privacy),
+                            shoot_way=spec.shoot_way,
+                        )
+                        self.sdk.send_app_log(finish_events, encrypt=True)
+                    except Exception as app_exc:
+                        stage6_ok = False
+                        import logging as _logging
+
+                        _logging.getLogger(__name__).warning("Stage 6 app_log warning: %s", redact_lease_tokens(str(app_exc)))
+                    if stage6_ok:
+                        stages_completed.append("post_publish_sync")
                 self._emit_progress(
                     progress_callback,
                     stage_index=5,

@@ -991,7 +991,7 @@ class DeviceTrustSystemTests(unittest.TestCase):
         pub_body = pub_req["body"].decode("utf-8")
         self.assertIn("video_publish_codec", pub_req["applied_enrichers"])
         self.assertIn("video_codec=c2.", pub_body)
-        self.assertIn("is_hard_code=1", pub_body)
+        self.assertIn("is_hard_code=0", pub_body)
 
         dm_send = sdk.prepare_catalog_request("im_send_message", payload={"conversation_id": "0:1:100:200", "text": "xin chao"})
         self.assertIn("dm_frontier_token", dm_send["applied_enrichers"])

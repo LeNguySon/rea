@@ -359,7 +359,7 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
             video_fps=30,
         )
         form = TikTokVideoUploadEngine.build_create_aweme_form_payload(spec)
-        self.assertEqual(form.get("is_hard_code"), "1")
+        self.assertEqual(form.get("is_hard_code"), "0")
         self.assertEqual(form.get("file_fps"), "30")
         self.assertEqual(form.get("is_long_video"), "0")
         self.assertNotIn("is_hardcode", form)
@@ -370,7 +370,7 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
         self.assertNotIn("content-encoding", pub_req["headers"])
         self.assertNotEqual(pub_req["body"][:2], b"\x1f\x8b")
         pub_body = pub_req["body"].decode("utf-8")
-        self.assertIn("is_hard_code=1", pub_body)
+        self.assertIn("is_hard_code=0", pub_body)
         self.assertNotIn("is_hardcode=", pub_body)
 
         auth_req = sdk.prepare_catalog_request("upload_authkey", payload={})

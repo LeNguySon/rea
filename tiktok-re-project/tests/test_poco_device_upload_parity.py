@@ -434,6 +434,66 @@ class TestPocoDeviceUploadParity(unittest.TestCase):
         self.assertIs(payload["is_ambiguous"], False)
         self.assertEqual(payload["error_code"], 5)
 
+    def test_upload_authkey_sends_empty_body_and_poco_create_aweme_organic_context(self) -> None:
+        from src.api_catalog import AppLogPreconditionBuilder
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        sdk = TikTokSDK(fallback_python=True)
+        auth_req = sdk.prepare_catalog_request("upload_authkey", payload={})
+        self.assertEqual(auth_req["body"], b"")
+        self.assertIn("application/x-www-form-urlencoded", str(auth_req["headers"].get("content-type", "")))
+
+        ai_req = sdk.prepare_catalog_request("upload_authkey", payload={"purpose": "AI"})
+        self.assertIn(b"purpose=AI", ai_req["body"])
+
+        sdk._harvest_response_security_keys(
+            ApiResponse(
+                status_code=200,
+                url="https://api16-normal-no1a.tiktokv.eu/aweme/v2/feed/",
+                headers={},
+                body=b"{}",
+                json_data={"status_code": 0, "aweme_list": [{"aweme_id": "7412345678901234567"}]},
+            )
+        )
+        self.assertEqual(sdk._last_seen_aweme_id, "7412345678901234567")
+
+        orch = sdk.video_upload_orchestrator
+        task = VideoUploadTask(video_path="clip.mp4", caption="poco #fyp", privacy=VideoPrivacy.PRIVATE)
+        self.assertEqual(task.cover_tsp, 0.0)
+        spec = orch.build_extended_publish_spec(task, video_id="v26044poco")
+        self.assertEqual(spec.cover_tsp, 0.0)
+        self.assertEqual(spec.shoot_way, "upload")
+        self.assertEqual(spec.from_group_id, "7412345678901234567")
+
+        form = TikTokVideoUploadEngine.build_create_aweme_form_payload(spec)
+        self.assertEqual(form["cover_tsp"], "0.0")
+        self.assertEqual(form["is_hard_code"], "0")
+        self.assertGreaterEqual(int(form["shoot_publish_duration"]), 18_000)
+        self.assertEqual(form["from_group_id"], "7412345678901234567")
+        attr = json.loads(form["publish_attribution_params"])
+        self.assertEqual(attr["last_play_gid"], "7412345678901234567")
+        self.assertEqual(attr["lastpage_play_gid"], "7412345678901234567")
+        tev = json.loads(form["tracking_events"])
+        self.assertEqual(tev["last_group_id"], "7412345678901234567")
+
+        chain = AppLogPreconditionBuilder().build_video_publish_chain(video_id="v26044poco", creation_id="cid-1")
+        self.assertEqual(chain[0]["params"]["shoot_way"], "upload")
+        self.assertEqual(chain[2]["params"]["cover_tsp"], 0.0)
+
+    def test_send_browsing_precondition_ignores_synthetic_placeholder_aweme_id(self) -> None:
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        sdk = TikTokSDK(fallback_python=True)
+        sdk.send_app_log = lambda *a, **kw: ApiResponse(status_code=200, url="https://log", headers={}, body=b"{}", json_data={})  # type: ignore[method-assign]
+
+        sdk.send_browsing_precondition()
+        self.assertEqual(sdk._last_seen_aweme_id, "")
+
+        sdk.send_browsing_precondition(aweme_id="7712345678901234567")
+        self.assertEqual(sdk._last_seen_aweme_id, "7712345678901234567")
+
 
 if __name__ == "__main__":
     unittest.main()

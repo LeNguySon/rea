@@ -38,6 +38,7 @@ a = Analysis(
         'src.ttencrypt',
         'src.device_register',
         'src.feature_suites',
+        'src.vod_batch_finish',
         'src.transport_pipeline',
         'src.cookie_bridge',
         'hotmail_otp_sdk',

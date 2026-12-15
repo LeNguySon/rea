@@ -753,7 +753,7 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("following_list", "interaction", "GET", Endpoints.FOLLOWING_LIST, "api", None, False, False, False, 2, default_params={"max_time": "0", "count": "20"}, dex_sources=("classes15.dex", "classes18.dex"), description="List accounts followed by a user"),
 
         # --- 5. Video Upload, Image/Contact Upload & Publishing ---
-        ApiEndpointSpec("upload_authkey", "upload", "POST", Endpoints.UPLOAD_AUTHKEY, "api", _FORM_CT, False, True, True, 3, default_payload={"upload_type": "video", "action_type": "upload"}, dex_sources=("classes.dex", "classes10.dex", "classes15.dex"), description="Negotiate STS2 credentials for TOS video upload"),
+        ApiEndpointSpec("upload_authkey", "upload", "POST", Endpoints.UPLOAD_AUTHKEY, "api", _FORM_CT, False, True, True, 3, default_payload={}, dex_sources=("classes.dex", "classes10.dex", "classes15.dex"), description="Negotiate STS2 credentials for TOS video upload"),
         ApiEndpointSpec("upload_image", "upload", "POST", Endpoints.UPLOAD_IMAGE, "api", "multipart/form-data", False, True, True, 2, dex_sources=("classes6.dex",), description="Upload avatar or photo image asset"),
         ApiEndpointSpec("commit_user", "profile", "POST", Endpoints.USER_COMMIT, "api", _FORM_CT, False, True, True, 2, default_payload={"page_from": "0"}, dex_sources=("classes12.dex", "classes15.dex"), description="Commit mobile profile updates (nickname, signature, avatar_uri)"),
         ApiEndpointSpec("upload_contacts", "upload", "POST", Endpoints.UPLOAD_CONTACTS, "api", _FORM_CT, False, True, True, 2, dex_sources=("classes12.dex",), description="Sync address book contacts"),
@@ -1621,12 +1621,13 @@ class AppLogPreconditionBuilder:
         video_id: str,
         creation_id: str,
         duration_ms: int = 15000,
-        cover_tsp: float = 0.5,
+        cover_tsp: float = 0.0,
         privacy: int = 0,
         is_hash_tag: int = 1,
         hw_codec: str = "c2.qti.avc.encoder",
         device_score: float = 88.5,
         upload_elapsed_ms: int = 0,
+        shoot_way: str = "upload",
     ) -> list[dict[str, Any]]:
         """Synthesize the 4 organic BDTracker editing & publish events preceding `/aweme/v1/create/aweme/`."""
         now_ms = int(time.time() * 1000)
@@ -1641,7 +1642,7 @@ class AppLogPreconditionBuilder:
                 "event": "enter_video_edit_page",
                 "params": {
                     "creation_id": creation_id,
-                    "shoot_way": "upload",
+                    "shoot_way": str(shoot_way or "upload"),
                     "content_type": "video",
                     "device_score": round(device_score, 1),
                 },
@@ -1682,6 +1683,47 @@ class AppLogPreconditionBuilder:
                     "hw_codec": hw_codec,
                 },
                 "local_time_ms": t_pub,
+                "event_index": self._next_idx(),
+                "session_id": self.session_id,
+            },
+        ]
+
+    def build_video_publish_finish_events(
+        self,
+        *,
+        aweme_id: str,
+        creation_id: str,
+        video_id: str,
+        duration_ms: int = 0,
+        privacy: int = 0,
+        shoot_way: str = "upload",
+    ) -> list[dict[str, Any]]:
+        """Synthesize Stage 6 post-publish AppLog events (`publish_finish` / `video_publish_finish`)."""
+        now_ms = int(time.time() * 1000)
+        eff_way = str(shoot_way or "upload")
+        common = {
+            "aweme_id": str(aweme_id or ""),
+            "group_id": str(aweme_id or ""),
+            "creation_id": str(creation_id or ""),
+            "video_id": str(video_id or ""),
+            "duration_ms": int(duration_ms),
+            "is_success": 1,
+            "privacy": int(privacy),
+            "shoot_way": eff_way,
+            "content_type": "video",
+        }
+        return [
+            {
+                "event": "publish_finish",
+                "params": dict(common),
+                "local_time_ms": max(0, now_ms - random.randint(80, 220)),
+                "event_index": self._next_idx(),
+                "session_id": self.session_id,
+            },
+            {
+                "event": "video_publish_finish",
+                "params": dict(common),
+                "local_time_ms": now_ms,
                 "event_index": self._next_idx(),
                 "session_id": self.session_id,
             },
@@ -1860,14 +1902,15 @@ class ExtendedPublishVideoSpec:
     video_id: str
     caption: str = ""
     video_cover_uri: str = ""
-    cover_tsp: float = 0.5
+    cover_tsp: float = 0.0
     privacy: VideoPrivacy = VideoPrivacy.PUBLIC
     allow_comment: bool = True
     allow_duet: bool = True
     allow_stitch: bool = True
     allow_react: bool = True
-    shoot_way: str = "direct_shoot"
+    shoot_way: str = "upload"
     creation_id: str = ""
+    from_group_id: str = ""
     music_id: str = ""
     is_original_sound: bool = True
     aigc_label_type: int = 0
@@ -2248,11 +2291,22 @@ class TikTokVideoUploadEngine:
         )
 
     @staticmethod
-    def parse_apply_upload_inner_response(response: dict[str, Any]) -> dict[str, str]:
+    def parse_apply_upload_inner_response(response: dict[str, Any]) -> dict[str, Any]:
         """Parse ByteDance VOD `ApplyUploadInner` JSON response (`Result.InnerUploadAddress.UploadNodes[0]`)
-        into normalized `vid`, `upload_host`, `session_key`, `store_uri`, `auth`, and `upload_id`."""
+        into normalized `vid`, `upload_host`, `session_key`, `store_uri`, `auth`, `upload_id`,
+        plus optional `upload_mode` and `sdk_param`."""
+        empty: dict[str, Any] = {
+            "vid": "",
+            "upload_host": "",
+            "session_key": "",
+            "store_uri": "",
+            "auth": "",
+            "upload_id": "",
+            "upload_mode": "",
+            "sdk_param": {},
+        }
         if not isinstance(response, dict):
-            return {"vid": "", "upload_host": "", "session_key": "", "store_uri": "", "auth": "", "upload_id": ""}
+            return empty
         result = response.get("Result") if isinstance(response.get("Result"), dict) else response
         addr = (
             result.get("InnerUploadAddress")
@@ -2263,6 +2317,43 @@ class TikTokVideoUploadEngine:
         node = nodes[0] if (nodes and isinstance(nodes[0], dict)) else {}
         store_infos = node.get("StoreInfos") if isinstance(node.get("StoreInfos"), list) else []
         store0 = store_infos[0] if (store_infos and isinstance(store_infos[0], dict)) else {}
+
+        node_cfg = node.get("NodeConfig") if isinstance(node.get("NodeConfig"), dict) else {}
+        adv_opt = addr.get("AdvanceOption") if isinstance(addr.get("AdvanceOption"), dict) else {}
+        raw_mode = str(node_cfg.get("UploadMode") or adv_opt.get("UploadMode") or "").strip().lower()
+
+        raw_sdk = node.get("SdkParam")
+        sdk_dict: dict[str, Any] = {}
+        if isinstance(raw_sdk, str) and raw_sdk.strip():
+            try:
+                parsed_sdk = json.loads(raw_sdk)
+                if isinstance(parsed_sdk, dict):
+                    sdk_dict = parsed_sdk
+            except Exception:
+                sdk_dict = {}
+        elif isinstance(raw_sdk, dict):
+            sdk_dict = dict(raw_sdk)
+
+        sdk_norm: dict[str, Any] = {}
+        key_aliases = (
+            ("merge_request", ("merge_request", "MergeRequest", "mergeRequest")),
+            ("encryption_mode", ("encryption_mode", "EncryptionMode", "encryptionMode")),
+            ("enable_omit_initupload", ("enable_omit_initupload", "EnableOmitInitupload", "enableOmitInitupload")),
+            ("cover_time", ("cover_time", "CoverTime", "coverTime")),
+            ("low_slice_size", ("low_slice_size", "LowSliceSize", "lowSliceSize")),
+            ("normal_slice_size", ("normal_slice_size", "NormalSliceSize", "normalSliceSize")),
+            ("high_slice_size", ("high_slice_size", "HighSliceSize", "highSliceSize")),
+            ("max_socket_parallelism", ("max_socket_parallelism", "MaxSocketParallelism", "maxSocketParallelism")),
+        )
+        for src in (adv_opt, node_cfg, sdk_dict):
+            if not isinstance(src, dict):
+                continue
+            for norm_k, aliases in key_aliases:
+                for alias in aliases:
+                    if alias in src and src[alias] is not None:
+                        sdk_norm[norm_k] = src[alias]
+                        break
+
         return {
             "vid": str(node.get("Vid") or result.get("Vid") or ""),
             "upload_host": str(node.get("UploadHost") or ""),
@@ -2270,6 +2361,8 @@ class TikTokVideoUploadEngine:
             "store_uri": str(store0.get("StoreUri") or ""),
             "auth": str(store0.get("Auth") or ""),
             "upload_id": str(store0.get("UploadID") or ""),
+            "upload_mode": raw_mode,
+            "sdk_param": sdk_norm,
         }
 
     @staticmethod
@@ -2557,7 +2650,10 @@ class TikTokVideoUploadEngine:
         c2pa_val = spec.c2pa_manifest if (spec.c2pa_manifest and spec.c2pa_manifest != "{}") else c2pa_default
         bitrate_kbps = max(1, int(spec.video_bitrate) // 1000) if int(spec.video_bitrate) > 10000 else max(1, int(spec.video_bitrate))
         markup_text, text_extra_spans = TikTokVideoUploadEngine.build_caption_markup_and_text_extra(spec.caption)
-        shoot_pub_ms = int(max(8500, round(max(float(spec.upload_dur_sec), 0.0) * 1000.0) + 8500))
+        shoot_pub_ms = int(
+            max(18_000, round(max(float(spec.upload_dur_sec), 0.0) * 1000.0) + random.randint(15_000, 65_000))
+        )
+        from_gid = str(spec.from_group_id or "").strip()
         out: dict[str, str] = {
             "video_id": spec.video_id,
             "material_id": spec.video_id,
@@ -2611,7 +2707,7 @@ class TikTokVideoUploadEngine:
             "is_long_video": "1" if dur_ms >= 60000 else "0",
             "is_tiktok_story": "0",
             "is_sub_only_video": "0",
-            "is_hard_code": "1",
+            "is_hard_code": "0",
             "content_reuse_permission": "1",
             "audio_codec": spec.audio_codec,
             "is_hash_tag": str(spec.is_hash_tag),
@@ -2688,14 +2784,16 @@ class TikTokVideoUploadEngine:
             "cm_preview_info": "null",
             "shoot_publish_duration": str(shoot_pub_ms),
             "tracking_events": json.dumps(
-                {"content_source": "upload", "prop_selected_from": "", "last_group_id": "", "from_item_id": "-1", "follow_up_last_item_id": ""},
+                {"content_source": "upload", "prop_selected_from": "", "last_group_id": from_gid, "from_item_id": "-1", "follow_up_last_item_id": ""},
                 separators=(",", ":"),
             ),
             "publish_attribution_params": json.dumps(
-                {"last_play_gid": "", "lastpage_play_gid": "", "lastpage_name": "homepage_hot"},
+                {"last_play_gid": from_gid, "lastpage_play_gid": from_gid, "lastpage_name": "homepage_hot"},
                 separators=(",", ":"),
             ),
         }
+        if from_gid:
+            out["from_group_id"] = from_gid
         if spec.video_codec:
             out["video_codec"] = spec.video_codec
         if spec.video_cover_uri:
