@@ -289,6 +289,57 @@ class TestPocoDeviceUploadParity(unittest.TestCase):
         neg_apply_url = str(next(c for c in neg_calls if "ApplyUploadInner" in str(c["url"]))["url"])
         self.assertNotIn("uid=", neg_apply_url)
 
+    def test_live_mobile_upload_rejects_server_schedule_before_stage1(self) -> None:
+        from src.sdk import TikTokSDK
+
+        sdk = TikTokSDK(fallback_python=True)
+        catalog_calls: list[str] = []
+        raw_calls: list[str] = []
+
+        def fail_catalog(name: str, **kwargs: object) -> object:
+            catalog_calls.append(name)
+            raise AssertionError(f"call_catalog({name}) must not run when live MobileFeed has schedule_time")
+
+        def fail_raw(*, method: str, url: str, headers: dict[str, str], body: bytes = b"", timeout_sec: float = 30.0) -> object:
+            raw_calls.append(url)
+            raise AssertionError(f"_dispatch_raw_request({url}) must not run")
+
+        sdk.call_catalog = fail_catalog  # type: ignore[method-assign]
+        orch = sdk.video_upload_orchestrator
+        orch._dispatch_raw_request = fail_raw  # type: ignore[method-assign]
+        orch._dispatch_tos_with_retry = fail_raw  # type: ignore[method-assign]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            clip = Path(tmpdir) / "sched.mp4"
+            clip.write_bytes(_minimal_mp4_bytes(2048))
+            res = sdk.upload_video(
+                video_path=str(clip),
+                caption="sched #test",
+                privacy=VideoPrivacy.PUBLIC,
+                schedule_time=1797299400,
+                use_studio_web_publish=False,
+                dry_run=False,
+            )
+            dry_res = sdk.upload_video(
+                video_path=str(clip),
+                caption="sched dry #test",
+                privacy=VideoPrivacy.PUBLIC,
+                schedule_time=1797299400,
+                use_studio_web_publish=False,
+                dry_run=True,
+            )
+
+        self.assertFalse(res.success)
+        self.assertTrue(res.is_scheduled)
+        self.assertFalse(res.is_ambiguous)
+        self.assertEqual(res.error_code, 5)
+        self.assertEqual(res.stages_completed, [])
+        self.assertIn("schedule_time", res.error_message)
+        self.assertEqual(catalog_calls, [])
+        self.assertEqual(raw_calls, [])
+        self.assertTrue(dry_res.success)
+        self.assertTrue(dry_res.is_scheduled)
+
 
 if __name__ == "__main__":
     unittest.main()

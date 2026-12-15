@@ -9136,6 +9136,21 @@ class TikTokVideoUploadOrchestrator:
                     raw_publish_response={"dry_run_plan_keys": sorted(plan.keys())},
                 )
 
+            if task.schedule_time > 0 and not task.use_studio_web_publish:
+                return VideoUploadResult(
+                    success=False,
+                    creation_id=creation_id,
+                    is_scheduled=True,
+                    is_ambiguous=False,
+                    stages_completed=stages_completed,
+                    error_code=5,
+                    error_message=(
+                        "Mobile API /aweme/v1/create/aweme/ does not support server-side schedule_time "
+                        "(status_code=5); use TikTok Studio (Orbita 139 ApiBrowserCookie/BrowserDom) "
+                        "or local-app scheduling."
+                    ),
+                )
+
             # Overlap local Stage 0 (FFmpeg remux + MP4 probe + disk read) behind Stage 1/2 network RTTs.
             from dataclasses import replace as _dc_replace
 
