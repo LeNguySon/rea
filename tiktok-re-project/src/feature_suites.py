@@ -9091,6 +9091,11 @@ class TikTokVideoUploadOrchestrator:
         from concurrent.futures import Future, ThreadPoolExecutor
         from datetime import datetime, timezone
 
+        upload_flow_t0 = time.perf_counter()
+
+        def _elapsed_sec() -> float:
+            return round(max(time.perf_counter() - upload_flow_t0, 0.001), 3)
+
         eff_dry_run = bool(dry_run or getattr(task, "dry_run", False))
         creation_id = task.creation_id or str(uuid.uuid4())
         sanitized: SanitizedVideoResult | None = None
@@ -9192,6 +9197,7 @@ class TikTokVideoUploadOrchestrator:
                         video_height=height,
                         video_duration_ms=duration_ms,
                         stages_completed=stages_completed,
+                        duration_sec=_elapsed_sec(),
                         raw_publish_response={"dry_run_plan_keys": sorted(plan.keys())},
                     )
                 self._emit_progress(
@@ -9220,6 +9226,7 @@ class TikTokVideoUploadOrchestrator:
                     video_duration_ms=duration_ms,
                     is_scheduled=task.schedule_time > 0,
                     stages_completed=stages_completed,
+                    duration_sec=_elapsed_sec(),
                     raw_publish_response={"dry_run_plan_keys": sorted(plan.keys())},
                 )
 
@@ -9231,6 +9238,7 @@ class TikTokVideoUploadOrchestrator:
                     is_ambiguous=False,
                     stages_completed=stages_completed,
                     error_code=5,
+                    duration_sec=_elapsed_sec(),
                     error_message=(
                         "Mobile API /aweme/v1/create/aweme/ does not support server-side schedule_time "
                         "(status_code=5); use TikTok Studio (Orbita 139 ApiBrowserCookie/BrowserDom) "
@@ -9241,7 +9249,6 @@ class TikTokVideoUploadOrchestrator:
             # Overlap local Stage 0 (FFmpeg remux + MP4 probe + disk read) behind Stage 1/2 network RTTs.
             from dataclasses import replace as _dc_replace
 
-            upload_flow_t0 = time.perf_counter()
             eff_task = task if task.android_version else _dc_replace(task, android_version=self._resolve_android_version())
             media_executor = ThreadPoolExecutor(max_workers=1)
             media_future = media_executor.submit(
@@ -9281,6 +9288,7 @@ class TikTokVideoUploadOrchestrator:
                     captcha_required=is_cap,
                     rate_limited=is_rl,
                     session_expired=is_exp,
+                    duration_sec=_elapsed_sec(),
                     raw_publish_response=auth_json,
                 )
 
@@ -9422,6 +9430,7 @@ class TikTokVideoUploadOrchestrator:
                     video_duration_ms=duration_ms,
                     stages_completed=stages_completed,
                     error_message=f"Stage 2 ApplyUploadInner failed: {err_detail}",
+                    duration_sec=_elapsed_sec(),
                     raw_publish_response=apply_json,
                 )
 
@@ -9474,9 +9483,7 @@ class TikTokVideoUploadOrchestrator:
             base_tos_url = f"https://{upload_host}/upload/v1/{store_uri}"
             tos_t0 = time.perf_counter()
             try_batch_finish = bool(task.use_batch_finish and not is_web_space and sdk_merge_request != 0)
-            use_multipart_path = len(slices) > 1 or (
-                try_batch_finish and (bool(upload_id) or upload_mode == "part" or sdk_merge_request == 1)
-            )
+            use_multipart_path = len(slices) > 1
             batch_finish_committed = False
             commit_json: dict[str, Any] = {}
             committed: dict[str, Any] = {}
@@ -9521,6 +9528,7 @@ class TikTokVideoUploadOrchestrator:
                         video_duration_ms=duration_ms,
                         stages_completed=stages_completed,
                         error_message=f"Stage 3 TOS direct upload failed: HTTP {tos_resp.status_code} ({tos_json})",
+                        duration_sec=_elapsed_sec(),
                         raw_publish_response=tos_json,
                     )
                 self._emit_progress(
@@ -9579,6 +9587,7 @@ class TikTokVideoUploadOrchestrator:
                             video_duration_ms=duration_ms,
                             stages_completed=stages_completed,
                             error_message=f"Stage 3a TOS multipart init returned no uploadid: {init_json}",
+                            duration_sec=_elapsed_sec(),
                             raw_publish_response=init_json,
                         )
 
@@ -9695,6 +9704,7 @@ class TikTokVideoUploadOrchestrator:
                                     video_duration_ms=duration_ms,
                                     stages_completed=stages_completed,
                                     error_message=f"Stage 3b TOS slice {chunk.part_number} rejected: HTTP {part_resp.status_code} ({part_json})",
+                                    duration_sec=_elapsed_sec(),
                                     raw_publish_response=part_json,
                                 )
                             part_tokens_by_num[chunk.part_number] = token
@@ -9733,6 +9743,7 @@ class TikTokVideoUploadOrchestrator:
                                 video_duration_ms=duration_ms,
                                 stages_completed=stages_completed,
                                 error_message=f"Stage 3b TOS slice {chunk.part_number} rejected: HTTP {part_resp.status_code} ({part_json})",
+                                duration_sec=_elapsed_sec(),
                                 raw_publish_response=part_json,
                             )
                         part_tokens_by_num[chunk.part_number] = token
@@ -9778,17 +9789,22 @@ class TikTokVideoUploadOrchestrator:
                         session_key=session_key,
                         multi_media_data_json=mm_json,
                         snapshot_time=float(task.cover_tsp),
+                        sts2_secret=str(getattr(sts2_auth, "secret_access_key", "") or ""),
+                        sts2_token=str(getattr(sts2_auth, "session_token", "") or ""),
                     )
                     bf_body_bytes = json.dumps(bf_body_dict, separators=(",", ":")).encode("utf-8")
+                    bf_base_hdrs: dict[str, str] = {
+                        "Host": upload_host,
+                        "Authorization": store_auth,
+                        "Content-Type": "application/json; charset=utf-8",
+                        "X-Upload-With-PostUpload": "1",
+                        "Cookie": "",
+                        **bf_sig,
+                    }
+                    if getattr(sts2_auth, "session_token", ""):
+                        bf_base_hdrs["X-Amz-Security-Token"] = str(sts2_auth.session_token)
                     bf_headers = self._mobile_vod_headers(
-                        {
-                            "Host": upload_host,
-                            "Authorization": store_auth,
-                            "Content-Type": "application/json; charset=utf-8",
-                            "X-Upload-With-PostUpload": "1",
-                            "Cookie": "",
-                            **bf_sig,
-                        },
+                        bf_base_hdrs,
                         file_type="video",
                         space_name=sts2_auth.space_name,
                         is_tos_upload=True,
@@ -9874,6 +9890,7 @@ class TikTokVideoUploadOrchestrator:
                             video_duration_ms=duration_ms,
                             stages_completed=stages_completed,
                             error_message=f"Stage 3c TOS finish rejected: HTTP {fin_resp.status_code} ({fin_json})",
+                            duration_sec=_elapsed_sec(),
                             raw_publish_response=fin_json,
                         )
 
@@ -9936,6 +9953,7 @@ class TikTokVideoUploadOrchestrator:
                         video_duration_ms=duration_ms,
                         stages_completed=stages_completed,
                         error_message=f"Stage 4 CommitUploadInner failed: {err_str}",
+                        duration_sec=_elapsed_sec(),
                         raw_publish_response=commit_json,
                     )
 
@@ -9979,6 +9997,7 @@ class TikTokVideoUploadOrchestrator:
                     video_height=height,
                     video_duration_ms=duration_ms,
                     stages_completed=stages_completed,
+                    duration_sec=_elapsed_sec(),
                     raw_publish_response=commit_json,
                 )
 
@@ -10138,6 +10157,7 @@ class TikTokVideoUploadOrchestrator:
                     stages_completed=stages_completed,
                     error_code=err_code,
                     error_message=f"Stage 5 publish transport error (ambiguous): {err_text}",
+                    duration_sec=_elapsed_sec(),
                     raw_publish_response=pub_json,
                 )
 
@@ -10208,6 +10228,7 @@ class TikTokVideoUploadOrchestrator:
                     in_reviewing=bool(telemetry.get("in_reviewing")),
                     moderation_telemetry=dict(telemetry),
                     stages_completed=stages_completed,
+                    duration_sec=_elapsed_sec(),
                     raw_publish_response=pub_json,
                 )
 
@@ -10238,6 +10259,7 @@ class TikTokVideoUploadOrchestrator:
                 captcha_required=is_cap,
                 rate_limited=is_rl,
                 session_expired=is_exp,
+                duration_sec=_elapsed_sec(),
                 raw_publish_response=pub_json,
             )
         finally:

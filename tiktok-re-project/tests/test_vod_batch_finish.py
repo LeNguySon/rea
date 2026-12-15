@@ -114,8 +114,13 @@ class TestVodBatchFinishAndStage6(unittest.TestCase):
             session_key="skey_002",
             multi_media_data_json=mm_json,
             snapshot_time=0.0,
+            sts2_secret="SK_POCO_002",
+            sts2_token="ST_POCO_002",
         )
-        bpi = body["batch_parts_info"]
+        bpi_list = body["batch_parts_info"]
+        self.assertIsInstance(bpi_list, list)
+        self.assertEqual(len(bpi_list), 1)
+        bpi = bpi_list[0]
         self.assertEqual(bpi["encrypt_key"], "")
         self.assertEqual(bpi["encrypt_mode"], 0)
         self.assertEqual(bpi["part_info"], "1:aaaaaaaa,2:bbbbbbbb")
@@ -128,6 +133,8 @@ class TestVodBatchFinishAndStage6(unittest.TestCase):
         self.assertEqual(pup["multi_media_data"], {"v26044poco002": mm_json})
         self.assertEqual(pup["multi_metadata"], {"v26044poco002": ""})
         self.assertEqual(pup["session_key"], "skey_002")
+        self.assertEqual(pup["sts2_secret"], "SK_POCO_002")
+        self.assertEqual(pup["sts2_token"], "ST_POCO_002")
 
         ok_resp = parse_batch_finish_response(
             {
@@ -315,6 +322,7 @@ class TestVodBatchFinishAndStage6(unittest.TestCase):
             root_logger.removeHandler(handler)
 
         self.assertTrue(res.success, res.error_message)
+        self.assertGreater(res.duration_sec, 0.0)
         self.assertEqual(res.video_width, 1080)
         self.assertEqual(res.video_height, 1920)
         self.assertEqual(res.video_duration_ms, 9400)
@@ -330,6 +338,7 @@ class TestVodBatchFinishAndStage6(unittest.TestCase):
         bf_hdrs = bf_calls[0]["headers"]
         assert isinstance(bf_hdrs, dict)
         self.assertEqual(bf_hdrs.get("X-Upload-With-PostUpload"), "1")
+        self.assertEqual(bf_hdrs.get("X-Amz-Security-Token"), "ST_BF")
         self.assertIn("application/json", str(bf_hdrs.get("Content-Type", "")))
         self.assertRegex(str(bf_hdrs.get("User-Agent", "")), r"^BDFileUpload\(\d+\)$")
         self.assertEqual(bf_hdrs.get("X-TT-Vod-File-Type"), "video")
@@ -341,8 +350,12 @@ class TestVodBatchFinishAndStage6(unittest.TestCase):
         self.assertNotIn("X-Ladon", bf_hdrs)
 
         bf_json = json.loads(bytes(bf_calls[0]["body"]).decode("utf-8"))
-        self.assertEqual(bf_json["batch_parts_info"]["encrypt_mode"], 0)
+        self.assertIsInstance(bf_json["batch_parts_info"], list)
+        self.assertEqual(len(bf_json["batch_parts_info"]), 1)
+        self.assertEqual(bf_json["batch_parts_info"][0]["encrypt_mode"], 0)
         self.assertEqual(bf_json["post_upload_param"]["session_key"], "skey_bf_01")
+        self.assertEqual(bf_json["post_upload_param"]["sts2_secret"], "SK_BF")
+        self.assertEqual(bf_json["post_upload_param"]["sts2_token"], "ST_BF")
         self.assertIn("v26044bf_01", bf_json["post_upload_param"]["multi_media_data"])
 
         create_calls = [kw for nm, kw in catalog_calls if nm == "create_aweme"]
@@ -650,6 +663,122 @@ class TestVodBatchFinishAndStage6(unittest.TestCase):
         assert parsed_nested is not None
         self.assertEqual(parsed_nested["video_id"], "v26044nested")
         self.assertEqual(parsed_nested["video_meta"]["Width"], 1080)
+
+    def test_single_slice_video_uses_direct_tos_without_batch_finish_and_populates_duration_sec(self) -> None:
+        sdk = TikTokSDK(fallback_python=True)
+        raw_urls: list[str] = []
+
+        def fake_call_catalog(name: str, **kwargs: object) -> ApiResponse:
+            if name == "upload_authkey":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/upload/authkey/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "video_config": {
+                            "fileHostName": "api16-core-no1a.tiktokv.eu",
+                            "uploadRegion": "DE",
+                            "sliceSize": 524288,
+                            "authorization2": {
+                                "access_key_id": "AK_1S",
+                                "secret_access_key": "SK_1S",
+                                "session_token": "ST_1S",
+                                "space_name": "musical.ly",
+                            },
+                        }
+                    },
+                )
+            if name == "create_aweme":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/create/aweme/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "aweme": {"aweme_id": "7799222333444555666"}},
+                )
+            return ApiResponse(status_code=200, url="https://example.invalid", headers={}, body=b"{}", json_data={"status_code": 0})
+
+        def fake_raw(*, method: str, url: str, headers: dict[str, str], body: bytes = b"", timeout_sec: float = 30.0) -> ApiResponse:
+            raw_urls.append(url)
+            if "ApplyUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "Result": {
+                            "InnerUploadAddress": {
+                                "UploadNodes": [
+                                    {
+                                        "Vid": "v26044oneslice",
+                                        "UploadHost": "tos-no1a-up.tiktokcdn-eu.com",
+                                        "SessionKey": "skey_1s",
+                                        "SdkParam": {"merge_request": 1},
+                                        "StoreInfos": [{"StoreUri": "tos-no1a-v-0037/1s", "Auth": "auth_1s", "UploadID": "upid_1s"}],
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                )
+            if "CommitUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={"Result": {"Results": [{"Vid": "v26044oneslice", "VideoMeta": {"Width": 720, "Height": 1280}}]}},
+                )
+            return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+
+        sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+        orch = sdk.video_upload_orchestrator
+        orch._dispatch_raw_request = fake_raw  # type: ignore[method-assign]
+        orch._dispatch_tos_with_retry = fake_raw  # type: ignore[method-assign]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            clip = Path(tmpdir) / "small.mp4"
+            clip.write_bytes(_mp4_payload(40_000))
+            res = orch.execute_upload(
+                VideoUploadTask(
+                    video_path=str(clip),
+                    caption="small 1 slice",
+                    privacy=VideoPrivacy.PRIVATE,
+                    emit_applog_precondition=False,
+                    upload_poster=False,
+                    post_commit_dwell_range=(0.0, 0.0),
+                    post_publish_dwell_range=(0.0, 0.0),
+                ),
+                dry_run=False,
+            )
+            self.assertTrue(res.success, res.error_message)
+            self.assertEqual(res.slice_count, 1)
+            self.assertGreater(res.duration_sec, 0.0)
+            self.assertFalse(any("phase=batch_finish" in u for u in raw_urls))
+            self.assertFalse(any("phase=init" in u for u in raw_urls))
+            self.assertTrue(any("Action=CommitUploadInner" in u for u in raw_urls))
+
+            dry_res = orch.execute_upload(
+                VideoUploadTask(video_path=str(clip), caption="dry", privacy=VideoPrivacy.PRIVATE),
+                dry_run=True,
+            )
+            self.assertTrue(dry_res.success)
+            self.assertGreater(dry_res.duration_sec, 0.0)
+
+            sdk.call_catalog = lambda *a, **kw: ApiResponse(500, "https://fail", {}, b"{}", {"status_code": 500})  # type: ignore[method-assign]
+            fail_res = orch.execute_upload(
+                VideoUploadTask(
+                    video_path=str(clip),
+                    caption="fail duration",
+                    privacy=VideoPrivacy.PRIVATE,
+                    emit_applog_precondition=False,
+                ),
+                dry_run=False,
+            )
+            self.assertFalse(fail_res.success)
+            self.assertGreater(fail_res.duration_sec, 0.0)
 
 
 if __name__ == "__main__":

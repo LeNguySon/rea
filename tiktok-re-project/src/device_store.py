@@ -111,7 +111,8 @@ class DeviceStore:
                     total_watch_time_sec REAL NOT NULL DEFAULT 0.0,
                     total_video_play_count INTEGER NOT NULL DEFAULT 0,
                     apk_last_update_time INTEGER NOT NULL DEFAULT 0,
-                    user_period INTEGER NOT NULL DEFAULT 0
+                    user_period INTEGER NOT NULL DEFAULT 0,
+                    last_seen_aweme_id TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -176,6 +177,7 @@ class DeviceStore:
                 "total_video_play_count": "INTEGER NOT NULL DEFAULT 0",
                 "apk_last_update_time": "INTEGER NOT NULL DEFAULT 0",
                 "user_period": "INTEGER NOT NULL DEFAULT 0",
+                "last_seen_aweme_id": "TEXT NOT NULL DEFAULT ''",
             }
             for col, typedef in new_cols.items():
                 if col not in existing:
@@ -341,6 +343,7 @@ class DeviceStore:
             total_video_play_count=int((row["total_video_play_count"] if "total_video_play_count" in row_keys else 0) or 0),
             apk_last_update_time=int((row["apk_last_update_time"] if "apk_last_update_time" in row_keys else prof.effective_apk_last_update_time) or prof.effective_apk_last_update_time),
             user_period=int((row["user_period"] if "user_period" in row_keys else prof.user_period) or prof.user_period),
+            last_seen_aweme_id=(row["last_seen_aweme_id"] if "last_seen_aweme_id" in row_keys else "") or "",
         )
 
     def get(self, device_id: str) -> PersistedDevice | None:
@@ -489,6 +492,7 @@ class DeviceStore:
         profile: DeviceProfile | None = None,
         hardware_dna_hash: str | None = None,
         proxy: str | None = None,
+        last_seen_aweme_id: str | None = None,
     ) -> None:
         """Persist collected post-registration security tokens, IDC routing tags, ECDSA key seed, and hardware alignment."""
         sets: list[str] = ["last_used_at = ?"]
@@ -508,6 +512,7 @@ class DeviceStore:
             "ttreq_seq_id": ttreq_seq_id,
             "ttreq_prev_url": ttreq_prev_url,
             "proxy": proxy,
+            "last_seen_aweme_id": last_seen_aweme_id,
         }
         for col, val in mapping.items():
             if val is not None and val != "":

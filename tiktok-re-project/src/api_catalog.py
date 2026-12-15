@@ -1412,7 +1412,7 @@ class AppLogPreconditionBuilder:
 
     def build_browsing_chain(
         self,
-        aweme_id: str = "7290123456789012345",
+        aweme_id: str = "",
         watch_duration_sec: float = 4.2,
         include_launch: bool = True,
         sensor_snapshot: dict[str, Any] | None = None,
@@ -1425,6 +1425,9 @@ class AppLogPreconditionBuilder:
         """Return a sequenced list of `event_v3` dictionaries ready for `sdk.send_app_log()`."""
         now_ms = int(time.time() * 1000)
         events: list[dict[str, Any]] = []
+        eff_aweme_id = str(aweme_id or "").strip()
+        if eff_aweme_id == "7290123456789012345":
+            eff_aweme_id = ""
 
         if include_launch:
             launch_params: dict[str, Any] = {
@@ -1444,32 +1447,33 @@ class AppLogPreconditionBuilder:
                 "session_id": self.session_id,
             })
 
-        t_show = now_ms - int(watch_duration_sec * 1000) - 300
-        events.append({
-            "event": "feed_show",
-            "params": {"aweme_id": aweme_id, "page_type": "homepage_hot"},
-            "local_time_ms": t_show,
-            "event_index": self._next_idx(),
-            "session_id": self.session_id,
-        })
-        events.append({
-            "event": "video_play",
-            "params": {"aweme_id": aweme_id, "enter_from": "homepage_hot"},
-            "local_time_ms": t_show + 120,
-            "event_index": self._next_idx(),
-            "session_id": self.session_id,
-        })
-        events.append({
-            "event": "play_time",
-            "params": {
-                "aweme_id": aweme_id,
-                "duration": round(watch_duration_sec, 2),
-                "is_finish": 1 if watch_duration_sec >= 12.0 else 0,
-            },
-            "local_time_ms": now_ms - 100,
-            "event_index": self._next_idx(),
-            "session_id": self.session_id,
-        })
+        if eff_aweme_id:
+            t_show = now_ms - int(watch_duration_sec * 1000) - 300
+            events.append({
+                "event": "feed_show",
+                "params": {"aweme_id": eff_aweme_id, "page_type": "homepage_hot"},
+                "local_time_ms": t_show,
+                "event_index": self._next_idx(),
+                "session_id": self.session_id,
+            })
+            events.append({
+                "event": "video_play",
+                "params": {"aweme_id": eff_aweme_id, "enter_from": "homepage_hot"},
+                "local_time_ms": t_show + 120,
+                "event_index": self._next_idx(),
+                "session_id": self.session_id,
+            })
+            events.append({
+                "event": "play_time",
+                "params": {
+                    "aweme_id": eff_aweme_id,
+                    "duration": round(watch_duration_sec, 2),
+                    "is_finish": 1 if watch_duration_sec >= 12.0 else 0,
+                },
+                "local_time_ms": now_ms - 100,
+                "event_index": self._next_idx(),
+                "session_id": self.session_id,
+            })
         from .sensor_profile import KinematicTouchSynthesizer
 
         swipe_kin = KinematicTouchSynthesizer.synthesize_swipe(start_time_ms=now_ms - 260)

@@ -121,28 +121,37 @@ def build_batch_finish_payload(
     session_key: str,
     multi_media_data_json: str,
     snapshot_time: float = 0.0,
+    sts2_secret: str = "",
+    sts2_token: str = "",
 ) -> dict[str, Any]:
     """Build JSON body for `POST /upload/v1/{store_uri}?uploadmode=part&batchid=...&phase=batch_finish`."""
+    post_upload_param: dict[str, Any] = {
+        "functions": [
+            {
+                "name": "snapshot",
+                "input": {"snapshot_time": float(snapshot_time)},
+            }
+        ],
+        "multi_media_data": {str(vid): str(multi_media_data_json)},
+        "multi_metadata": {str(vid): ""},
+        "session_key": str(session_key),
+    }
+    if sts2_secret:
+        post_upload_param["sts2_secret"] = str(sts2_secret)
+    if sts2_token:
+        post_upload_param["sts2_token"] = str(sts2_token)
     return {
-        "batch_parts_info": {
-            "encrypt_key": "",
-            "encrypt_mode": 0,
-            "part_info": str(part_info),
-            "storeid": str(store_uri),
-            "uploadid": str(upload_id),
-            "vid": str(vid),
-        },
-        "post_upload_param": {
-            "functions": [
-                {
-                    "name": "snapshot",
-                    "input": {"snapshot_time": float(snapshot_time)},
-                }
-            ],
-            "multi_media_data": {str(vid): str(multi_media_data_json)},
-            "multi_metadata": {str(vid): ""},
-            "session_key": str(session_key),
-        },
+        "batch_parts_info": [
+            {
+                "encrypt_key": "",
+                "encrypt_mode": 0,
+                "part_info": str(part_info),
+                "storeid": str(store_uri),
+                "uploadid": str(upload_id),
+                "vid": str(vid),
+            }
+        ],
+        "post_upload_param": post_upload_param,
     }
 
 

@@ -494,6 +494,92 @@ class TestPocoDeviceUploadParity(unittest.TestCase):
         sdk.send_browsing_precondition(aweme_id="7712345678901234567")
         self.assertEqual(sdk._last_seen_aweme_id, "7712345678901234567")
 
+    def test_harvest_lanusk_on_non_feed_and_omits_empty_on_feed_without_headers(self) -> None:
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        sdk = TikTokSDK(fallback_python=True)
+        non_feed = ApiResponse(
+            status_code=200,
+            url="https://api16-normal-no1a.tiktokv.eu/passport/token/beat/",
+            headers={"x-bd-lanusk": "lanusk_tok_123", "x-bd-lanusv": "1.2"},
+            body=b"{}",
+            json_data={"message": "success"},
+        )
+        harvested_non_feed = sdk._harvest_response_security_keys(non_feed)
+        self.assertEqual(harvested_non_feed.get("x_bd_client_key"), "lanusk_tok_123")
+        self.assertEqual(harvested_non_feed.get("x_bd_kmsv"), "1.2")
+
+        feed_no_hdr = ApiResponse(
+            status_code=200,
+            url="https://api16-normal-no1a.tiktokv.eu/aweme/v2/feed/",
+            headers={},
+            body=b"{}",
+            json_data={"status_code": 0, "aweme_list": [{"aweme_id": "7499000111222333444"}]},
+        )
+        harvested_feed = sdk._harvest_response_security_keys(feed_no_hdr)
+        self.assertEqual(sdk._last_seen_aweme_id, "7499000111222333444")
+        self.assertNotIn("x_bd_client_key", harvested_feed)
+        self.assertNotIn("x_bd_kmsv", harvested_feed)
+
+    def test_last_seen_aweme_id_persists_across_store_sessions_and_cold_offline_skips_placeholder(self) -> None:
+        from src.device_store import DeviceStore
+        from src.device_register import DeviceRegistrationResult, generate_realistic_device
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "devices_shard_10.sqlite"
+            store = DeviceStore(db_path=db_path)
+            profile = generate_realistic_device(region="US")
+            reg = DeviceRegistrationResult(
+                device_id="7799000000000000101",
+                install_id="7799000000000000102",
+                cdid=profile.cdid,
+                openudid=profile.openudid,
+                raw_response={},
+            )
+            store.save(profile, reg)
+
+            sdk_cold = TikTokSDK.from_store(db_path=db_path, device_id=reg.device_id, auto_register=False)
+            sent_cold: list[list[dict[str, object]]] = []
+            sdk_cold.send_app_log = lambda events=None, *, encrypt=True: sent_cold.append(list(events or [])) or ApiResponse(200, "https://log", {}, b"{}", {})  # type: ignore[method-assign]
+            sdk_cold.send_browsing_precondition()
+            self.assertEqual(len(sent_cold), 1)
+            cold_json = json.dumps(sent_cold[0])
+            self.assertNotIn("7290123456789012345", cold_json)
+            self.assertFalse(any(ev.get("event") in ("feed_show", "video_play", "play_time") for ev in sent_cold[0]))
+
+            sdk_cold._harvest_response_security_keys(
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-va.tiktokv.com/aweme/v2/feed/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "aweme_list": [{"aweme_id": "7511223344556677889"}]},
+                )
+            )
+
+            sdk_reopened = TikTokSDK.from_store(db_path=db_path, device_id=reg.device_id, auto_register=False)
+            self.assertEqual(sdk_reopened._last_seen_aweme_id, "7511223344556677889")
+            sent_warm: list[list[dict[str, object]]] = []
+            sdk_reopened.send_app_log = lambda events=None, *, encrypt=True: sent_warm.append(list(events or [])) or ApiResponse(200, "https://log", {}, b"{}", {})  # type: ignore[method-assign]
+            sdk_reopened.send_browsing_precondition()
+            self.assertEqual(len(sent_warm), 1)
+            warm_json = json.dumps(sent_warm[0])
+            self.assertIn("7511223344556677889", warm_json)
+            self.assertNotIn("7290123456789012345", warm_json)
+
+            spec = sdk_reopened.video_upload_orchestrator.build_extended_publish_spec(
+                VideoUploadTask(video_path="clip.mp4", caption="x", privacy=VideoPrivacy.PRIVATE),
+                video_id="v1",
+            )
+            form = TikTokVideoUploadEngine.build_create_aweme_form_payload(spec)
+            self.assertEqual(form["from_group_id"], "7511223344556677889")
+            self.assertEqual(json.loads(form["publish_attribution_params"])["last_play_gid"], "7511223344556677889")
+            self.assertEqual(json.loads(form["publish_attribution_params"])["lastpage_play_gid"], "7511223344556677889")
+            self.assertEqual(json.loads(form["tracking_events"])["last_group_id"], "7511223344556677889")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -538,7 +538,8 @@ class TikTokSDK:
         self._bd_kmsv = ""
         self._aweme_detail_cache: dict[str, dict[str, Any]] = {}
         self._user_unique_id_cache: dict[str, str] = {}
-        self._last_seen_aweme_id: str = ""
+        raw_last_seen = str(persisted_state.last_seen_aweme_id if persisted_state else "").strip()
+        self._last_seen_aweme_id: str = "" if raw_last_seen == "7290123456789012345" else raw_last_seen
         self.packet_pipeline = PolymorphicPacketPipeline(include_defaults=True)
         self.video_uploader = TikTokVideoUploadEngine(aid=self.client.aid)
         self.creator_suite = TikTokCreatorMonetizationSuite()
@@ -787,17 +788,17 @@ class TikTokSDK:
         if lanusk and lanusv:
             self._bd_client_key = lanusk
             self._bd_kmsv = lanusv
+            harvested["x_bd_client_key"] = lanusk
+            harvested["x_bd_kmsv"] = lanusv
 
         feed_items = data.get("aweme_list") or inner.get("aweme_list")
         if isinstance(feed_items, list):
             for entry in reversed(feed_items):
                 if isinstance(entry, dict):
                     raw_aweme_id = str(entry.get("aweme_id") or "").strip()
-                    if raw_aweme_id.isdigit() and len(raw_aweme_id) >= 10:
+                    if raw_aweme_id != "7290123456789012345" and raw_aweme_id.isdigit() and len(raw_aweme_id) >= 10:
                         self._last_seen_aweme_id = raw_aweme_id
                         break
-            harvested["x_bd_client_key"] = lanusk
-            harvested["x_bd_kmsv"] = lanusv
 
         # Newly observed live Passport / Clover no1a security & OIDC flags
         for hdr_key, out_key in (
@@ -844,6 +845,7 @@ class TikTokSDK:
                 ttreq_seq_id=self._ttreq_seq_id,
                 ttreq_prev_url=self._ttreq_prev_url,
                 cookies=clean_mobile_cookies,
+                last_seen_aweme_id=self._last_seen_aweme_id or None,
             )
         return harvested
 
@@ -961,6 +963,11 @@ class TikTokSDK:
             self.bootstrap_initial_trust(dwell_sec=dwell_sec)
             return True
         if send_applog:
+            if not self._last_seen_aweme_id:
+                try:
+                    self.call_catalog("feed", params={"count": "3", "pull_type": "2"})
+                except Exception:
+                    pass
             self.send_browsing_precondition()
         return False
 
@@ -1791,15 +1798,17 @@ class TikTokSDK:
 
     def send_browsing_precondition(
         self,
-        aweme_id: str = "7290123456789012345",
+        aweme_id: str = "",
         watch_duration_sec: float = 4.2,
     ) -> ApiResponse:
         """Synthesize and dispatch AppLog browsing precondition (`launch` -> `feed_show` -> `video_play` -> `slide_slip` -> `terminate`)."""
         eff_aweme_id = str(aweme_id or "").strip()
-        if eff_aweme_id == "7290123456789012345" and self._last_seen_aweme_id:
+        if not eff_aweme_id or eff_aweme_id == "7290123456789012345":
             eff_aweme_id = self._last_seen_aweme_id
-        elif eff_aweme_id != "7290123456789012345" and eff_aweme_id.isdigit() and len(eff_aweme_id) >= 10:
+        elif eff_aweme_id.isdigit() and len(eff_aweme_id) >= 10:
             self._last_seen_aweme_id = eff_aweme_id
+            if self.store is not None and self.device_id:
+                self.store.update_security_keys(self.device_id, last_seen_aweme_id=eff_aweme_id)
         persisted = self.store.get(self.device_id) if (self.store and self.device_id) else None
         launches = persisted.launch_times if persisted else (15 if self.profile.user_period == 1 else 1)
         is_first = 0 if (self.profile.user_period == 1 or launches > 1) else 1

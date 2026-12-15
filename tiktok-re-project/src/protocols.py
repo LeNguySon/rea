@@ -138,3 +138,4 @@ class PersistedDevice:
     total_video_play_count: int = 0
     apk_last_update_time: int = 0
     user_period: int = 0
+    last_seen_aweme_id: str = ""
