@@ -139,3 +139,4 @@ class PersistedDevice:
     apk_last_update_time: int = 0
     user_period: int = 0
     last_seen_aweme_id: str = ""
+    ts_sign: str = ""

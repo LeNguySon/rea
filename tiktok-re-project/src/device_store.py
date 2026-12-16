@@ -112,7 +112,8 @@ class DeviceStore:
                     total_video_play_count INTEGER NOT NULL DEFAULT 0,
                     apk_last_update_time INTEGER NOT NULL DEFAULT 0,
                     user_period INTEGER NOT NULL DEFAULT 0,
-                    last_seen_aweme_id TEXT NOT NULL DEFAULT ''
+                    last_seen_aweme_id TEXT NOT NULL DEFAULT '',
+                    ts_sign TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -178,6 +179,7 @@ class DeviceStore:
                 "apk_last_update_time": "INTEGER NOT NULL DEFAULT 0",
                 "user_period": "INTEGER NOT NULL DEFAULT 0",
                 "last_seen_aweme_id": "TEXT NOT NULL DEFAULT ''",
+                "ts_sign": "TEXT NOT NULL DEFAULT ''",
             }
             for col, typedef in new_cols.items():
                 if col not in existing:
@@ -192,6 +194,7 @@ class DeviceStore:
         proxy: str | None = None,
         status: str = "active",
         ecdsa_private_key_hex: str = "",
+        ts_sign: str = "",
         strict_immutability: bool = True,
     ) -> None:
         if not result.device_id or not result.install_id:
@@ -239,8 +242,8 @@ class DeviceStore:
                     tnc_json, created_at, last_used_at, use_count,
                     ssid, passport_csrf_token, ecdsa_private_key_hex,
                     device_token, klink_egdi, x_tt_token, store_idc, store_country, cmpl_token,
-                    hardware_dna_hash, apk_last_update_time, user_period
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    hardware_dna_hash, apk_last_update_time, user_period, ts_sign
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     install_id = excluded.install_id,
                     cdid = excluded.cdid,
@@ -264,7 +267,8 @@ class DeviceStore:
                     cmpl_token = CASE WHEN excluded.cmpl_token != '' THEN excluded.cmpl_token ELSE devices.cmpl_token END,
                     hardware_dna_hash = CASE WHEN devices.hardware_dna_hash != '' THEN devices.hardware_dna_hash ELSE excluded.hardware_dna_hash END,
                     apk_last_update_time = excluded.apk_last_update_time,
-                    user_period = excluded.user_period
+                    user_period = excluded.user_period,
+                    ts_sign = CASE WHEN excluded.ts_sign != '' THEN excluded.ts_sign ELSE devices.ts_sign END
                 """,
                 (
                     result.device_id,
@@ -293,6 +297,7 @@ class DeviceStore:
                     dna_hash,
                     upgraded_profile.effective_apk_last_update_time,
                     upgraded_profile.user_period,
+                    ts_sign,
                 ),
             )
 
@@ -344,6 +349,7 @@ class DeviceStore:
             apk_last_update_time=int((row["apk_last_update_time"] if "apk_last_update_time" in row_keys else prof.effective_apk_last_update_time) or prof.effective_apk_last_update_time),
             user_period=int((row["user_period"] if "user_period" in row_keys else prof.user_period) or prof.user_period),
             last_seen_aweme_id=(row["last_seen_aweme_id"] if "last_seen_aweme_id" in row_keys else "") or "",
+            ts_sign=(row["ts_sign"] if "ts_sign" in row_keys else "") or "",
         )
 
     def get(self, device_id: str) -> PersistedDevice | None:
@@ -493,6 +499,7 @@ class DeviceStore:
         hardware_dna_hash: str | None = None,
         proxy: str | None = None,
         last_seen_aweme_id: str | None = None,
+        ts_sign: str | None = None,
     ) -> None:
         """Persist collected post-registration security tokens, IDC routing tags, ECDSA key seed, and hardware alignment."""
         sets: list[str] = ["last_used_at = ?"]
@@ -513,9 +520,13 @@ class DeviceStore:
             "ttreq_prev_url": ttreq_prev_url,
             "proxy": proxy,
             "last_seen_aweme_id": last_seen_aweme_id,
+            "ts_sign": ts_sign,
         }
         for col, val in mapping.items():
-            if val is not None and val != "":
+            if col == "ts_sign" and val is not None:
+                sets.append(f"{col} = ?")
+                params.append(val)
+            elif val is not None and val != "":
                 sets.append(f"{col} = ?")
                 params.append(val)
         if profile is not None:

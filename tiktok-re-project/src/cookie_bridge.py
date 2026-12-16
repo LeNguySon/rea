@@ -968,17 +968,19 @@ class TikTokTokenBeatManager:
         cluster: str = "",
     ) -> TokenBeatResult:
         """Parse `/passport/token/beat*` or `/passport/account/info/v2/` response & harvest `X-Tt-Token`."""
+        prev_x_tt_token = getattr(self.sdk, "_x_tt_token", "") or ""
         harvested = self.sdk._harvest_response_security_keys(resp)
         low_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
-        hdr_token = (
+        resp_hdr_token = (
             low_hdrs.get("x-tt-token")
             or harvested.get("x_tt_token")
-            or self.sdk._x_tt_token
             or ""
         )
+        hdr_token = resp_hdr_token or prev_x_tt_token
         tg_hdrs = self.sdk.ticket_guard.build_ticket_guard_v3_headers(
-            ticket=cookies.session_id or hdr_token or self.sdk.device_id or "anon_ticket",
+            ticket=hdr_token or cookies.session_id or self.sdk.device_id or "anon_ticket",
             request_path=request_path,
+            ts_sign=harvested.get("ts_sign") or getattr(self.sdk, "_ts_sign", ""),
         )
 
         data: dict[str, Any] = {}
@@ -1107,9 +1109,15 @@ class TikTokTokenBeatManager:
                 or inner.get("name")
                 or unique_id
             ).strip()
-            token_val = hdr_token or str(inner.get("token") or inner.get("x_tt_token") or "").strip()
+            token_val = (
+                resp_hdr_token
+                or str(inner.get("token") or inner.get("x_tt_token") or "").strip()
+                or hdr_token
+            )
             if token_val:
                 self.sdk._x_tt_token = token_val
+                if token_val != prev_x_tt_token and not harvested.get("ts_sign"):
+                    self.sdk._ts_sign = ""
 
             store_country = str(
                 inner.get("store_country")
@@ -1807,6 +1815,7 @@ class TikTokBrowserToMobileSessionBridge:
                 profile=self.sdk.profile,
                 hardware_dna_hash=self.sdk.profile.hardware_dna_hash,
                 proxy=self.sdk.proxy,
+                ts_sign=self.sdk._ts_sign,
             )
             self.sdk.store.update_trust(
                 did,

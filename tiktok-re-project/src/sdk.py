@@ -534,6 +534,7 @@ class TikTokSDK:
             or (registration.cmpl_token if registration else "")
         )
         self._bdturing_verify_ticket = persisted_state.bdturing_verify_ticket if persisted_state else ""
+        self._ts_sign = persisted_state.ts_sign if persisted_state else ""
         self._bd_client_key = ""
         self._bd_kmsv = ""
         self._aweme_detail_cache: dict[str, dict[str, Any]] = {}
@@ -718,10 +719,60 @@ class TikTokSDK:
         inner = data.get("data") if isinstance(data.get("data"), dict) else {}
 
         harvested: dict[str, str] = {}
+        prev_x_tt_token = self._x_tt_token
         x_tt_tok = low_hdrs.get("x-tt-token") or str(inner.get("x_tt_token") or data.get("x_tt_token") or "")
         if x_tt_tok:
             self._x_tt_token = x_tt_tok
             harvested["x_tt_token"] = x_tt_tok
+
+        ts_sign_arg: str | None = None
+        srv_data_b64 = (low_hdrs.get("tt-ticket-guard-server-data") or "").strip()
+        parsed_ts_sign = ""
+        if srv_data_b64 and len(srv_data_b64) <= 16384:
+            try:
+                clean_b64 = srv_data_b64.rstrip("=")
+                padded = clean_b64 + ("=" * (-len(clean_b64) % 4))
+                raw_bytes = (
+                    base64.urlsafe_b64decode(padded)
+                    if ("-" in clean_b64 or "_" in clean_b64)
+                    else base64.b64decode(padded, validate=True)
+                )
+                srv_obj = json.loads(raw_bytes.decode("utf-8"))
+                tickets = srv_obj.get("tickets") if isinstance(srv_obj, dict) else None
+                if isinstance(tickets, list):
+                    active_tok = self._x_tt_token
+                    for entry in tickets[:64]:
+                        if not isinstance(entry, dict):
+                            continue
+                        raw_ts = entry.get("ts_sign")
+                        raw_tok = entry.get("ticket")
+                        if not isinstance(raw_ts, str):
+                            continue
+                        ent_ts = raw_ts.strip()
+                        if (
+                            not ent_ts
+                            or len(ent_ts) > 512
+                            or any(ord(c) < 32 or ord(c) == 127 for c in ent_ts)
+                        ):
+                            continue
+                        ent_tok = raw_tok.strip() if isinstance(raw_tok, str) else ""
+                        if active_tok:
+                            if ent_tok == active_tok:
+                                parsed_ts_sign = ent_ts
+                                break
+                            if not ent_tok and not parsed_ts_sign:
+                                parsed_ts_sign = ent_ts
+                        elif not parsed_ts_sign:
+                            parsed_ts_sign = ent_ts
+            except Exception:
+                parsed_ts_sign = ""
+        if parsed_ts_sign:
+            self._ts_sign = parsed_ts_sign
+            harvested["ts_sign"] = parsed_ts_sign
+            ts_sign_arg = parsed_ts_sign
+        elif x_tt_tok and x_tt_tok != prev_x_tt_token:
+            self._ts_sign = ""
+            ts_sign_arg = ""
 
         store_idc = (
             low_hdrs.get("x-tt-store-idc")
@@ -846,6 +897,7 @@ class TikTokSDK:
                 ttreq_prev_url=self._ttreq_prev_url,
                 cookies=clean_mobile_cookies,
                 last_seen_aweme_id=self._last_seen_aweme_id or None,
+                ts_sign=ts_sign_arg,
             )
         return harvested
 
@@ -1380,11 +1432,17 @@ class TikTokSDK:
             seed_hex = self.ticket_guard._seed.hex()
             tg_arg: dict[str, Any] | None = None
             if ticket_guard_spec is not None:
+                tg_ts_sign = str(
+                    ticket_guard_spec["ts_sign"]
+                    if "ts_sign" in ticket_guard_spec and ticket_guard_spec["ts_sign"] is not None
+                    else self._ts_sign or ""
+                )
                 tg_arg = {
                     "ticket": str(ticket_guard_spec.get("ticket") or ""),
                     "request_path": str(ticket_guard_spec.get("request_path") or norm_path),
                     "timestamp_sec": int(ticket_guard_spec.get("timestamp_sec") or now_s),
                     "private_key_seed_hex": seed_hex,
+                    "ts_sign": tg_ts_sign,
                 }
             dg_arg: dict[str, Any] | None = None
             if self._device_token:
@@ -1428,11 +1486,17 @@ class TikTokSDK:
                 mode=eff_cloud_mode,
             )
             if ticket_guard_spec is not None:
+                tg_ts_sign = str(
+                    ticket_guard_spec["ts_sign"]
+                    if "ts_sign" in ticket_guard_spec and ticket_guard_spec["ts_sign"] is not None
+                    else self._ts_sign or ""
+                )
                 headers.update(
                     self.ticket_guard.build_ticket_guard_v3_headers(
                         ticket=str(ticket_guard_spec.get("ticket") or ""),
                         request_path=str(ticket_guard_spec.get("request_path") or norm_path),
                         timestamp_sec=int(ticket_guard_spec.get("timestamp_sec") or now_s),
+                        ts_sign=tg_ts_sign,
                     )
                 )
             if self._device_token:
@@ -1454,6 +1518,20 @@ class TikTokSDK:
                 khronos=now_s,
                 device_profile=unidbg_profile,
             )
+            if ticket_guard_spec is not None:
+                tg_ts_sign = str(
+                    ticket_guard_spec["ts_sign"]
+                    if "ts_sign" in ticket_guard_spec and ticket_guard_spec["ts_sign"] is not None
+                    else self._ts_sign or ""
+                )
+                headers.update(
+                    self.ticket_guard.build_ticket_guard_v3_headers(
+                        ticket=str(ticket_guard_spec.get("ticket") or ""),
+                        request_path=str(ticket_guard_spec.get("request_path") or norm_path),
+                        timestamp_sec=int(ticket_guard_spec.get("timestamp_sec") or now_s),
+                        ts_sign=tg_ts_sign,
+                    )
+                )
             if self._device_token:
                 headers.update(
                     self.ticket_guard.build_device_guard_headers(
@@ -1948,6 +2026,9 @@ class TikTokSDK:
     def _should_fallback_to_post_null_body(self, resp: ApiResponse) -> bool:
         if self.challenge_suite.inspect_response(resp).is_challenge:
             return False
+        low_hdrs = {str(k).lower(): str(v) for k, v in (resp.headers or {}).items()}
+        if low_hdrs.get("x-tt-passport-ztis", "").strip() == "2":
+            return False
         if resp.status_code == 405:
             return True
         return resp.status_code == 200 and (not resp.body or not isinstance(resp.json_data, dict))
@@ -2026,16 +2107,20 @@ class TikTokSDK:
         use_dex_get: bool = True,
     ) -> ApiResponse:
         """Execute Comment Like/Unlike/Dislike on `/aweme/v1/comment/digg/`."""
-        req = self.prepare_like_comment(
-            cid,
-            aweme_id,
-            digg_type=digg_type,
-            enter_from=enter_from,
-            use_dex_get=use_dex_get,
-        )
-        resp = self.client.execute(req)
-        self._harvest_response_security_keys(resp)
-        return resp
+        from .api_catalog import resolve_channel_id
+
+        fields = {
+            "cid": str(cid),
+            "aweme_id": str(aweme_id),
+            "digg_type": str(int(digg_type)),
+            "channel_id": str(resolve_channel_id(enter_from)),
+        }
+        if use_dex_get:
+            resp = self.call_catalog("dex_like_comment_get", params=fields)
+            if self._should_fallback_to_post_null_body(resp):
+                return self.call_catalog("like_comment", payload=fields)
+            return resp
+        return self.call_catalog("like_comment", payload=fields)
 
     def prepare_post_comment(
         self,
@@ -2837,12 +2922,13 @@ class TikTokSDK:
         is_web = spec.host_type in ("web", "webcast_web")
         ticket_guard_spec: dict[str, Any] | None = None
         if spec.requires_ticket_guard:
-            ticket = cookies.get("sessionid") or self._x_tt_token or self.device_id or "anon_ticket"
+            ticket = self._x_tt_token or cookies.get("sessionid") or self.device_id or "anon_ticket"
             if is_cloud_mobile_signing_enabled() and not is_web:
                 ticket_guard_spec = {
                     "ticket": ticket,
                     "request_path": spec.path,
                     "timestamp_sec": anchor.epoch_sec,
+                    "ts_sign": self._ts_sign,
                 }
             else:
                 hdrs.update(
@@ -2850,6 +2936,7 @@ class TikTokSDK:
                         ticket=ticket,
                         request_path=spec.path,
                         timestamp_sec=anchor.epoch_sec,
+                        ts_sign=self._ts_sign,
                     )
                 )
         csrf = cookies.get("passport_csrf_token") or cookies.get("passport_csrf_token_default")
@@ -3079,6 +3166,8 @@ class TikTokSDK:
             not is_non_idempotent
             and retry_attempt < 2
             and not (host is None and low_resp_hdrs.get("tt-idc-switch"))
+            and low_resp_hdrs.get("x-tt-passport-ztis", "").strip() != "2"
+            and not self.challenge_suite.inspect_response(resp).is_challenge
             and resp.status_code == 200
             and not resp.body
             and (
@@ -4008,7 +4097,17 @@ def _redact_request_headers(headers: dict[str, Any]) -> dict[str, Any]:
     masked: dict[str, Any] = {}
     for hk, hv in headers.items():
         low = str(hk).lower()
-        if low in ("cookie", "x-tt-token", "authorization", "x-tt-passport-csrf-token", "x-vc-bdturing-verify-ticket"):
+        if low in (
+            "cookie",
+            "x-tt-token",
+            "authorization",
+            "x-tt-passport-csrf-token",
+            "x-vc-bdturing-verify-ticket",
+            "ts_sign",
+            "tt-ticket-guard-server-data",
+            "tt-ticket-guard-client-data",
+            "tt-device-guard-client-data",
+        ):
             masked[hk] = "***"
         else:
             masked[hk] = hv

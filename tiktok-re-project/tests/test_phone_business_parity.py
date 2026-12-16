@@ -189,6 +189,138 @@ class PhoneBusinessParityTests(unittest.TestCase):
         self.assertEqual(res2.json_data, {"status_code": 100005})
         self.assertEqual([c[0] for c in calls], ["dex_like_video_get"])
 
+    def test_like_comment_routes_through_call_catalog_with_post_fallback_and_challenge_fail_closed(self) -> None:
+        sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        calls: list[tuple[str, dict]] = []
+        expected_fields = {
+            "cid": "7712232125274424094",
+            "aweme_id": "7712232096965676318",
+            "digg_type": "1",
+            "channel_id": "0",
+        }
+
+        def fake_call_ok(name: str, **kw):
+            calls.append((name, kw))
+            return ApiResponse(
+                status_code=200,
+                url="https://example.invalid",
+                headers={},
+                body=b'{"status_code":0}',
+                json_data={"status_code": 0},
+            )
+
+        sdk.call_catalog = fake_call_ok  # type: ignore[method-assign]
+        res_a = sdk.like_comment("7712232125274424094", "7712232096965676318", digg_type=1)
+        self.assertEqual(res_a.json_data, {"status_code": 0})
+        self.assertEqual([c[0] for c in calls], ["dex_like_comment_get"])
+        self.assertEqual(calls[0][1].get("params"), expected_fields)
+
+        calls.clear()
+
+        def fake_call_405(name: str, **kw):
+            calls.append((name, kw))
+            if name == "dex_like_comment_get":
+                return ApiResponse(status_code=405, url="https://example.invalid", headers={}, body=b"", json_data=None)
+            return ApiResponse(
+                status_code=200,
+                url="https://example.invalid",
+                headers={},
+                body=b'{"status_code":0}',
+                json_data={"status_code": 0},
+            )
+
+        sdk.call_catalog = fake_call_405  # type: ignore[method-assign]
+        res_b = sdk.like_comment("7712232125274424094", "7712232096965676318", digg_type=2)
+        self.assertEqual(res_b.status_code, 200)
+        self.assertEqual([c[0] for c in calls], ["dex_like_comment_get", "like_comment"])
+        self.assertEqual(
+            calls[1][1].get("payload"),
+            {
+                "cid": "7712232125274424094",
+                "aweme_id": "7712232096965676318",
+                "digg_type": "2",
+                "channel_id": "0",
+            },
+        )
+
+        calls.clear()
+
+        def fake_call_empty_200(name: str, **kw):
+            calls.append((name, kw))
+            if name == "dex_like_comment_get":
+                return ApiResponse(status_code=200, url="https://example.invalid", headers={}, body=b"", json_data=None)
+            return ApiResponse(
+                status_code=200,
+                url="https://example.invalid",
+                headers={},
+                body=b'{"status_code":0}',
+                json_data={"status_code": 0},
+            )
+
+        sdk.call_catalog = fake_call_empty_200  # type: ignore[method-assign]
+        res_c = sdk.like_comment("7712232125274424094", "7712232096965676318", digg_type=1)
+        self.assertEqual(res_c.status_code, 200)
+        self.assertEqual([c[0] for c in calls], ["dex_like_comment_get", "like_comment"])
+        self.assertEqual(calls[1][1].get("payload"), expected_fields)
+
+        calls.clear()
+
+        def fake_call_challenge(name: str, **kw):
+            calls.append((name, kw))
+            return ApiResponse(
+                status_code=200,
+                url="https://example.invalid",
+                headers={},
+                body=b'{"status_code":100005}',
+                json_data={"status_code": 100005},
+            )
+
+        sdk.call_catalog = fake_call_challenge  # type: ignore[method-assign]
+        res_d = sdk.like_comment("7712232125274424094", "7712232096965676318", digg_type=1)
+        self.assertEqual(res_d.json_data, {"status_code": 100005})
+        self.assertEqual([c[0] for c in calls], ["dex_like_comment_get"])
+
+        calls.clear()
+        sdk.call_catalog = fake_call_ok  # type: ignore[method-assign]
+        res_e = sdk.like_comment("7712232125274424094", "7712232096965676318", digg_type=1, use_dex_get=False)
+        self.assertEqual(res_e.json_data, {"status_code": 0})
+        self.assertEqual([c[0] for c in calls], ["like_comment"])
+        self.assertEqual(calls[0][1].get("payload"), expected_fields)
+
+    def test_like_comment_inherits_call_catalog_tt_idc_switch_cluster_failover(self) -> None:
+        sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        sdk._store_country = "de"
+        sdk._store_idc = "useast2a"
+        executed_reqs: list[dict] = []
+
+        def fake_execute(req: dict):
+            executed_reqs.append(req)
+            if len(executed_reqs) == 1:
+                return ApiResponse(
+                    status_code=200,
+                    url=req["url"],
+                    headers={"tt-idc-switch": "10000@20261215"},
+                    body=b"",
+                    json_data=None,
+                )
+            return ApiResponse(
+                status_code=200,
+                url=req["url"],
+                headers={},
+                body=b'{"status_code":0}',
+                json_data={"status_code": 0},
+            )
+
+        sdk.client.execute = fake_execute  # type: ignore[method-assign]
+        res = sdk.like_comment("7712232125274424094", "7712232096965676318", digg_type=1)
+        self.assertEqual(len(executed_reqs), 2)
+        self.assertTrue(all(r["method"] == "GET" for r in executed_reqs))
+        host_1 = urllib.parse.urlsplit(executed_reqs[0]["url"]).netloc
+        host_2 = urllib.parse.urlsplit(executed_reqs[1]["url"]).netloc
+        self.assertNotEqual(host_1, host_2)
+        self.assertIn("no1a", host_2)
+        self.assertEqual(res.json_data, {"status_code": 0})
+
     def test_delete_video_uses_call_catalog_and_auto_fallbacks_to_post_null_body(self) -> None:
         sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
         calls: list[tuple[str, dict]] = []

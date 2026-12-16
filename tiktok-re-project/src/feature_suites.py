@@ -207,12 +207,11 @@ class TikTokChallengeAndTuringSuite:
                 data = {}
 
         inner = data.get("data") if isinstance(data.get("data"), dict) else data
-        err_code = int(
-            inner.get("error_code")
-            or data.get("error_code")
-            or data.get("status_code")
-            or 0
-        )
+        raw_err_code = inner.get("error_code") or data.get("error_code") or data.get("status_code") or 0
+        try:
+            err_code = int(raw_err_code)
+        except (TypeError, ValueError):
+            err_code = 0
 
         # 1. Check HTTP 403 WAF block
         if resp.status_code == 403:

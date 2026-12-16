@@ -2256,7 +2256,31 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             code_num = int(tt_code) if tt_code is not None else resp.status_code
         except (TypeError, ValueError):
             code_num = -1
-        ok = resp.status_code == 200 and code_num == 0
+        low_hdrs = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+        tg_res_raw = low_hdrs.get("tt-ticket-guard-result", "").strip()
+        tg_res = int(tg_res_raw) if tg_res_raw.lstrip("-").isdigit() else None
+        zti_hdr = low_hdrs.get("x-tt-passport-ztis", "").strip()
+        ch = sdk.challenge_suite.inspect_response(resp)
+        is_zti = zti_hdr == "2" or tg_res in (1101, 1103)
+        ok = resp.status_code == 200 and code_num == 0 and not ch.is_challenge and not is_zti
+        data["success"] = ok
+        data["http_status"] = resp.status_code
+        if not ok and (ch.is_challenge or is_zti):
+            eff_tg_res = tg_res if tg_res is not None else ch.ticket_guard_result
+            eff_kind = ch.challenge_kind.value if ch.is_challenge else "ticket_guard"
+            data["challenge_required"] = True
+            data["challenge_kind"] = eff_kind
+            if eff_tg_res is not None:
+                data["ticket_guard_result"] = eff_tg_res
+            if is_zti:
+                data["session_zti"] = True
+            if eff_kind == "ticket_guard" or is_zti:
+                data["error_message"] = (
+                    "Tài khoản hiện cần xác minh thêm cho tác vụ tương tác "
+                    "— hãy đăng nhập lại tài khoản trên điện thoại hoặc kiểm tra phiên"
+                )
+            elif not data.get("error_message"):
+                data["error_message"] = "Tài khoản gặp yêu cầu xác minh Captcha — cần xử lý thủ công"
         if subact == "comment" and ok and isinstance(data.get("comment"), dict):
             data["cid"] = str(data["comment"].get("cid") or "")
         if subact == "like" and ok and like_cid:
@@ -2269,8 +2293,6 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             data["cursor"] = _safe_int_val(data.get("cursor"), 0)
             data["total"] = _safe_int_val(data.get("total"), len(norm_items))
             data["has_more"] = bool(data.get("has_more"))
-        data["success"] = ok
-        data["http_status"] = resp.status_code
         if not ok and not data.get("error_message"):
             data["error_message"] = str(data.get("status_msg") or data.get("message") or f"status_code={code_num}")
         if not dry_run:

@@ -1641,6 +1641,7 @@ class TTNetInterceptorPipeline:
         device_token: str = "",
         requires_ticket_guard: bool = False,
         ticket_token: str = "",
+        ts_sign: str = "",
         params: list[tuple[str, str]] | dict[str, str] | None = None,
         sensitive_form_fields: dict[str, str] | None = None,
         form: dict[str, Any] | None = None,
@@ -1749,6 +1750,7 @@ class TTNetInterceptorPipeline:
                         ticket=ticket_token or "anon_ticket",
                         request_path=norm_path,
                         timestamp_sec=now_s,
+                        ts_sign=ts_sign,
                     )
                 )
         stages.append(cls.STAGE_NAMES[4])

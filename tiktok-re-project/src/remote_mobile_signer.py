@@ -119,6 +119,7 @@ _CLOUD_NATIVE_SENSITIVE_MARKERS = (
     "payout",
     "2fa",
     "two_step",
+    "digg",
 )
 
 
