@@ -387,21 +387,94 @@ def _parse_float_opt(raw: Any) -> float | None:
         return None
 
 
+MAX_VIOLATION_DETAIL_FETCHES = 8
+
+
+def _extract_iso2_country_from_user(user_obj: dict[str, Any]) -> str:
+    if not isinstance(user_obj, dict):
+        return ""
+    for key in ("region", "account_region", "iso_country_code"):
+        val = str(user_obj.get(key) or "").strip().upper()
+        if len(val) == 2 and val.isalpha() and val.isascii():
+            return val
+    return ""
+
+
+def _parse_strict_bool_opt(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return None
+
+
+def _extract_mobile_wallet_payout_and_kyc(
+    *sources: dict[str, Any],
+) -> tuple[str, str, str]:
+    paypal_status = "UNKNOWN"
+    paypal_vi = "Chưa rõ"
+    state_kyc = "UNKNOWN"
+
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        if paypal_status == "UNKNOWN":
+            raw_pp = str(src.get("paypal_status") or src.get("payout_status") or "").strip().upper()
+            if raw_pp in ("BOUND", "UNBOUND", "PENDING", "DISABLED"):
+                paypal_status = raw_pp
+                paypal_vi = "Đã liên kết" if raw_pp == "BOUND" else ("Chưa liên kết" if raw_pp == "UNBOUND" else raw_pp)
+            else:
+                flag_vals = [
+                    _parse_strict_bool_opt(src.get(k))
+                    for k in ("has_bound_pi", "pi_bound", "payment_instrument_bound")
+                    if k in src
+                ]
+                ppl_acc = str(src.get("ppl_account") or "").strip()
+                has_ppl_acc = bool(ppl_acc) and ppl_acc.lower() not in ("false", "0", "none", "null")
+                has_pi_list = isinstance(src.get("payment_instruments"), list) and len(src["payment_instruments"]) > 0
+                if True in flag_vals or has_ppl_acc or has_pi_list:
+                    paypal_status = "BOUND"
+                    paypal_vi = "Đã liên kết"
+                elif flag_vals and all(v is False for v in flag_vals):
+                    paypal_status = "UNBOUND"
+                    paypal_vi = "Chưa liên kết"
+
+        if state_kyc == "UNKNOWN":
+            raw_kyc = str(src.get("kyc_status") or src.get("state_kyc") or src.get("kyc_state") or "").strip().upper()
+            if raw_kyc and raw_kyc != "UNKNOWN":
+                state_kyc = raw_kyc
+            elif "is_kyc_passed" in src:
+                kyc_bool = _parse_strict_bool_opt(src.get("is_kyc_passed"))
+                if kyc_bool is not None:
+                    state_kyc = "VERIFIED" if kyc_bool else "UNVERIFIED"
+
+    return paypal_status, paypal_vi, state_kyc
+
+
 def _fetch_mobile_wallet_status(
     sdk: TikTokSDK,
 ) -> tuple[PayoutWalletAuditReport | None, dict[str, tuple[dict[str, Any], str]], str, list[str]]:
     tot_json, tot_err = _safe_catalog_dict(sdk, "mobile_wallet_total_balance")
     asset_json, asset_err = _safe_catalog_dict(sdk, "wallet_gateway_home_asset", payload={})
+    val_json, val_err = _safe_catalog_dict(sdk, "wallet_gateway_home_valuable", payload={})
     abs_json, abs_err = _safe_catalog_dict(sdk, "wallet_abs_status")
 
     raw_cache = {
         "wallet_asset": (asset_json, asset_err),
+        "wallet_valuable": (val_json, val_err),
         "wallet_abs": (abs_json, abs_err),
     }
-    wallet_errors = [e for e in (tot_err, asset_err, abs_err) if e]
+    wallet_errors = [e for e in (tot_err, asset_err, val_err, abs_err) if e]
 
     tot_data = tot_json.get("data") if isinstance(tot_json.get("data"), dict) else tot_json
     asset_data = asset_json.get("data") if isinstance(asset_json.get("data"), dict) else asset_json
+    val_data = val_json.get("data") if isinstance(val_json.get("data"), dict) else val_json
     abs_data = abs_json.get("data") if isinstance(abs_json.get("data"), dict) else abs_json
 
     balance_val: float | None = None
@@ -454,13 +527,18 @@ def _fetch_mobile_wallet_status(
         return None, raw_cache, abs_status, wallet_errors
 
     eff_curr = resolved_curr or "USD"
+    pp_status, pp_vi, kyc_st = _extract_mobile_wallet_payout_and_kyc(
+        val_data if not val_err and isinstance(val_data, dict) else {},
+        tot_data if not tot_err and isinstance(tot_data, dict) else {},
+        asset_data if not asset_err and isinstance(asset_data, dict) else {},
+    )
     report = PayoutWalletAuditReport(
-        paypal_status="UNKNOWN",
-        paypal_status_vi="Chưa rõ",
+        paypal_status=pp_status,
+        paypal_status_vi=pp_vi,
         currency=eff_curr,
         balance=balance_val,
         balance_currency=eff_curr,
-        state_kyc="UNKNOWN",
+        state_kyc=kyc_st,
         raw_mywallet_v1=tot_data if isinstance(tot_data, dict) else {},
         raw_mywallet_v2=asset_data if isinstance(asset_data, dict) else {},
     )
@@ -501,6 +579,7 @@ def build_full_creator_stats(
     include_videos: bool = False,
     videos_size: int = 50,
     include_privacy_inbox: bool = False,
+    include_notices: bool = False,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
     cookies = sdk.client.export_cookies()
@@ -553,6 +632,11 @@ def build_full_creator_stats(
         health_rep = fut_health.result()
 
         resolved_country = analytics_data["account_country"]
+        user_country_pre = _extract_iso2_country_from_user(
+            prof_json.get("user") if isinstance(prof_json.get("user"), dict) else {}
+        )
+        if user_country_pre:
+            resolved_country = user_country_pre
         studio_meta_pre = parse_studio_user_payload(studio_user_json)
         if studio_meta_pre.get("account_country"):
             resolved_country = str(studio_meta_pre["account_country"]).upper()
@@ -626,6 +710,9 @@ def build_full_creator_stats(
 
     user_obj = prof_json.get("user") if isinstance(prof_json.get("user"), dict) else {}
     if user_obj:
+        user_country = _extract_iso2_country_from_user(user_obj)
+        if user_country and not studio_meta.get("account_country"):
+            analytics_data["account_country"] = user_country
         analytics_data["followers"] = int(user_obj.get("follower_count") or analytics_data["followers"] or 0)
         analytics_data["total_likes"] = int(user_obj.get("total_favorited") or analytics_data["total_likes"] or 0)
         analytics_data["total_videos"] = int(user_obj.get("aweme_count") or analytics_data["total_videos"] or 0)
@@ -861,30 +948,45 @@ def build_full_creator_stats(
         )
         if str(e or "").strip()
     ]
-    err_flags = classify_creator_errors(all_errors, any_available=any_section_ok)
-
     out_payload: dict[str, Any] = {
         "profile_id": int(profile_id),
         "account_id": eff_account,
         "analytics": analytics_data,
         "monetization": monetization_data,
         "health": health_rep,
-        **err_flags,
     }
     if include_videos:
-        out_payload["videos"] = fetch_remote_creator_videos(
+        v_sub = fetch_remote_creator_videos(
             sdk,
             cursor=0,
             size=max(1, min(100, int(videos_size or 50))),
             preloaded_health=health_rep,
             max_workers=inner_workers,
         )
+        out_payload["videos"] = v_sub
+        if v_sub.get("available"):
+            any_section_ok = True
+        if v_sub.get("message"):
+            all_errors.append(str(v_sub["message"]))
     if include_privacy_inbox:
-        out_payload["privacy_inbox"] = fetch_account_privacy_inbox(
+        p_sub = fetch_account_privacy_inbox(
             sdk,
             preloaded_wallet=wallet_raw_cache,
             max_workers=inner_workers,
         )
+        out_payload["privacy_inbox"] = p_sub
+        if p_sub.get("available"):
+            any_section_ok = True
+        if p_sub.get("message"):
+            all_errors.append(str(p_sub["message"]))
+    if include_notices:
+        n_sub = fetch_creator_notices(sdk)
+        out_payload["notices"] = n_sub
+        if n_sub.get("available"):
+            any_section_ok = True
+        if n_sub.get("message"):
+            all_errors.append(str(n_sub["message"]))
+    out_payload.update(classify_creator_errors(all_errors, any_available=any_section_ok))
     return out_payload
 
 
@@ -892,23 +994,39 @@ def _fetch_mobile_creator_videos_raw(
     sdk: TikTokSDK,
     *,
     cursor: int = 0,
+    priv_cursor: int | None = None,
+    pub_has_more: bool = True,
+    priv_has_more: bool = True,
     size: int = 50,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
     count_str = str(max(1, min(50, int(size))))
     cur_str = str(max(0, int(cursor)))
+    eff_priv_cursor = max(0, int(cursor if priv_cursor is None else priv_cursor))
+    priv_cur_str = str(eff_priv_cursor)
     pub_params = {"max_cursor": cur_str, "count": count_str, "source": "0", "filter_private": "1", "sov_client_enable": "1"}
-    priv_params = {"max_cursor": cur_str, "count": count_str, "sov_client_enable": "1"}
+    priv_params = {"max_cursor": priv_cur_str, "count": count_str, "sov_client_enable": "1"}
     workers = min(_stats_inner_workers(max_workers), 2)
-    if workers <= 1:
+
+    pub_json: dict[str, Any] = {}
+    pub_err = ""
+    priv_json: dict[str, Any] = {}
+    priv_err = ""
+
+    if pub_has_more and priv_has_more:
+        if workers <= 1:
+            pub_json, pub_err = _safe_catalog_dict(sdk, "user_posts", params=pub_params)
+            priv_json, priv_err = _safe_catalog_dict(sdk, "user_private_posts", params=priv_params)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                fut_pub = pool.submit(_safe_catalog_dict, sdk, "user_posts", params=pub_params)
+                fut_priv = pool.submit(_safe_catalog_dict, sdk, "user_private_posts", params=priv_params)
+                pub_json, pub_err = fut_pub.result()
+                priv_json, priv_err = fut_priv.result()
+    elif pub_has_more:
         pub_json, pub_err = _safe_catalog_dict(sdk, "user_posts", params=pub_params)
+    elif priv_has_more:
         priv_json, priv_err = _safe_catalog_dict(sdk, "user_private_posts", params=priv_params)
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            fut_pub = pool.submit(_safe_catalog_dict, sdk, "user_posts", params=pub_params)
-            fut_priv = pool.submit(_safe_catalog_dict, sdk, "user_private_posts", params=priv_params)
-            pub_json, pub_err = fut_pub.result()
-            priv_json, priv_err = fut_priv.result()
 
     merged: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -945,14 +1063,37 @@ def _fetch_mobile_creator_videos_raw(
                 views_30d += _safe_int(stats.get("play_count"))
             merged.append(item)
 
-    if pub_err and priv_err and not merged:
-        return {"status_code": 500, "error": pub_err or priv_err, "items": [], "views_month": 0, "has_more": False, "next_cursor": 0}
+    active_errs = [
+        err for enabled, err in ((pub_has_more, pub_err), (priv_has_more, priv_err)) if enabled and err
+    ]
+    if ((not pub_has_more or pub_err) and (not priv_has_more or priv_err)) and active_errs and not merged:
+        return {
+            "status_code": 500,
+            "error": active_errs[0],
+            "errors": active_errs,
+            "items": [],
+            "views_month": 0,
+            "has_more": False,
+            "pub_has_more": False,
+            "priv_has_more": False,
+            "next_cursor": 0,
+            "next_priv_cursor": 0,
+        }
+    out_pub_more = bool(pub_json.get("has_more")) if pub_has_more else False
+    out_priv_more = bool(priv_json.get("has_more")) if priv_has_more else False
+    next_pub_cur = _safe_int(pub_json.get("max_cursor")) if pub_has_more else int(cursor)
+    next_priv_cur = _safe_int(priv_json.get("max_cursor")) if priv_has_more else eff_priv_cursor
+    eff_next_cursor = next_pub_cur if (out_pub_more or next_pub_cur > 0) else next_priv_cur
     return {
         "status_code": 200,
+        "errors": active_errs,
         "items": merged,
         "views_month": views_30d,
-        "has_more": bool(pub_json.get("has_more") or priv_json.get("has_more")),
-        "next_cursor": _safe_int(pub_json.get("max_cursor") or priv_json.get("max_cursor")),
+        "has_more": bool(out_pub_more or out_priv_more),
+        "pub_has_more": out_pub_more,
+        "priv_has_more": out_priv_more,
+        "next_cursor": eff_next_cursor,
+        "next_priv_cursor": next_priv_cur,
     }
 
 
@@ -960,19 +1101,35 @@ def fetch_remote_creator_videos(
     sdk: TikTokSDK,
     *,
     cursor: int = 0,
+    priv_cursor: int | None = None,
+    pub_has_more: bool = True,
+    priv_has_more: bool = True,
+    skip_violations: bool = False,
     size: int = 50,
     preloaded_health: dict[str, Any] | None = None,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
     if _is_mobile_only_mode():
-        raw_res = _fetch_mobile_creator_videos_raw(sdk, cursor=cursor, size=size, max_workers=max_workers)
+        raw_res = _fetch_mobile_creator_videos_raw(
+            sdk,
+            cursor=cursor,
+            priv_cursor=priv_cursor,
+            pub_has_more=pub_has_more,
+            priv_has_more=priv_has_more,
+            size=size,
+            max_workers=max_workers,
+        )
     else:
         raw_res = sdk.studio_analytics_suite.fetch_studio_manage_items(cursor=cursor, size=size)
     raw_items = raw_res.get("items") or []
     violations_rep = (
-        preloaded_health
-        if isinstance(preloaded_health, dict)
-        else fetch_violations_and_health(sdk, max_workers=max_workers)
+        {"violations": []}
+        if skip_violations
+        else (
+            preloaded_health
+            if isinstance(preloaded_health, dict)
+            else fetch_violations_and_health(sdk, max_workers=max_workers)
+        )
     )
     viol_by_aweme: dict[str, dict[str, Any]] = {
         str(v.get("aweme_id") or ""): v
@@ -1035,14 +1192,23 @@ def fetch_remote_creator_videos(
 
     http_st = _safe_int(raw_res.get("status_code")) if raw_res.get("status_code") is not None else 200
     err_msg = str(raw_res.get("error") or raw_res.get("status_msg") or "")
+    raw_errs = [str(e) for e in (raw_res.get("errors") or ([err_msg] if err_msg else [])) if str(e or "").strip()]
+    available = http_st in (0, 200, 201)
+    err_flags = classify_creator_errors(raw_errs, any_available=available and bool(items))
+    has_more = bool(raw_res.get("has_more", False))
+    next_cur = _safe_int(raw_res.get("next_cursor") or raw_res.get("cursor"))
     return {
-        "available": http_st in (0, 200, 201),
-        "message": "" if http_st in (0, 200, 201) else (err_msg or f"HTTP {http_st}"),
+        "available": available,
+        "message": "" if available else (err_msg or f"HTTP {http_st}"),
+        **err_flags,
         "status_code": http_st,
         "item_count": len(items),
         "views_month": int(raw_res.get("views_month", 0)),
-        "has_more": bool(raw_res.get("has_more", False)),
-        "next_cursor": _safe_int(raw_res.get("next_cursor") or raw_res.get("cursor")),
+        "has_more": has_more,
+        "pub_has_more": bool(raw_res.get("pub_has_more", has_more)),
+        "priv_has_more": bool(raw_res.get("priv_has_more", False)),
+        "next_cursor": next_cur,
+        "next_priv_cursor": _safe_int(raw_res.get("next_priv_cursor", next_cur)),
         "items": items,
     }
 
@@ -1196,30 +1362,54 @@ def fetch_violations_and_health(
     if monet_viol_json:
         all_records.extend(TikTokCreatorMonetizationSuite.parse_violations_list(monet_viol_json))
 
+    dedup_records: list[Any] = []
     for rec in all_records:
         key = (rec.aweme_id, rec.violation_id or rec.violation_type.value)
         if key in seen:
             continue
         seen.add(key)
-        detail_extra: dict[str, Any] = {}
-        if rec.violation_id:
-            d_json, d_err = _safe_catalog_dict(
-                sdk,
-                "creator_monetization_violation_detail",
-                params={"aweme_id": rec.aweme_id, "violation_id": rec.violation_id},
-            )
-            if not d_err and d_json:
-                spec = TikTokCreatorMonetizationSuite.parse_violation_detail(d_json)
-                detail_extra = {
-                    "matched_start_sec": spec.matched_start_sec,
-                    "matched_end_sec": spec.matched_end_sec,
-                    "similarity_pct": round(spec.similarity_score * 100.0, 1)
-                    if spec.similarity_score <= 1.0
-                    else round(spec.similarity_score, 1),
-                    "attempts_remaining": spec.attempts_remaining,
-                    "appeal_deadline_ts": spec.appeal_deadline_ts,
-                    "can_appeal": spec.can_appeal,
-                }
+        dedup_records.append(rec)
+
+    detail_targets = [
+        (rec.aweme_id, rec.violation_id)
+        for rec in dedup_records
+        if rec.violation_id
+    ][:MAX_VIOLATION_DETAIL_FETCHES]
+    detail_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _load_one_violation_detail(pair: tuple[str, str]) -> tuple[tuple[str, str], dict[str, Any]]:
+        aweme_id, viol_id = pair
+        d_json, d_err = _safe_catalog_dict(
+            sdk,
+            "creator_monetization_violation_detail",
+            params={"aweme_id": aweme_id, "violation_id": viol_id},
+        )
+        if not d_err and d_json:
+            spec = TikTokCreatorMonetizationSuite.parse_violation_detail(d_json)
+            return pair, {
+                "matched_start_sec": spec.matched_start_sec,
+                "matched_end_sec": spec.matched_end_sec,
+                "similarity_pct": round(spec.similarity_score * 100.0, 1)
+                if spec.similarity_score <= 1.0
+                else round(spec.similarity_score, 1),
+                "attempts_remaining": spec.attempts_remaining,
+                "appeal_deadline_ts": spec.appeal_deadline_ts,
+                "can_appeal": spec.can_appeal,
+            }
+        return pair, {}
+
+    if detail_targets:
+        if workers <= 1 or len(detail_targets) == 1:
+            for pair in detail_targets:
+                k_pair, extra = _load_one_violation_detail(pair)
+                detail_by_key[k_pair] = extra
+        else:
+            with ThreadPoolExecutor(max_workers=min(workers, 2, len(detail_targets))) as pool:
+                for k_pair, extra in pool.map(_load_one_violation_detail, detail_targets):
+                    detail_by_key[k_pair] = extra
+
+    for rec in dedup_records:
+        detail_extra = detail_by_key.get((rec.aweme_id, rec.violation_id), {}) if rec.violation_id else {}
         type_label = violation_type_label(rec)
         violations.append(
             {
@@ -1300,12 +1490,17 @@ def fetch_violations_and_health(
     health_available = not bool(pen_err and comm_err and not violations) and not bool(pen_err and not violations)
     health_errs = [e for e in (pen_err, comm_err, raw_pen_err, raw_comm_err, monet_err) if e]
     health_flags = classify_creator_errors(health_errs, any_available=health_available)
+    violations_complete = (
+        (not bool(raw_pen_err) and not bool(raw_comm_err) and not bool(monet_err))
+        if mobile_only
+        else (not bool(pen_err) and not bool(comm_err))
+    )
     return {
         "available": health_available,
         "message": pen_err or comm_err,
         **health_flags,
         "account_id": eff_acc,
-        "violations_complete": not bool(pen_err) and not bool(comm_err),
+        "violations_complete": violations_complete,
         "standing": standing_text,
         "standing_badge": standing_text,
         "recommended_action": audited.recommended_action,
@@ -1373,9 +1568,12 @@ def fetch_creator_notices(
                         "created_ts": int(n.get("create_time") or n.get("created_at") or 0),
                     }
                 )
+    available = not bool(list_err)
+    err_flags = classify_creator_errors([list_err] if list_err else [], any_available=available)
     return {
-        "available": not bool(list_err),
+        "available": available,
         "message": list_err,
+        **err_flags,
         "unread_all": unread.unread_all,
         "unread_comment": unread.unread_comment,
         "unread_mention": unread.unread_mention,
@@ -1403,29 +1601,39 @@ def submit_video_appeal_cli(
         )
         resp = sdk.call_catalog("creator_monetization_appeal", payload=payload)
         raw = resp.json_data if isinstance(resp.json_data, dict) else {}
-        st = int(raw.get("status_code", 0 if resp.status_code == 200 else resp.status_code) or 0)
+        err_msg = _extract_api_error_msg(resp, raw)
+        has_code = "status_code" in raw and raw.get("status_code") is not None and not isinstance(raw.get("status_code"), bool)
+        st = int(raw.get("status_code", 0) or 0) if has_code else (-1 if not raw or err_msg else 0)
+        ok = bool(raw) and not bool(err_msg) and resp.status_code in (200, 201) and st == 0
+        err_flags = classify_creator_errors([err_msg] if err_msg else [], any_available=ok)
         return {
-            "ok": resp.status_code in (200, 201) and st == 0,
+            "ok": ok,
+            **err_flags,
             "kind": "crp",
             "aweme_id": aweme_id,
             "violation_id": violation_id,
             "status_code": st,
-            "status": "submitted" if st == 0 else "rejected",
-            "message": str(raw.get("status_msg") or ("Đã nộp đơn kháng cáo Quỹ Thưởng" if st == 0 else "Gửi kháng cáo thất bại")),
+            "status": "submitted" if ok else "rejected",
+            "message": str(raw.get("status_msg") or err_msg or ("Đã nộp đơn kháng cáo Quỹ Thưởng" if ok else "Gửi kháng cáo thất bại")),
             "raw": raw,
         }
 
     resp = sdk.advanced_video_manager.submit_audit_appeal(aweme_id, text)
     raw = resp.json_data if isinstance(resp.json_data, dict) else {}
-    st = int(raw.get("status_code", 0 if resp.status_code == 200 else resp.status_code) or 0)
+    err_msg = _extract_api_error_msg(resp, raw)
+    has_code = "status_code" in raw and raw.get("status_code") is not None and not isinstance(raw.get("status_code"), bool)
+    st = int(raw.get("status_code", 0) or 0) if has_code else (-1 if not raw or err_msg else 0)
+    ok = bool(raw) and not bool(err_msg) and resp.status_code in (200, 201) and st == 0
+    err_flags = classify_creator_errors([err_msg] if err_msg else [], any_available=ok)
     return {
-        "ok": resp.status_code in (200, 201) and st == 0,
+        "ok": ok,
+        **err_flags,
         "kind": "community",
         "aweme_id": aweme_id,
         "violation_id": violation_id,
         "status_code": st,
-        "status": "submitted" if st == 0 else "rejected",
-        "message": str(raw.get("status_msg") or ("Đã nộp đơn kháng cáo video" if st == 0 else "Gửi kháng cáo thất bại")),
+        "status": "submitted" if ok else "rejected",
+        "message": str(raw.get("status_msg") or err_msg or ("Đã nộp đơn kháng cáo video" if ok else "Gửi kháng cáo thất bại")),
         "raw": raw,
     }
 
@@ -1444,6 +1652,7 @@ def check_video_appeal_status_cli(
         "can_appeal": False,
         "message": "",
     }
+    err = ""
     if aweme_id.strip():
         data, err = _safe_catalog_dict(
             sdk,
@@ -1455,12 +1664,20 @@ def check_video_appeal_status_cli(
             out["ticket_id"] = str(data.get("ticket_id") or data.get("appeal_id") or "")
             out["can_appeal"] = bool(data.get("can_appeal", False))
             out["message"] = str(data.get("status_msg") or "")
+            out.update(classify_creator_errors([], any_available=True))
             return out
-    info = sdk.creator_reapply_engine.query_appeal_status(account_id=account_id)
-    out["status"] = info.status.value if hasattr(info.status, "value") else str(info.status)
-    out["ticket_id"] = info.ticket_id
-    out["can_appeal"] = info.can_appeal
-    out["message"] = info.reason
+    try:
+        info = sdk.creator_reapply_engine.query_appeal_status(account_id=account_id)
+        out["status"] = info.status.value if hasattr(info.status, "value") else str(info.status)
+        out["ticket_id"] = info.ticket_id
+        out["can_appeal"] = info.can_appeal
+        out["message"] = info.reason or err
+        out["ok"] = not bool(err) or bool(info.ticket_id)
+    except Exception as exc:
+        err = err or str(exc)
+        out["ok"] = False
+        out["message"] = err
+    out.update(classify_creator_errors([err] if err else [], any_available=bool(out["ok"])))
     return out
 
 
@@ -1478,12 +1695,15 @@ def set_remote_video_visibility_cli(
         st = int(getattr(resp, "status_code", 0) or -1)
         if st in (200, 201):
             st = -1
+        err_msg = _extract_api_error_msg(resp, raw)
+        err_flags = classify_creator_errors([err_msg] if err_msg else [], any_available=False)
         return {
             "ok": False,
+            **err_flags,
             "aweme_id": aweme_id,
             "privacy": privacy_norm,
             "status_code": st,
-            "message": "TikTok trả về phản hồi rỗng khi đổi quyền riêng tư video",
+            "message": err_msg or "TikTok trả về phản hồi rỗng khi đổi quyền riêng tư video",
         }
     raw_code = raw.get("status_code")
     if "status_code" not in raw or raw_code is None or isinstance(raw_code, bool):
@@ -1500,8 +1720,11 @@ def set_remote_video_visibility_cli(
         else:
             ok = resp.status_code in (200, 201) and st == 0
             default_msg = "Đã cập nhật quyền riêng tư" if ok else "Đổi quyền riêng tư thất bại"
+    err_msg = _extract_api_error_msg(resp, raw)
+    err_flags = classify_creator_errors([err_msg] if err_msg else [], any_available=ok)
     return {
         "ok": ok,
+        **err_flags,
         "aweme_id": aweme_id,
         "privacy": privacy_norm,
         "status_code": st,
@@ -1528,16 +1751,22 @@ def delete_remote_video_cli(
         st = int(getattr(resp, "status_code", 0) or -1)
         if st in (200, 201):
             st = -1
+        err_msg = _extract_api_error_msg(resp, raw)
+        err_flags = classify_creator_errors([err_msg] if err_msg else [], any_available=False)
         return {
             "ok": False,
+            **err_flags,
             "aweme_id": aweme_id,
             "status_code": st,
-            "message": "TikTok trả về phản hồi rỗng khi xóa video",
+            "message": err_msg or "TikTok trả về phản hồi rỗng khi xóa video",
         }
     st = int(raw.get("status_code", 0 if resp.status_code in (200, 201) else resp.status_code) or 0)
     ok = resp.status_code in (200, 201) and st == 0
+    err_msg = _extract_api_error_msg(resp, raw)
+    err_flags = classify_creator_errors([err_msg] if err_msg else [], any_available=ok)
     return {
         "ok": ok,
+        **err_flags,
         "aweme_id": aweme_id,
         "status_code": st,
         "message": str(raw.get("status_msg") or ("Đã xóa video trên TikTok" if ok else "Xóa video thất bại")),
@@ -1627,7 +1856,7 @@ def fetch_account_privacy_inbox(
     }
     results: dict[str, tuple[dict[str, Any], str]] = {}
     if isinstance(preloaded_wallet, dict):
-        for k in ("wallet_asset", "wallet_abs"):
+        for k in ("wallet_asset", "wallet_valuable", "wallet_abs"):
             if k in preloaded_wallet:
                 results[k] = preloaded_wallet[k]
     pending_tasks = {k: v for k, v in tasks.items() if k not in results}
@@ -1821,9 +2050,11 @@ def fetch_account_privacy_inbox(
     )
     wallet_ok = not bool(results["wallet_asset"][1] and results["wallet_valuable"][1] and results["wallet_abs"][1])
 
+    err_flags = classify_creator_errors(errors, any_available=any_ok)
     return {
         "available": any_ok,
         "message": "" if not errors else "; ".join(errors[:3]),
+        **err_flags,
         "privacy": {
             "private_account": private_flag,
             "comment_filter": _privacy_perm_label(priv_src.get("comment")),
@@ -1875,8 +2106,11 @@ def fetch_video_restriction_cli(sdk: TikTokSDK, *, aweme_id: str) -> dict[str, A
     )
     restrictions = _extract_restriction_items(data)
     st = int(data.get("status_code", 0 if not err else -1) or 0)
+    ok = (not err) and bool(data)
+    err_flags = classify_creator_errors([err] if err else [], any_available=ok)
     return {
-        "ok": (not err) and bool(data),
+        "ok": ok,
+        **err_flags,
         "aweme_id": clean_id,
         "status_code": st,
         "message": err or str(data.get("status_msg") or ("Không phát hiện hạn chế" if not restrictions else f"Có {len(restrictions)} mục hạn chế")),

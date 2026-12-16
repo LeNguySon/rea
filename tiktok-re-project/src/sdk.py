@@ -374,7 +374,8 @@ def _attach_rotated_mobile_session_fields(
     *,
     always_include_keys: bool = False,
 ) -> dict[str, Any]:
-    snap = sdk.collected_keys_snapshot()
+    snap_fn = getattr(sdk, "collected_keys_snapshot", None)
+    snap = snap_fn() if callable(snap_fn) else {}
     client_cookies = sdk.client.export_cookies() if hasattr(sdk, "client") and hasattr(sdk.client, "export_cookies") else {}
     jar = getattr(sdk, "cookie_jar", None)
     jar_cookies = jar.export_dict() if jar is not None and hasattr(jar, "export_dict") else {}

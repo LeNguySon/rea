@@ -187,7 +187,7 @@ class TikTokChallengeAndTuringSuite:
 
     def inspect_response(self, resp: ApiResponse) -> ChallengeInterceptReport:
         """Inspect HTTP status, headers, and JSON body of an `ApiResponse` for active challenges."""
-        low_hdrs = {k.lower(): str(v) for k, v in (resp.headers or {}).items()}
+        low_hdrs = {k.lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
         log_id = low_hdrs.get("x-tt-logid") or low_hdrs.get("x-tt-log-id") or ""
 
         guard_res: int | None = None
@@ -196,11 +196,13 @@ class TikTokChallengeAndTuringSuite:
             guard_res = int(raw_guard.strip())
 
         data: dict[str, Any] = {}
-        if isinstance(resp.json_data, dict):
-            data = resp.json_data
-        elif resp.body:
+        raw_json = getattr(resp, "json_data", None)
+        raw_body = getattr(resp, "body", b"")
+        if isinstance(raw_json, dict):
+            data = raw_json
+        elif raw_body:
             try:
-                parsed = json.loads(resp.body.decode("utf-8", errors="replace"))
+                parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
                 if isinstance(parsed, dict):
                     data = parsed
             except Exception:
@@ -7492,6 +7494,8 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
 
     def fetch_video_deep_analytics(self, aweme_id: str, *, tz_offset: int = 0) -> dict[str, Any]:
         """Fetch SEO search terms, retention drop-off curve, finish rate, traffic sources, and AI comment summary for a video."""
+        from .creator_cli_ops import _extract_api_error_msg, _is_mobile_only_mode, classify_creator_errors
+
         item_str = str(aweme_id)
         video_reqs = [
             {"insigh_type": "video_info", "aweme_id": item_str},
@@ -7509,15 +7513,21 @@ class TikTokStudioAnalyticsAndShadowbanSuite:
             },
         )
         res = resp.json_data if isinstance(resp.json_data, dict) else {}
+        err_msg = _extract_api_error_msg(resp, res)
+        any_ok = not bool(err_msg) and bool(res)
+        err_flags = classify_creator_errors([err_msg] if err_msg else [], any_available=any_ok)
         search_terms = parse_search_terms(res.get("item_search_terms"))
         traffic_matrix = parse_traffic_source_matrix(res.get("video_traffic_source_percent_realtime"))
         retention = parse_retention_data(
             res.get("video_retention_rate_realtime"),
             res.get("video_finish_rate_realtime"),
         )
-        ai_comments = self.fetch_ai_comment_overview(aweme_id)
+        ai_comments = {} if _is_mobile_only_mode() else self.fetch_ai_comment_overview(aweme_id)
         return {
             "aweme_id": str(aweme_id),
+            "available": any_ok,
+            "message": err_msg,
+            **err_flags,
             "search_terms": search_terms,
             "traffic_sources": traffic_matrix,
             "shadowban_eval": evaluate_fyf_shadowban_from_traffic(traffic_matrix),

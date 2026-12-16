@@ -1274,10 +1274,15 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
             sp.add_argument("--include-videos", action="store_true", help="Include creator remote videos in stats output")
             sp.add_argument("--videos-size", type=int, default=50, help="Max remote videos to fetch when --include-videos is set")
             sp.add_argument("--include-privacy-inbox", action="store_true", help="Include privacy settings, inbox counts, and mobile wallet")
+            sp.add_argument("--include-notices", action="store_true", help="Include creator system & policy notices in stats output")
         sp.add_argument("--json", action="store_true")
 
     p_cvid = sub_cr.add_parser("videos", help="List creator published videos from TikTok Studio")
     p_cvid.add_argument("--cursor", type=int, default=0)
+    p_cvid.add_argument("--priv-cursor", type=int, default=None)
+    p_cvid.add_argument("--no-pub-more", action="store_true")
+    p_cvid.add_argument("--no-priv-more", action="store_true")
+    p_cvid.add_argument("--skip-violations", action="store_true")
     p_cvid.add_argument("--size", type=int, default=50)
     p_cvid.add_argument("--account-id", type=str, default="")
     _add_creator_net_args(p_cvid)
@@ -2260,7 +2265,12 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         tg_res_raw = low_hdrs.get("tt-ticket-guard-result", "").strip()
         tg_res = int(tg_res_raw) if tg_res_raw.lstrip("-").isdigit() else None
         zti_hdr = low_hdrs.get("x-tt-passport-ztis", "").strip()
-        ch = sdk.challenge_suite.inspect_response(resp)
+        ch_suite = getattr(sdk, "challenge_suite", None)
+        if ch_suite is None:
+            from .feature_suites import TikTokChallengeAndTuringSuite
+
+            ch_suite = TikTokChallengeAndTuringSuite(sdk)
+        ch = ch_suite.inspect_response(resp)
         is_zti = zti_hdr == "2" or tg_res in (1101, 1103)
         ok = resp.status_code == 200 and code_num == 0 and not ch.is_challenge and not is_zti
         data["success"] = ok
@@ -2379,6 +2389,7 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             include_videos = bool(getattr(args, "include_videos", False)) if subact == "stats" else False
             videos_size = max(1, min(100, int(getattr(args, "videos_size", 50) or 50)))
             include_privacy_inbox = bool(getattr(args, "include_privacy_inbox", False)) if subact == "stats" else False
+            include_notices = bool(getattr(args, "include_notices", False)) if subact == "stats" else False
             report_dict = build_full_creator_stats(
                 sdk,
                 profile_id=getattr(args, "profile", 0),
@@ -2387,70 +2398,91 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 include_videos=include_videos,
                 videos_size=videos_size,
                 include_privacy_inbox=include_privacy_inbox,
+                include_notices=include_notices,
             )
             if subact in ("analytics", "monetization"):
-                print(json_dumps_pretty(report_dict[subact]))
+                sub_out = dict(report_dict[subact])
+                _attach_rotated_mobile_session_fields(sub_out, sdk)
+                print(json_dumps_pretty(sub_out))
             else:
                 _attach_rotated_mobile_session_fields(report_dict, sdk)
                 print(json_dumps_pretty(report_dict))
             return 0
         if subact == "videos":
             from .creator_cli_ops import fetch_remote_creator_videos, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
 
+            raw_priv_cur = getattr(args, "priv_cursor", None)
             out = fetch_remote_creator_videos(
                 sdk,
                 cursor=int(getattr(args, "cursor", 0) or 0),
+                priv_cursor=int(raw_priv_cur) if raw_priv_cur is not None else None,
+                pub_has_more=not bool(getattr(args, "no_pub_more", False)),
+                priv_has_more=not bool(getattr(args, "no_priv_more", False)),
+                skip_violations=bool(getattr(args, "skip_violations", False)),
                 size=int(getattr(args, "size", 50) or 50),
             )
+            _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
             return 0
         if subact == "video-insights":
             from .creator_cli_ops import json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
 
             out = sdk.studio_analytics_suite.fetch_video_deep_analytics(
                 str(args.aweme_id),
                 tz_offset=int(getattr(args, "tz_offset", 0) or 0),
             )
+            _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
             return 0
         if subact == "video-visibility":
             from .creator_cli_ops import json_dumps_pretty, set_remote_video_visibility_cli
+            from .sdk import _attach_rotated_mobile_session_fields
 
             out = set_remote_video_visibility_cli(
                 sdk,
                 aweme_id=str(args.aweme_id),
                 privacy=str(args.privacy),
             )
+            _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
             return 0 if out.get("ok") else 1
         if subact == "video-delete":
             from .creator_cli_ops import delete_remote_video_cli, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
 
             out = delete_remote_video_cli(
                 sdk,
                 aweme_id=str(args.aweme_id),
                 confirmed=bool(getattr(args, "yes", False)),
             )
+            _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
             return 0 if out.get("ok") else 1
         if subact == "violations":
             from .creator_cli_ops import fetch_violations_and_health, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
 
             out = fetch_violations_and_health(sdk, account_id=getattr(args, "account_id", "") or sdk.device_id)
+            _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
             return 0
         if subact == "notices":
             from .creator_cli_ops import fetch_creator_notices, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
 
             out = fetch_creator_notices(
                 sdk,
                 count=int(getattr(args, "count", 25) or 25),
                 approve_notice_id=str(getattr(args, "approve_id", "") or ""),
             )
+            _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
             return 0
         if subact == "appeal-video":
             from .creator_cli_ops import json_dumps_pretty, submit_video_appeal_cli
+            from .sdk import _attach_rotated_mobile_session_fields
 
             note_text = ""
             note_file = str(getattr(args, "note_file", "") or "").strip()
@@ -2466,31 +2498,38 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 reason_code=int(getattr(args, "reason_code", 1) or 1),
                 appeal_text=note_text,
             )
+            _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
             return 0 if out.get("ok") else 1
         if subact == "appeal-status":
             from .creator_cli_ops import check_video_appeal_status_cli, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
 
             out = check_video_appeal_status_cli(
                 sdk,
                 aweme_id=str(getattr(args, "aweme_id", "") or ""),
                 account_id=str(getattr(args, "account_id", "") or sdk.device_id),
             )
+            _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
             return 0
         if subact == "privacy-inbox":
             from .creator_cli_ops import fetch_account_privacy_inbox, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
 
             out = fetch_account_privacy_inbox(sdk)
+            _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
             return 0 if out.get("available") else 1
         if subact == "video-restriction":
             from .creator_cli_ops import fetch_video_restriction_cli, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
 
             out = fetch_video_restriction_cli(
                 sdk,
                 aweme_id=str(getattr(args, "aweme_id", "") or ""),
             )
+            _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
             return 0 if out.get("ok") else 1
 

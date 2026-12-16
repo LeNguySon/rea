@@ -1513,6 +1513,297 @@ def test_tiktok_interact_like_comment_and_comments_replies_dry_run_and_normalize
         assert rep_json["items"][0]["reply_id"] == "7712232125274424094"
 
 
+def test_mobile_only_stats_resolves_country_from_profile_includes_notices_and_caps_violation_details() -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class _MobileOnlySdk(_FakeSdk):
+        def __init__(self) -> None:
+            super().__init__()
+            self.profile = SimpleNamespace(region="US", language="en")
+            self.studio_analytics_suite = SimpleNamespace(
+                fetch_studio_overview_insights=lambda **_kw: {
+                    "follower_num_history": [{"value": 20500}],
+                    "vv_history": [{"date": 1795651200, "value": 250000}],
+                    "like_history": [{"value": 9400}],
+                },
+                fetch_audience_intelligence=lambda **_kw: {"demographics": {"follower_countries": []}},
+            )
+
+        def call_catalog(self, name: str, **kw):
+            calls.append((name, kw))
+            if name == "user_profile_self_v1":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "user": {
+                            "region": "de",
+                            "follower_count": 20500,
+                            "total_favorited": 9400,
+                            "aweme_count": 18,
+                            "unique_id": "de_creator",
+                        }
+                    },
+                    error="",
+                )
+            if name == "violation_list_v1":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "violation_infos": [
+                            {
+                                "aweme_id": f"7400000000{i:02d}",
+                                "violation_id": f"viol-{i:02d}",
+                                "violation_type": "unoriginal_content",
+                                "reason_description": "Clip trung",
+                                "disqualified_timestamp": 1795651200 - i * 60,
+                                "appeal_status": "NOT_SUBMITTED",
+                            }
+                            for i in range(15)
+                        ]
+                    },
+                    error="",
+                )
+            if name == "creator_monetization_violation_detail":
+                params = kw.get("params") or {}
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "aweme_id": params.get("aweme_id", ""),
+                        "violation_id": params.get("violation_id", ""),
+                        "matched_start_sec": 5.0,
+                        "matched_end_sec": 15.0,
+                        "similarity_score": 0.91,
+                        "attempts_remaining": 1,
+                        "can_appeal": True,
+                    },
+                    error="",
+                )
+            if name == "mobile_wallet_total_balance":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={"data": {"total_balance": "42.75", "currency": "EUR", "has_bound_pi": True, "kyc_status": "VERIFIED"}},
+                    error="",
+                )
+            if name in ("notice_count", "notice_multi"):
+                return super().call_catalog(name, **kw)
+            return SimpleNamespace(status_code=200, json_data={"status_code": 0}, error="")
+
+    sdk = _MobileOnlySdk()
+    with patch("src.creator_cli_ops._is_mobile_only_mode", return_value=True):
+        rep = build_full_creator_stats(sdk, account_id="acc_de", include_notices=True)  # type: ignore[arg-type]
+
+    assert rep["analytics"]["account_country"] == "DE"
+    m10n_calls = [kw for name, kw in calls if name.startswith("mobile_m10n_")]
+    assert len(m10n_calls) == 4
+    for kw in m10n_calls:
+        assert kw.get("params") == {"region": "DE"}
+
+    detail_calls = [name for name, _ in calls if name == "creator_monetization_violation_detail"]
+    assert len(detail_calls) == 8
+    assert len(rep["health"]["violations"]) == 15
+    assert rep["notices"]["available"] is True
+    assert rep["notices"]["notices"][0]["notice_id"] == "n-1"
+    assert rep["monetization"]["paypal_status"] == "BOUND"
+    assert rep["monetization"]["kyc_status"] == "VERIFIED"
+
+
+def test_mobile_videos_pagination_separates_public_and_private_cursors_and_skip_violations() -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class _VideoPageSdk(_FakeSdk):
+        def call_catalog(self, name: str, **kw):
+            calls.append((name, kw))
+            params = kw.get("params") or {}
+            if name == "user_posts":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "aweme_list": [
+                            {
+                                "aweme_id": f"pub_{params.get('max_cursor')}",
+                                "desc": "Pub video",
+                                "video": {"duration": 65000},
+                                "status": {"private_status": 0},
+                                "statistics": {"play_count": 500},
+                                "create_time": 1795650000,
+                            }
+                        ],
+                        "has_more": True,
+                        "max_cursor": 1795600000,
+                    },
+                    error="",
+                )
+            if name == "user_private_posts":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "aweme_list": [
+                            {
+                                "aweme_id": f"priv_{params.get('max_cursor')}",
+                                "desc": "Priv video",
+                                "video": {"duration": 61000},
+                                "status": {"private_status": 1},
+                                "statistics": {"play_count": 10},
+                                "create_time": 1795640000,
+                            }
+                        ],
+                        "has_more": False,
+                        "max_cursor": 999111,
+                    },
+                    error="",
+                )
+            return SimpleNamespace(status_code=200, json_data={}, error="")
+
+    sdk = _VideoPageSdk()
+    with patch("src.creator_cli_ops._is_mobile_only_mode", return_value=True):
+        p1 = fetch_remote_creator_videos(
+            sdk,  # type: ignore[arg-type]
+            cursor=100,
+            priv_cursor=222,
+            pub_has_more=True,
+            priv_has_more=True,
+            skip_violations=True,
+        )
+        assert p1["pub_has_more"] is True
+        assert p1["priv_has_more"] is False
+        assert p1["next_cursor"] == 1795600000
+        assert p1["next_priv_cursor"] == 999111
+        pub_call = [kw for n, kw in calls if n == "user_posts"][-1]
+        priv_call = [kw for n, kw in calls if n == "user_private_posts"][-1]
+        assert (pub_call.get("params") or {}).get("max_cursor") == "100"
+        assert (priv_call.get("params") or {}).get("max_cursor") == "222"
+        assert not any(n in ("violation_list_v1", "mobile_moderation_penalties", "creator_monetization_violations") for n, _ in calls)
+
+        calls.clear()
+        p2 = fetch_remote_creator_videos(
+            sdk,  # type: ignore[arg-type]
+            cursor=1795600000,
+            priv_cursor=999111,
+            pub_has_more=True,
+            priv_has_more=False,
+            skip_violations=True,
+        )
+        assert p2["item_count"] == 1
+        assert [n for n, _ in calls] == ["user_posts"]
+
+
+def test_video_deep_analytics_skips_web_ai_comments_in_mobile_only_and_classifies_errors() -> None:
+    from src.feature_suites import TikTokStudioAnalyticsAndShadowbanSuite
+
+    called_endpoints: list[str] = []
+
+    class _InsightSdk:
+        def __init__(self, *, expired: bool = False) -> None:
+            self.profile = SimpleNamespace(language="vi", region="VN")
+            self._expired = expired
+
+        def call_catalog(self, name: str, **_kw):
+            called_endpoints.append(name)
+            if self._expired:
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={"status_code": 8, "status_msg": "Login expired"},
+                    error="Login expired",
+                )
+            return SimpleNamespace(
+                status_code=200,
+                json_data={
+                    "status_code": 0,
+                    "item_search_terms": [{"search_term": "huong dan", "rate": 0.55}],
+                    "video_finish_rate_realtime": {"value": 0.312},
+                },
+                error="",
+            )
+
+    suite_ok = TikTokStudioAnalyticsAndShadowbanSuite(_InsightSdk(expired=False))  # type: ignore[arg-type]
+    with patch("src.remote_mobile_signer.is_cloud_mobile_signing_enabled", return_value=True):
+        out_ok = suite_ok.fetch_video_deep_analytics("7700112233")
+    assert called_endpoints == ["data_insight_v2"]
+    assert "creator_ai_comment_overview" not in called_endpoints
+    assert out_ok["session_expired"] is False
+
+    called_endpoints.clear()
+    suite_exp = TikTokStudioAnalyticsAndShadowbanSuite(_InsightSdk(expired=True))  # type: ignore[arg-type]
+    with patch("src.remote_mobile_signer.is_cloud_mobile_signing_enabled", return_value=True):
+        out_exp = suite_exp.fetch_video_deep_analytics("7700112233")
+    assert called_endpoints == ["data_insight_v2"]
+    assert out_exp["session_expired"] is True
+
+
+def test_all_tiktok_creator_subcommands_attach_rotated_mobile_session_and_new_cli_flags(tmp_path: Path) -> None:
+    class _RotatingSdk(_FakeSdk):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cookie_jar = SimpleNamespace(
+                export_dict=lambda: {"sessionid": "rot_sid_99", "uid_tt": "100998877", "store-idc": "useast2a"}
+            )
+
+        def collected_keys_snapshot(self) -> dict[str, str]:
+            return {"x_tt_token": "rot_xtt_99", "cmpl_token": "rot_cmpl_99", "store_idc": "useast2a"}
+
+    sdk = _RotatingSdk()
+    parser = _build_parser()
+    note_file = tmp_path / "note.txt"
+    note_file.write_text("Original content", encoding="utf-8")
+
+    commands = [
+        ["tiktok-creator", "stats", "--include-notices", "--json"],
+        ["tiktok-creator", "videos", "--cursor", "50", "--priv-cursor", "10", "--no-priv-more", "--skip-violations", "--json"],
+        ["tiktok-creator", "video-insights", "--aweme-id", "739900112233", "--json"],
+        ["tiktok-creator", "video-visibility", "--aweme-id", "739900112233", "--privacy", "private", "--json"],
+        ["tiktok-creator", "video-delete", "--aweme-id", "739900112233", "--yes", "--json"],
+        ["tiktok-creator", "violations", "--json"],
+        ["tiktok-creator", "notices", "--json"],
+        ["tiktok-creator", "appeal-video", "--aweme-id", "739900112233", "--violation-id", "v-01", "--note-file", str(note_file), "--json"],
+        ["tiktok-creator", "appeal-status", "--aweme-id", "739900112233", "--json"],
+        ["tiktok-creator", "privacy-inbox", "--json"],
+        ["tiktok-creator", "video-restriction", "--aweme-id", "739900112233", "--json"],
+    ]
+
+    for argv in commands:
+        buf = io.StringIO()
+        with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk), redirect_stdout(buf):
+            dispatch_legacy_cli_command(parser.parse_args(argv))
+        payload = json.loads(buf.getvalue())
+        assert payload.get("session_id") == "rot_sid_99", f"missing rotated session_id for {argv}"
+        assert payload.get("x_tt_token") == "rot_xtt_99", f"missing rotated x_tt_token for {argv}"
+        assert "sessionid=rot_sid_99" in str(payload.get("mobile_cookie_header", "")), f"missing cookie header for {argv}"
+
+
+def test_reviewer_regressions_strict_wallet_bool_appeal_fail_closed_and_partial_violations_incomplete() -> None:
+    from src.creator_cli_ops import _extract_mobile_wallet_payout_and_kyc
+
+    pp, _, kyc = _extract_mobile_wallet_payout_and_kyc(
+        {"has_bound_pi": "false", "ppl_account": "0", "is_kyc_passed": "false"}
+    )
+    assert pp == "UNBOUND"
+    assert kyc == "UNVERIFIED"
+
+    class _EmptyAppealSdk(_FakeSdk):
+        def call_catalog(self, name: str, **kw):
+            if name == "creator_monetization_appeal":
+                return SimpleNamespace(status_code=200, json_data={}, error="", headers={"content-type": "text/html"}, body=b"<html>waf</html>")
+            if name == "violation_list_v1":
+                return SimpleNamespace(status_code=502, json_data={}, error="HTTP 502 Bad Gateway")
+            if name == "creator_monetization_violations":
+                return SimpleNamespace(status_code=200, json_data={"status_code": 0, "violation_infos": []}, error="")
+            if name == "mobile_moderation_penalties":
+                return SimpleNamespace(status_code=200, json_data={"status_code": 0}, error="")
+            return super().call_catalog(name, **kw)
+
+    sdk = _EmptyAppealSdk()
+    appeal_out = submit_video_appeal_cli(sdk, aweme_id="7001", violation_id="v1")  # type: ignore[arg-type]
+    assert appeal_out["ok"] is False
+    assert appeal_out["status"] == "rejected"
+    assert appeal_out["waf_blocked"] is True
+
+    with patch("src.creator_cli_ops._is_mobile_only_mode", return_value=True):
+        health = fetch_violations_and_health(sdk)  # type: ignore[arg-type]
+    assert health["violations_complete"] is False
+
+
+
+
 
 
 
