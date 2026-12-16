@@ -3973,6 +3973,7 @@ def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
                 or "--proxy" in str_args
             )
             _ec, formatted = format_transport_error_detail(exc, proxy_active=proxy_active)
+            err_text = formatted if _ec != 0 else f"{type(exc).__name__}: {formatted}"
             cap_err.write(f"{type(exc).__name__}: {formatted}\n")
             if not cap_out.getvalue().strip():
                 cap_out.write(
@@ -3982,7 +3983,7 @@ def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
                             "is_ambiguous": False,
                             "error_code": _ec or -99,
                             "message": formatted,
-                            "error_message": formatted,
+                            "error_message": err_text,
                         },
                         ensure_ascii=False,
                     )
