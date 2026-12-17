@@ -4556,7 +4556,7 @@ class TikTokAdvancedVideoManager:
 
     @staticmethod
     def _utf16_offset(text: str, py_index: int) -> int:
-        return len(text[:py_index].encode("utf-16-le")) // 2
+        return TikTokVideoUploadEngine._utf16_offset(text, py_index)
 
     @staticmethod
     def parse_caption_text_extra(caption: str) -> list[dict[str, Any]]:
@@ -4588,13 +4588,14 @@ class TikTokAdvancedVideoManager:
         ts: int | None = None,
     ) -> dict[str, Any]:
         """Prepare `/aweme/v1/create/aweme/` video publication request with parsed `text_extra` spans."""
-        text_extra = self.parse_caption_text_extra(spec.caption)
+        clean_caption = TikTokVideoUploadEngine._sanitize_unicode_text(spec.caption)
+        text_extra = self.parse_caption_text_extra(clean_caption)
         is_priv = "1" if spec.privacy == VideoPrivacy.PRIVATE else ("2" if spec.privacy == VideoPrivacy.FRIENDS else "0")
         payload: dict[str, str] = {
             "video_id": spec.video_id,
             "material_id": spec.video_id,
             "new_sdk": "1",
-            "text": spec.caption,
+            "text": clean_caption,
             "text_extra": json.dumps(text_extra, separators=(",", ":")),
             "privacy_level": str(int(spec.privacy)),
             "is_private": is_priv,
@@ -4619,12 +4620,13 @@ class TikTokAdvancedVideoManager:
         ts: int | None = None,
     ) -> dict[str, Any]:
         """Prepare `/aweme/v1/create/aweme/` scheduled publication request (`schedule_time`, `post_mode=1`)."""
-        text_extra = self.parse_caption_text_extra(spec.caption)
+        clean_caption = TikTokVideoUploadEngine._sanitize_unicode_text(spec.caption)
+        text_extra = self.parse_caption_text_extra(clean_caption)
         payload: dict[str, str] = {
             "video_id": spec.video_id,
             "material_id": spec.video_id,
             "new_sdk": "1",
-            "text": spec.caption,
+            "text": clean_caption,
             "text_extra": json.dumps(text_extra, separators=(",", ":")),
             "privacy_level": str(int(spec.privacy)),
             "allow_comment": "1" if spec.allow_comment else "0",
@@ -4689,13 +4691,14 @@ class TikTokAdvancedVideoManager:
         ts: int | None = None,
     ) -> dict[str, Any]:
         """Prepare post-publish caption/hashtag edit (`/tiktok/post/edit/v1/` by default, or legacy `/aweme/v1/aweme/modify/post/`)."""
-        text_extra = self.parse_caption_text_extra(new_caption)
+        clean_caption = TikTokVideoUploadEngine._sanitize_unicode_text(new_caption)
+        text_extra = self.parse_caption_text_extra(clean_caption)
         endpoint = "post_edit_v1" if use_dex_edit_v1 else "modify_post_metadata"
         return self.sdk.prepare_catalog_request(
             endpoint,
             payload={
                 "aweme_id": str(aweme_id),
-                "text": new_caption,
+                "text": clean_caption,
                 "text_extra": json.dumps(text_extra, separators=(",", ":")),
             },
             ts=ts,
@@ -5230,7 +5233,15 @@ class TikTokCreatorReapplyEngine:
             package_name,
         ]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0, check=False)
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10.0,
+                check=False,
+            )
             return res.returncode == 0, res.stdout.strip() or res.stderr.strip()
         except Exception as exc:
             return False, str(exc)
@@ -8012,6 +8023,8 @@ def probe_video_metadata(video_path_or_bytes: str | Any) -> dict[str, int]:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=6.0,
             check=False,
         )
@@ -8234,6 +8247,8 @@ def sanitize_video_for_upload(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_sec,
             check=False,
         )
@@ -8254,6 +8269,8 @@ def sanitize_video_for_upload(
                 retry_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=max(timeout_sec, 180.0),
                 check=False,
             )
@@ -8551,7 +8568,7 @@ class TikTokVideoUploadOrchestrator:
     ) -> ExtendedPublishVideoSpec:
         """Build a 28-field `ExtendedPublishVideoSpec` from a `VideoUploadTask` and probed MP4 box dimensions."""
         meta = video_meta or {"width": 720, "height": 1280, "duration_ms": 7000}
-        full_text = task.full_caption
+        full_text = TikTokVideoUploadEngine._sanitize_unicode_text(task.full_caption)
         spans = self.sdk.advanced_video_manager.parse_caption_text_extra(full_text)
         has_hashtag = 1 if any(s.get("type") == 1 for s in spans) else 0
         hw_codec = VideoPublishHardwareCodecEnricher.select_hardware_video_codec(self.sdk.profile)
@@ -8605,7 +8622,7 @@ class TikTokVideoUploadOrchestrator:
         matching `v3_engine_js.py:947-1004`."""
         meta = video_meta or {"width": 720, "height": 1280, "duration_ms": 7000}
         cid = creation_id or task.creation_id or str(uuid.uuid4())
-        full_text = task.full_caption
+        full_text = TikTokVideoUploadEngine._sanitize_unicode_text(task.full_caption)
         text_extra = self.sdk.advanced_video_manager.parse_caption_text_extra(full_text)
         vis = int(task.privacy)
         is_self_only = vis == int(VideoPrivacy.PRIVATE)

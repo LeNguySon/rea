@@ -9,7 +9,7 @@ os.environ["TIKTOK_REMOTE_SIGN_ONLY"] = "1"
 
 
 def _force_utf8_stdio() -> None:
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             try:

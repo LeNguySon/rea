@@ -2638,17 +2638,55 @@ class TikTokVideoUploadEngine:
         }
 
     @staticmethod
+    def _sanitize_unicode_text(text: str) -> str:
+        if not text:
+            return ""
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+    @staticmethod
+    def _is_hashtag_start_char(ch: str) -> bool:
+        import unicodedata
+
+        return ch == "_" or unicodedata.category(ch)[0] in ("L", "N")
+
+    @staticmethod
+    def _is_hashtag_token_char(ch: str) -> bool:
+        import unicodedata
+
+        return ch in ("_", "\u200c") or unicodedata.category(ch)[0] in ("L", "N", "M")
+
+    @classmethod
+    def _iter_hashtag_spans(cls, text: str) -> list[tuple[int, int, str, str]]:
+        out: list[tuple[int, int, str, str]] = []
+        n = len(text)
+        i = 0
+        while i < n:
+            if text[i] == "#":
+                prev_blocks = i > 0 and (text[i - 1] == "/" or cls._is_hashtag_token_char(text[i - 1]))
+                if not prev_blocks and i + 1 < n and cls._is_hashtag_start_char(text[i + 1]):
+                    j = i + 2
+                    while j < n and cls._is_hashtag_token_char(text[j]):
+                        j += 1
+                    out.append((i, j, text[i + 1 : j], text[i:j]))
+                    i = j
+                    continue
+            i += 1
+        return out
+
+    @staticmethod
     def _utf16_offset(text: str, idx: int) -> int:
-        return len(text[:idx].encode("utf-16-le")) // 2
+        clean = TikTokVideoUploadEngine._sanitize_unicode_text(text[:idx])
+        return len(clean.encode("utf-16-le")) // 2
 
     @classmethod
     def build_caption_markup_and_text_extra(cls, caption: str) -> tuple[str, list[dict[str, Any]]]:
         """Build TikTok v40 Android `<h id="N">#tag</h>` `markup_text` and rich `text_extra` spans."""
         if not caption:
             return "", []
-        matches: list[tuple[int, int, int, str, str]] = []
-        for m in re.finditer(r"(?<![\w/])#([\w\u4e00-\u9fa5]+)", caption):
-            matches.append((m.start(), m.end(), 1, m.group(1), m.group(0)))
+        caption = cls._sanitize_unicode_text(caption)
+        matches: list[tuple[int, int, int, str, str]] = [
+            (start, end, 1, name, raw_tok) for start, end, name, raw_tok in cls._iter_hashtag_spans(caption)
+        ]
         for m in re.finditer(r"(?<![\w.])@([\w.]+)", caption):
             matches.append((m.start(), m.end(), 0, m.group(1), m.group(0)))
         matches.sort(key=lambda item: item[0])
@@ -2714,7 +2752,8 @@ class TikTokVideoUploadEngine:
         )
         c2pa_val = spec.c2pa_manifest if (spec.c2pa_manifest and spec.c2pa_manifest != "{}") else c2pa_default
         bitrate_kbps = max(1, int(spec.video_bitrate) // 1000) if int(spec.video_bitrate) > 10000 else max(1, int(spec.video_bitrate))
-        markup_text, text_extra_spans = TikTokVideoUploadEngine.build_caption_markup_and_text_extra(spec.caption)
+        clean_caption = TikTokVideoUploadEngine._sanitize_unicode_text(spec.caption)
+        markup_text, text_extra_spans = TikTokVideoUploadEngine.build_caption_markup_and_text_extra(clean_caption)
         shoot_pub_ms = int(
             max(18_000, round(max(float(spec.upload_dur_sec), 0.0) * 1000.0) + random.randint(15_000, 65_000))
         )
@@ -2730,9 +2769,9 @@ class TikTokVideoUploadEngine:
             "content_type": "video",
             "now_media_type": "post",
             "cover_tsp": str(spec.cover_tsp),
-            "text": spec.caption,
+            "text": clean_caption,
             "markup_text": markup_text,
-            "caption_word_cnt": str(len(spec.caption)),
+            "caption_word_cnt": str(len(clean_caption)),
             "text_added": "0",
             "text_extra": json.dumps(text_extra_spans, separators=(",", ":")),
             "privacy_setting": str(int(spec.privacy)),

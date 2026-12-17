@@ -3919,11 +3919,22 @@ def _make_upload_progress_reporter(stream: Any = None) -> Any:
     return _report
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
     import contextlib
     import io
     import os
 
+    _ensure_utf8_stdio()
     real_stdout = sys.stdout
     real_stderr = sys.stderr
     real_stdout.write(json.dumps({"ready": True}) + "\n")
@@ -4024,6 +4035,7 @@ def _run_worker_daemon(parser: argparse.ArgumentParser) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_stdio()
     parser = _build_cli_parser()
     args = parser.parse_args(argv)
     if args.cmd == "worker-daemon":
@@ -4676,6 +4688,21 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         print(json.dumps(safe_plan, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "upload-video":
+        if args.live:
+            live_video_raw = str(getattr(args, "video", "") or "").strip()
+            live_video_path = Path(live_video_raw) if live_video_raw else None
+            if live_video_path is None or not live_video_path.is_file() or live_video_path.stat().st_size <= 0:
+                err_out = {
+                    "success": False,
+                    "is_ambiguous": False,
+                    "cookie_elevated": False,
+                    "error_code": 2,
+                    "error_message": (
+                        f"Không tìm thấy tệp video gốc hoặc tệp video rỗng trên ổ đĩa: {live_video_raw or '(trống)'}"
+                    ),
+                }
+                print(json.dumps(err_out, indent=2, ensure_ascii=False))
+                return 1
         if args.live and int(getattr(args, "schedule_time", 0) or 0) > 0 and not args.studio_web:
             err_out = {
                 "success": False,
@@ -4782,7 +4809,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 sdk.ensure_session_trust_ready(dwell_sec=1.2, send_applog=True)
                 session_warmed = True
             res = sdk.upload_video(
-                video_path=args.video,
+                video_path=live_video_raw if args.live else args.video,
                 caption=args.caption,
                 tags=tag_list,
                 privacy=VideoPrivacy(args.privacy),
