@@ -147,6 +147,75 @@ class MultilingualUnicodePathsTests(unittest.TestCase):
         self.assertIn(b"v24044test", encoded)
         self.assertNotIn("\udc90", form["text"])
 
+    def test_leading_hyphen_and_extreme_special_char_filename_via_worker_daemon_and_ffprobe(self) -> None:
+        from src.feature_suites import (
+            _normalize_local_media_path,
+            extract_video_poster_bytes,
+            probe_video_metadata,
+        )
+
+        self.assertEqual(
+            _normalize_local_media_path(r"\\?\UNC\nas01\videos\Đại_東京_🎬.mp4", resolve_fs=False),
+            r"\\nas01\videos\Đại_東京_🎬.mp4",
+        )
+
+        with tempfile.TemporaryDirectory(prefix="tup_spec_") as tmp:
+            special_dir = Path(tmp) / "Thư Mục #1 [100%] $50 A&B O'Reilly (v2) @shop; ~test_東京_🎬"
+            special_dir.mkdir(parents=True, exist_ok=True)
+            hyphen_name = "- #1 [1080p] 100% $50 A&B O'Reilly (v2) @shop; ~test_Đại_東京_🎬.mp4"
+            mp4 = special_dir / hyphen_name
+            real_bytes = MIN_MP4_HEADER_BYTES + (b"\x00" * 1024)
+            mp4.write_bytes(real_bytes)
+
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(special_dir)
+                meta = probe_video_metadata(hyphen_name)
+                self.assertGreater(meta["width"], 0)
+                _ = extract_video_poster_bytes(hyphen_name, timeout_sec=2.0)
+            finally:
+                os.chdir(prev_cwd)
+
+            db_path = special_dir / "-devices #1 [100%]_Đại_🎬.sqlite"
+            proc = subprocess.Popen(
+                [sys.executable, "-u", "-m", "src.sdk", "worker-daemon"],
+                cwd=str(REPO_ROOT),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self._clean_non_utf8_env(),
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                self.assertEqual(json.loads(proc.stdout.readline().decode("utf-8")).get("ready"), True)
+                req = {
+                    "args": [
+                        f"--db={db_path}",
+                        "--region=US",
+                        "upload-video",
+                        f"--video={mp4}",
+                        "--caption=-- SALE 50% -- Đại gia 100% $50 A&B #shortvideo",
+                        "--tags=-fyp,100%",
+                        "--privacy=2",
+                        "--no-sanitize",
+                    ],
+                    "env": {},
+                }
+                proc.stdin.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+                resp = json.loads(proc.stdout.readline().decode("utf-8"))
+                self.assertEqual(resp["exit_code"], 0, msg=f"stderr={resp.get('stderr')}")
+                out = json.loads(resp["stdout"])
+                self.assertTrue(out["success"])
+                self.assertEqual(out["total_bytes"], len(real_bytes))
+            finally:
+                proc.stdin.close()
+                proc.terminate()
+                proc.wait(timeout=5)
+                proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

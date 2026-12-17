@@ -7988,6 +7988,20 @@ def parse_mp4_box_metadata(video_path_or_bytes: str | Any) -> dict[str, int] | N
     return None
 
 
+def _normalize_local_media_path(video_path: str | Any, *, resolve_fs: bool = True) -> str:
+    from pathlib import Path
+
+    raw = str(Path(video_path).resolve()) if resolve_fs else str(video_path)
+    if raw.upper().startswith("\\\\?\\UNC\\"):
+        unc_tail = raw[8:]
+        if len(unc_tail) + 2 < 259:
+            return "\\\\" + unc_tail
+        return raw
+    if raw.startswith("\\\\?\\") and len(raw) - 4 < 259:
+        return raw[4:]
+    return raw
+
+
 def probe_video_metadata(video_path_or_bytes: str | Any) -> dict[str, int]:
     """Return video `width`, `height`, and `duration_ms`, preferring pure-Python MP4 box parsing
     and falling back to `ffprobe` or portrait 720x1280 / 7000ms defaults (`v3_hybrid_uploader.py:172-218`)."""
@@ -8001,8 +8015,8 @@ def probe_video_metadata(video_path_or_bytes: str | Any) -> dict[str, int]:
         return mp4_meta
     if isinstance(video_path_or_bytes, (bytes, bytearray, memoryview)):
         return default_meta
-    p = Path(video_path_or_bytes)
-    if not p.is_file():
+    p_str = _normalize_local_media_path(video_path_or_bytes)
+    if not Path(p_str).is_file():
         return default_meta
     ffprobe_bin = shutil.which("ffprobe")
     if not ffprobe_bin:
@@ -8019,7 +8033,8 @@ def probe_video_metadata(video_path_or_bytes: str | Any) -> dict[str, int]:
                 "stream=width,height,duration:format=duration",
                 "-of",
                 "json",
-                str(p),
+                "-i",
+                p_str,
             ],
             capture_output=True,
             text=True,
@@ -8218,9 +8233,9 @@ def sanitize_video_for_upload(
     import subprocess
     import tempfile
 
-    src = Path(video_path)
+    src = Path(_normalize_local_media_path(video_path))
     if not enabled or not src.is_file():
-        return SanitizedVideoResult(path=src, is_temp=False)
+        return SanitizedVideoResult(path=Path(video_path), is_temp=False)
     ffmpeg_bin = resolve_ffmpeg_binary()
     if ffmpeg_bin is None:
         if fail_closed:
@@ -8300,9 +8315,9 @@ def extract_video_poster_bytes(
     from pathlib import Path
     import subprocess
 
-    src = Path(video_path)
+    src_str = _normalize_local_media_path(video_path)
     ffmpeg_bin = resolve_ffmpeg_binary()
-    if ffmpeg_bin is None or not src.is_file():
+    if ffmpeg_bin is None or not Path(src_str).is_file():
         return b""
     for ss in (f"{max(0.0, float(seek_sec)):.2f}", "0.00"):
         try:
@@ -8315,7 +8330,7 @@ def extract_video_poster_bytes(
                     "-ss",
                     ss,
                     "-i",
-                    str(src),
+                    src_str,
                     "-frames:v",
                     "1",
                     "-q:v",
