@@ -113,7 +113,10 @@ class DeviceStore:
                     apk_last_update_time INTEGER NOT NULL DEFAULT 0,
                     user_period INTEGER NOT NULL DEFAULT 0,
                     last_seen_aweme_id TEXT NOT NULL DEFAULT '',
-                    ts_sign TEXT NOT NULL DEFAULT ''
+                    ts_sign TEXT NOT NULL DEFAULT '',
+                    sec_device_token TEXT NOT NULL DEFAULT '',
+                    sign_seq INTEGER NOT NULL DEFAULT 0,
+                    first_install_ms INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -180,6 +183,9 @@ class DeviceStore:
                 "user_period": "INTEGER NOT NULL DEFAULT 0",
                 "last_seen_aweme_id": "TEXT NOT NULL DEFAULT ''",
                 "ts_sign": "TEXT NOT NULL DEFAULT ''",
+                "sec_device_token": "TEXT NOT NULL DEFAULT ''",
+                "sign_seq": "INTEGER NOT NULL DEFAULT 0",
+                "first_install_ms": "INTEGER NOT NULL DEFAULT 0",
             }
             for col, typedef in new_cols.items():
                 if col not in existing:
@@ -195,6 +201,9 @@ class DeviceStore:
         status: str = "active",
         ecdsa_private_key_hex: str = "",
         ts_sign: str = "",
+        sec_device_token: str = "",
+        sign_seq: int = 0,
+        first_install_ms: int = 0,
         strict_immutability: bool = True,
     ) -> None:
         if not result.device_id or not result.install_id:
@@ -210,6 +219,13 @@ class DeviceStore:
         store_cc_val = result.store_country or ck.get("store-country-code", "")
         csrf_val = ck.get("passport_csrf_token") or ck.get("passport_csrf_token_default", "")
         cmpl_val = result.cmpl_token or ck.get("cmpl_token", "")
+        raw_prof_install = int(getattr(upgraded_profile, "apk_first_install_time", 0) or 0)
+        if 0 < raw_prof_install < 10_000_000_000:
+            raw_prof_install *= 1000
+        eff_first_install_ms = int(first_install_ms) if int(first_install_ms or 0) > 0 else (raw_prof_install if raw_prof_install > 0 else int(now * 1000))
+        raw_sec_tok = str(sec_device_token or "").strip()
+        eff_sec_tok = raw_sec_tok if (len(raw_sec_tok) <= 512 and all(0x20 <= ord(c) <= 0x7E for c in raw_sec_tok)) else ""
+        eff_sign_seq = max(0, int(sign_seq or 0))
         with self._conn() as conn:
             if strict_immutability:
                 prev_row = conn.execute(
@@ -242,8 +258,9 @@ class DeviceStore:
                     tnc_json, created_at, last_used_at, use_count,
                     ssid, passport_csrf_token, ecdsa_private_key_hex,
                     device_token, klink_egdi, x_tt_token, store_idc, store_country, cmpl_token,
-                    hardware_dna_hash, apk_last_update_time, user_period, ts_sign
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    hardware_dna_hash, apk_last_update_time, user_period, ts_sign,
+                    sec_device_token, sign_seq, first_install_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     install_id = excluded.install_id,
                     cdid = excluded.cdid,
@@ -268,7 +285,10 @@ class DeviceStore:
                     hardware_dna_hash = CASE WHEN devices.hardware_dna_hash != '' THEN devices.hardware_dna_hash ELSE excluded.hardware_dna_hash END,
                     apk_last_update_time = excluded.apk_last_update_time,
                     user_period = excluded.user_period,
-                    ts_sign = CASE WHEN excluded.ts_sign != '' THEN excluded.ts_sign ELSE devices.ts_sign END
+                    ts_sign = CASE WHEN excluded.ts_sign != '' THEN excluded.ts_sign ELSE devices.ts_sign END,
+                    sec_device_token = CASE WHEN excluded.sec_device_token != '' THEN excluded.sec_device_token ELSE devices.sec_device_token END,
+                    sign_seq = MAX(devices.sign_seq, excluded.sign_seq),
+                    first_install_ms = CASE WHEN devices.first_install_ms > 0 THEN devices.first_install_ms ELSE excluded.first_install_ms END
                 """,
                 (
                     result.device_id,
@@ -298,6 +318,9 @@ class DeviceStore:
                     upgraded_profile.effective_apk_last_update_time,
                     upgraded_profile.user_period,
                     ts_sign,
+                    eff_sec_tok,
+                    eff_sign_seq,
+                    eff_first_install_ms,
                 ),
             )
 
@@ -312,45 +335,55 @@ class DeviceStore:
             (row["hardware_dna_hash"] if "hardware_dna_hash" in row_keys else "")
             or compute_hardware_dna_hash(prof)
         )
-        return PersistedDevice(
-            profile=prof,
-            registration=DeviceRegistrationResult(**_dataclass_kwargs(DeviceRegistrationResult, r_dict)),
-            cookies=json.loads(row["cookies_json"] or "{}"),
-            tnc_data=json.loads(row["tnc_json"] or "{}"),
-            proxy=row["proxy"],
-            status=row["status"],
-            created_at=float(row["created_at"]),
-            last_used_at=float(row["last_used_at"]),
-            use_count=int(row["use_count"]),
-            trust_score=int(row["trust_score"] or 0),
-            warmup_stage=int(row["warmup_stage"] or 0),
-            session_key=row["session_key"] or "",
-            ssid=row["ssid"] or "",
-            passport_csrf_token=row["passport_csrf_token"] or "",
-            last_applog_at=float(row["last_applog_at"] or 0),
-            api_call_count=int(row["api_call_count"] or 0),
-            first_feed_at=float(row["first_feed_at"] or 0),
-            risk_flags=json.loads(row["risk_flags_json"] or "[]"),
-            ecdsa_private_key_hex=ecdsa_hex,
-            device_token=(row["device_token"] if "device_token" in row_keys else "") or "",
-            klink_egdi=(row["klink_egdi"] if "klink_egdi" in row_keys else "") or "",
-            x_tt_token=(row["x_tt_token"] if "x_tt_token" in row_keys else "") or "",
-            store_idc=(row["store_idc"] if "store_idc" in row_keys else "") or "",
-            store_country=(row["store_country"] if "store_country" in row_keys else "") or "",
-            cmpl_token=(row["cmpl_token"] if "cmpl_token" in row_keys else "") or "",
-            bdturing_verify_ticket=(row["bdturing_verify_ticket"] if "bdturing_verify_ticket" in row_keys else "") or "",
-            ttreq_seq_id=int((row["ttreq_seq_id"] if "ttreq_seq_id" in row_keys else 0) or 0),
-            ttreq_prev_url=(row["ttreq_prev_url"] if "ttreq_prev_url" in row_keys else "") or "",
-            hardware_dna_hash=dna_hash,
-            launch_times=int((row["launch_times"] if "launch_times" in row_keys else 1) or 1),
-            cumulative_active_days=int((row["cumulative_active_days"] if "cumulative_active_days" in row_keys else 1) or 1),
-            total_watch_time_sec=float((row["total_watch_time_sec"] if "total_watch_time_sec" in row_keys else 0.0) or 0.0),
-            total_video_play_count=int((row["total_video_play_count"] if "total_video_play_count" in row_keys else 0) or 0),
-            apk_last_update_time=int((row["apk_last_update_time"] if "apk_last_update_time" in row_keys else prof.effective_apk_last_update_time) or prof.effective_apk_last_update_time),
-            user_period=int((row["user_period"] if "user_period" in row_keys else prof.user_period) or prof.user_period),
-            last_seen_aweme_id=(row["last_seen_aweme_id"] if "last_seen_aweme_id" in row_keys else "") or "",
-            ts_sign=(row["ts_sign"] if "ts_sign" in row_keys else "") or "",
-        )
+        raw_first_ms = int((row["first_install_ms"] if "first_install_ms" in row_keys else 0) or 0)
+        if raw_first_ms <= 0:
+            prof_install = int(getattr(prof, "apk_first_install_time", 0) or 0)
+            if 0 < prof_install < 10_000_000_000:
+                prof_install *= 1000
+            raw_first_ms = prof_install if prof_install > 0 else int(float(row["created_at"]) * 1000)
+        persisted_raw = {
+            "profile": prof,
+            "registration": DeviceRegistrationResult(**_dataclass_kwargs(DeviceRegistrationResult, r_dict)),
+            "cookies": json.loads(row["cookies_json"] or "{}"),
+            "tnc_data": json.loads(row["tnc_json"] or "{}"),
+            "proxy": row["proxy"],
+            "status": row["status"],
+            "created_at": float(row["created_at"]),
+            "last_used_at": float(row["last_used_at"]),
+            "use_count": int(row["use_count"]),
+            "trust_score": int((row["trust_score"] if "trust_score" in row_keys else 0) or 0),
+            "warmup_stage": int((row["warmup_stage"] if "warmup_stage" in row_keys else 0) or 0),
+            "session_key": (row["session_key"] if "session_key" in row_keys else "") or "",
+            "ssid": (row["ssid"] if "ssid" in row_keys else "") or "",
+            "passport_csrf_token": (row["passport_csrf_token"] if "passport_csrf_token" in row_keys else "") or "",
+            "last_applog_at": float((row["last_applog_at"] if "last_applog_at" in row_keys else 0) or 0),
+            "api_call_count": int((row["api_call_count"] if "api_call_count" in row_keys else 0) or 0),
+            "first_feed_at": float((row["first_feed_at"] if "first_feed_at" in row_keys else 0) or 0),
+            "risk_flags": json.loads((row["risk_flags_json"] if "risk_flags_json" in row_keys else "[]") or "[]"),
+            "ecdsa_private_key_hex": ecdsa_hex,
+            "device_token": (row["device_token"] if "device_token" in row_keys else "") or "",
+            "klink_egdi": (row["klink_egdi"] if "klink_egdi" in row_keys else "") or "",
+            "x_tt_token": (row["x_tt_token"] if "x_tt_token" in row_keys else "") or "",
+            "store_idc": (row["store_idc"] if "store_idc" in row_keys else "") or "",
+            "store_country": (row["store_country"] if "store_country" in row_keys else "") or "",
+            "cmpl_token": (row["cmpl_token"] if "cmpl_token" in row_keys else "") or "",
+            "bdturing_verify_ticket": (row["bdturing_verify_ticket"] if "bdturing_verify_ticket" in row_keys else "") or "",
+            "ttreq_seq_id": int((row["ttreq_seq_id"] if "ttreq_seq_id" in row_keys else 0) or 0),
+            "ttreq_prev_url": (row["ttreq_prev_url"] if "ttreq_prev_url" in row_keys else "") or "",
+            "hardware_dna_hash": dna_hash,
+            "launch_times": int((row["launch_times"] if "launch_times" in row_keys else 1) or 1),
+            "cumulative_active_days": int((row["cumulative_active_days"] if "cumulative_active_days" in row_keys else 1) or 1),
+            "total_watch_time_sec": float((row["total_watch_time_sec"] if "total_watch_time_sec" in row_keys else 0.0) or 0.0),
+            "total_video_play_count": int((row["total_video_play_count"] if "total_video_play_count" in row_keys else 0) or 0),
+            "apk_last_update_time": int((row["apk_last_update_time"] if "apk_last_update_time" in row_keys else prof.effective_apk_last_update_time) or prof.effective_apk_last_update_time),
+            "user_period": int((row["user_period"] if "user_period" in row_keys else prof.user_period) or prof.user_period),
+            "last_seen_aweme_id": (row["last_seen_aweme_id"] if "last_seen_aweme_id" in row_keys else "") or "",
+            "ts_sign": (row["ts_sign"] if "ts_sign" in row_keys else "") or "",
+            "sec_device_token": (row["sec_device_token"] if "sec_device_token" in row_keys else "") or "",
+            "sign_seq": int((row["sign_seq"] if "sign_seq" in row_keys else 0) or 0),
+            "first_install_ms": raw_first_ms,
+        }
+        return PersistedDevice(**_dataclass_kwargs(PersistedDevice, persisted_raw))
 
     def get(self, device_id: str) -> PersistedDevice | None:
         with self._conn() as conn:
@@ -500,6 +533,9 @@ class DeviceStore:
         proxy: str | None = None,
         last_seen_aweme_id: str | None = None,
         ts_sign: str | None = None,
+        sec_device_token: str | None = None,
+        sign_seq: int | None = None,
+        first_install_ms: int | None = None,
     ) -> None:
         """Persist collected post-registration security tokens, IDC routing tags, ECDSA key seed, and hardware alignment."""
         sets: list[str] = ["last_used_at = ?"]
@@ -521,6 +557,13 @@ class DeviceStore:
             "proxy": proxy,
             "last_seen_aweme_id": last_seen_aweme_id,
             "ts_sign": ts_sign,
+            "sec_device_token": (
+                sec_device_token.strip()
+                if isinstance(sec_device_token, str)
+                and 0 < len(sec_device_token.strip()) <= 512
+                and all(0x20 <= ord(c) <= 0x7E for c in sec_device_token.strip())
+                else None
+            ),
         }
         for col, val in mapping.items():
             if col == "ts_sign" and val is not None:
@@ -529,6 +572,12 @@ class DeviceStore:
             elif val is not None and val != "":
                 sets.append(f"{col} = ?")
                 params.append(val)
+        if sign_seq is not None and int(sign_seq) >= 0:
+            sets.append("sign_seq = MAX(sign_seq, ?)")
+            params.append(int(sign_seq))
+        if first_install_ms is not None and int(first_install_ms) > 0:
+            sets.append("first_install_ms = CASE WHEN first_install_ms > 0 THEN first_install_ms ELSE ? END")
+            params.append(int(first_install_ms))
         if profile is not None:
             prof_dict = asdict(profile)
             eff_hash = hardware_dna_hash or profile.hardware_dna_hash or compute_hardware_dna_hash(profile)
@@ -687,6 +736,7 @@ class DeviceStore:
                     total_watch_time_sec = ?,
                     total_video_play_count = ?,
                     apk_last_update_time = ?,
+                    first_install_ms = ?,
                     user_period = ?,
                     hardware_dna_hash = ?
                 WHERE device_id = ?
@@ -708,6 +758,7 @@ class DeviceStore:
                     watch_sec,
                     videos,
                     last_update_ms,
+                    first_install_ms,
                     1,
                     dna_hash,
                     device_id,

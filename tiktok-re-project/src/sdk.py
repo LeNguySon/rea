@@ -258,6 +258,7 @@ from .proxy_manager import (
     ProxyRecord,
     align_profile_with_proxy,
 )
+from .remote_mobile_signer import redact_lease_tokens
 from .risk_monitor import RiskMonitor
 from .legacy_cli_compat import (
     AUTHENTIC_DEVICE_CATALOG,
@@ -536,6 +537,20 @@ class TikTokSDK:
         )
         self._bdturing_verify_ticket = persisted_state.bdturing_verify_ticket if persisted_state else ""
         self._ts_sign = persisted_state.ts_sign if persisted_state else ""
+        self._sec_device_token = (persisted_state.sec_device_token if persisted_state else "") or ""
+        self._sign_seq = int(persisted_state.sign_seq if persisted_state else 0)
+        raw_p_install = int(persisted_state.first_install_ms if persisted_state else 0)
+        if raw_p_install <= 0:
+            prof_inst = int(getattr(self.profile, "apk_first_install_time", 0) or 0)
+            if 0 < prof_inst < 10_000_000_000:
+                prof_inst *= 1000
+            if prof_inst > 0:
+                raw_p_install = prof_inst
+            elif persisted_state is not None and persisted_state.created_at > 0:
+                raw_p_install = int(persisted_state.created_at * 1000)
+            else:
+                raw_p_install = int(time.time() * 1000) - 45 * 86_400_000
+        self._first_install_ms = raw_p_install
         self._bd_client_key = ""
         self._bd_kmsv = ""
         self._aweme_detail_cache: dict[str, dict[str, Any]] = {}
@@ -639,6 +654,31 @@ class TikTokSDK:
     def install_id(self) -> str:
         return self.client.iid
 
+    def next_sign_seq(self, *, persist: bool = True) -> int:
+        with self._cookie_lock:
+            self._sign_seq = max(0, int(self._sign_seq)) + 1
+            cur_seq = self._sign_seq
+            install_ms = int(self._first_install_ms)
+        if persist and self.store is not None and self.device_id:
+            self.store.update_security_keys(
+                self.device_id,
+                sign_seq=cur_seq,
+                first_install_ms=install_ms,
+            )
+        return cur_seq
+
+    def build_signing_device_profile(self, *, sign_seq: int | None = None) -> dict[str, Any]:
+        prof = self.profile.to_unidbg_device_profile(
+            device_id=self.device_id,
+            install_id=self.install_id,
+        )
+        eff_seq = int(sign_seq if sign_seq is not None else max(1, self._sign_seq))
+        prof["signSeq"] = max(1, eff_seq)
+        prof["firstInstallTimeMs"] = int(self._first_install_ms)
+        if self._sec_device_token:
+            prof["secDeviceToken"] = self._sec_device_token
+        return prof
+
     @property
     def transport(self) -> Any:
         return self.client.transport
@@ -697,6 +737,9 @@ class TikTokSDK:
 
     def _harvest_response_security_keys(self, resp: ApiResponse) -> dict[str, str]:
         """Extract post-registration & runtime security tokens from HTTP response headers/cookies/JSON."""
+        resp_host = (urllib.parse.urlparse(str(resp.url or "")).hostname or "").strip().lower()
+        if resp_host == "tiktok.com" or resp_host.endswith(".tiktok.com"):
+            return {}
         low_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
         with self._cookie_lock:
             client_fresh = self.client.export_cookies()
@@ -834,6 +877,19 @@ class TikTokSDK:
         if sess:
             harvested["session_key"] = sess
 
+        raw_sec_tok = (
+            low_hdrs.get("x-ms-token")
+            or low_hdrs.get("x-tt-sec-device-token")
+            or str(data.get("sec_device_token") or inner.get("sec_device_token") or "")
+        ).strip()
+        if (
+            raw_sec_tok
+            and len(raw_sec_tok) <= 512
+            and all(0x20 <= ord(c) <= 0x7E for c in raw_sec_tok)
+        ):
+            self._sec_device_token = raw_sec_tok
+            harvested["sec_device_token"] = raw_sec_tok
+
         # Dynamic ClientKeyManager rotation (SsInterceptor.java:118-160 & ClientKeyManager.java:156-164)
         lanusk = low_hdrs.get("x-bd-lanusk") or ""
         lanusv = low_hdrs.get("x-bd-lanusv") or ""
@@ -899,6 +955,9 @@ class TikTokSDK:
                 cookies=clean_mobile_cookies,
                 last_seen_aweme_id=self._last_seen_aweme_id or None,
                 ts_sign=ts_sign_arg,
+                sec_device_token=harvested.get("sec_device_token"),
+                sign_seq=self._sign_seq if self._sign_seq > 0 else None,
+                first_install_ms=self._first_install_ms if self._first_install_ms > 0 else None,
             )
         return harvested
 
@@ -1423,10 +1482,8 @@ class TikTokSDK:
             self.cookie_jar._seq_id = self._ttreq_seq_id
             self.cookie_jar._prev_url = url
         cookie_hdr = "; ".join(f"{k}={v}" for k, v in cookies_dict.items())
-        unidbg_profile = self.profile.to_unidbg_device_profile(
-            device_id=self.device_id,
-            install_id=self.install_id,
-        )
+        cur_sign_seq = self.next_sign_seq()
+        unidbg_profile = self.build_signing_device_profile(sign_seq=cur_sign_seq)
 
         headers = self.apk_headers(req_ticket_ms=now_ms, has_did=bool(self.device_id and self.install_id))
         if use_cloud_envelope:
@@ -1462,6 +1519,7 @@ class TikTokSDK:
                 stub=stub,
                 user_agent=self.client.user_agent,
                 timestamp=now_s,
+                sec_device_token=self._sec_device_token,
                 device_profile=unidbg_profile,
                 encrypt_body=encrypted,
                 gzip=True,
@@ -1483,6 +1541,7 @@ class TikTokSDK:
                 stub=stub,
                 user_agent=self.client.user_agent,
                 timestamp=now_s,
+                sec_device_token=self._sec_device_token,
                 device_profile=unidbg_profile,
                 mode=eff_cloud_mode,
             )
@@ -1518,6 +1577,7 @@ class TikTokSDK:
                 user_agent=self.client.user_agent,
                 khronos=now_s,
                 device_profile=unidbg_profile,
+                sec_device_token=self._sec_device_token,
             )
             if ticket_guard_spec is not None:
                 tg_ts_sign = str(
@@ -1753,6 +1813,8 @@ class TikTokSDK:
         self.registration = updated.registration
         self._ttreq_seq_id = updated.ttreq_seq_id
         self.cookie_jar._seq_id = updated.ttreq_seq_id
+        if int(updated.first_install_ms or 0) > 0:
+            self._first_install_ms = int(updated.first_install_ms)
         return updated
 
     def sync_proxy_hardware(
@@ -3223,7 +3285,8 @@ class TikTokSDK:
                 resp = self.client.execute(req)
                 low_resp_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
 
-        self._harvest_response_security_keys(resp)
+        if spec.host_type not in ("web", "webcast_web"):
+            self._harvest_response_security_keys(resp)
         self._index_response_entities(resp)
         # Only trip the cluster WAF circuit breaker on genuine Akamai Edge WAF blocks (tt_block=2022),
         # never on path-specific 404/502 or cross-region 403 responses.
@@ -3447,7 +3510,8 @@ class TikTokSDK:
             prepare_for_host_fn=_prepare_for_host,
             dispatch_fn=self.client.execute,
         )
-        self._harvest_response_security_keys(resp)
+        if spec.host_type not in ("web", "webcast_web"):
+            self._harvest_response_security_keys(resp)
         if self.store is not None and self.device_id:
             with self._cookie_lock:
                 merged_cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
@@ -4873,10 +4937,11 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             print(json.dumps(out_payload, indent=2, ensure_ascii=False))
             return 0 if out_payload.get("success") else 1
         except Exception as exc:
+            safe_exc = redact_lease_tokens(format_transport_error_detail(exc))
             err_out = {
                 "success": False,
                 "status_code": -99,
-                "message": f"update-profile failed: {exc}",
+                "message": f"update-profile failed: {safe_exc}",
                 "captcha_required": False,
                 "rate_limited": False,
                 "nickname": "",

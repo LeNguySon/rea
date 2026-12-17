@@ -19,15 +19,20 @@ from typing import Any
 from urllib.parse import urlparse
 
 _TOKEN_REDACT_RE = re.compile(
-    r"(Bearer\s+)[A-Za-z0-9._-]+|TUPCL1\.[A-Za-z0-9._-]+|TUPB1\.[A-Za-z0-9._-]+|TUPR1\.[A-Za-z0-9._-]+|tuprt_[A-Za-z0-9_-]+|tup_live_[A-Za-z0-9_-]+",
+    r"(Bearer\s+)[A-Za-z0-9._-]+|TUPCL1\.[A-Za-z0-9._-]+|TUPB1\.[A-Za-z0-9._-]+|TUPR1\.[A-Za-z0-9._-]+|tuprt_[A-Za-z0-9_-]+|tup_live_[A-Za-z0-9_-]+|tk_live_usr_[A-Za-z0-9_-]+",
     re.IGNORECASE,
 )
 _PROXY_CRED_RE = re.compile(r"(https?|socks5h?|socks4)://[^/\s]+@", re.IGNORECASE)
+_SECRET_KV_REDACT_RE = re.compile(
+    r"((?:sessionid|sessionid_ss|sid_tt|uid_tt|x-tt-token|sec_device_token|secDeviceToken|secret_key)[\"']?\s*[:=]\s*[\"']?)[^\"'\s;,&}]+",
+    re.IGNORECASE,
+)
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 def redact_lease_tokens(text: str) -> str:
     redacted = _PROXY_CRED_RE.sub(r"\1://***:***@", str(text or ""))
+    redacted = _SECRET_KV_REDACT_RE.sub(r"\1[REDACTED]", redacted)
     return _TOKEN_REDACT_RE.sub("[REDACTED_LEASE]", redacted)
 
 
@@ -123,19 +128,35 @@ _CLOUD_NATIVE_SENSITIVE_MARKERS = (
 )
 
 
+def _sanitize_sec_device_token(raw: str | None) -> str:
+    if not raw:
+        return ""
+    trimmed = str(raw).strip()
+    if not trimmed:
+        return ""
+    if len(trimmed) > 512:
+        raise ValueError("sec_device_token exceeds 512-byte limit")
+    if any(ord(c) < 0x20 or ord(c) > 0x7E for c in trimmed):
+        raise ValueError("sec_device_token contains invalid control or non-ASCII characters")
+    return trimmed
+
+
 def resolve_cloud_sign_mode(path: str, category: str = "", default_mode: str = "native") -> str:
     mode_cfg = os.environ.get("TIKTOK_CLOUD_FAST_MODE", "").strip().lower()
-    if mode_cfg != "auto":
-        return default_mode
     norm_path = (path or "").strip().lower()
     norm_cat = (category or "").strip().lower()
-    if any(marker in norm_path for marker in _CLOUD_NATIVE_SENSITIVE_MARKERS):
+    if mode_cfg == "native_only":
         return "native"
-    if norm_cat in _CLOUD_FAST_SAFE_CATEGORIES:
+    if norm_cat in ("tos_chunk", "tos_upload") or norm_path.startswith("/upload/v1/"):
         return "fast"
-    if any(norm_path.startswith(prefix) for prefix in _CLOUD_FAST_SAFE_PREFIXES):
-        return "fast"
-    return "native"
+    if mode_cfg == "fast_all":
+        if any(marker in norm_path for marker in _CLOUD_NATIVE_SENSITIVE_MARKERS):
+            return "native"
+        if norm_cat in _CLOUD_FAST_SAFE_CATEGORIES or any(
+            norm_path.startswith(prefix) for prefix in _CLOUD_FAST_SAFE_PREFIXES
+        ):
+            return "fast"
+    return default_mode
 
 
 def _allow_plain_http() -> bool:
@@ -357,6 +378,7 @@ class RemoteMobileSignerClient:
         user_agent: str = "",
         timestamp: int | str | None = None,
         aid: int | None = None,
+        sec_device_token: str = "",
         device_profile: dict[str, Any] | None = None,
         mode: str = "native",
         timeout: float = 15.0,
@@ -380,6 +402,9 @@ class RemoteMobileSignerClient:
             payload["timestamp"] = int(timestamp)
         if aid is not None:
             payload["aid"] = int(aid)
+        clean_sec_tok = _sanitize_sec_device_token(sec_device_token)
+        if clean_sec_tok:
+            payload["sec_device_token"] = clean_sec_tok
         if device_profile is not None:
             payload["device_profile"] = device_profile
             dev_type = self._extract_device_type(device_profile)
@@ -559,6 +584,7 @@ class RemoteMobileSignerClient:
         user_agent: str = "",
         timestamp: int | str | None = None,
         aid: int | None = None,
+        sec_device_token: str = "",
         device_profile: dict[str, Any] | None = None,
         encrypt_body: bool = False,
         gzip: bool = True,
@@ -586,6 +612,9 @@ class RemoteMobileSignerClient:
             sign_payload["timestamp"] = int(timestamp)
         if aid is not None:
             sign_payload["aid"] = int(aid)
+        clean_sec_tok = _sanitize_sec_device_token(sec_device_token)
+        if clean_sec_tok:
+            sign_payload["sec_device_token"] = clean_sec_tok
         if device_profile is not None:
             sign_payload["device_profile"] = device_profile
             dev_type = self._extract_device_type(device_profile)
@@ -624,7 +653,17 @@ class RemoteMobileSignerClient:
         all_results: list[dict[str, str]] = []
         chunk_size = 20
         for start in range(0, len(items), chunk_size):
-            chunk = items[start : start + chunk_size]
+            raw_chunk = items[start : start + chunk_size]
+            chunk: list[dict[str, Any]] = []
+            for raw_item in raw_chunk:
+                copied = dict(raw_item)
+                if "sec_device_token" in copied:
+                    clean_tok = _sanitize_sec_device_token(str(copied.get("sec_device_token") or ""))
+                    if clean_tok:
+                        copied["sec_device_token"] = clean_tok
+                    else:
+                        copied.pop("sec_device_token", None)
+                chunk.append(copied)
             res = self.request_mobile("/batch", {"items": chunk}, timeout=timeout)
             raw_items = res.get("items")
             if not res.get("ok") or not isinstance(raw_items, list) or len(raw_items) != len(chunk):

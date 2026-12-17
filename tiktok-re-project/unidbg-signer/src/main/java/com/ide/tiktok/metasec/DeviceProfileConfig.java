@@ -1,0 +1,465 @@
+package com.ide.tiktok.metasec;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.File;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+public final class DeviceProfileConfig {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    public String packageName = "com.zhiliaoapp.musically";
+    public String appId = "1233";
+    public String appName = "musical_ly";
+    public String appVersion = "36.5.4";
+    public long versionCode = 2023605040L;
+    public int manifestVersionCode = 2023605040;
+    public String channel = "googleplay";
+    public String sdkVersionStr = "v05.02.09-alpha.3";
+    public String apkSigHashMd5 = "194326e82c84a639a52e5c023116f12a";
+    public String apkSignatureHex = "30820237308201a0a00302010202044e6f1467300d06092a864886f70d01010505003037310b300906035504061302434e3110300e060355040a13074279746544616e6365311630140603550403130d6d75736963616c2e6c792e636e";
+
+    public String androidId = "277e8d0361c88040";
+    public String deviceId = "7712260435706414600";
+    public String installId = "7712262302921492242";
+
+    public String brand = "Samsung";
+    public String manufacturer = "samsung";
+    public String model = "SM-S928B";
+    public String device = "e3q";
+    public String product = "e3qxeea";
+    public String hardware = "qcom";
+    public String board = "pineapple";
+    public String fingerprint = "samsung/e3qxeea/e3q:14/UP1A.231005.007/S928BXXS2AXFE:user/release-keys";
+    public String buildId = "UP1A.231005.007";
+    public String display = "UP1A.231005.007.S928BXXS2AXFE";
+    public String buildHost = "SWDD6215";
+    public String buildUser = "dpi";
+    public String buildTags = "release-keys";
+    public String buildType = "user";
+    public String osRelease = "14";
+    public int sdkInt = 34;
+    public String securityPatch = "2024-07-01";
+    public String hostAbi = "arm64-v8a";
+    public String cpuArch = "aarch64";
+    public String cpuHardware = "Qualcomm Technologies, Inc SM8650";
+    public int cpuCores = 8;
+    public String kernelVersion = "6.1.57-android14-11-g8d713f9e-ab11428910";
+
+    public String simOperator = "334020";
+    public String networkOperatorName = "Telcel";
+    public String simCountryIso = "mx";
+    public int phoneType = 1;
+    public int networkType = 20;
+    public String imei = "350468881234560";
+
+    public int widthPixels = 1080;
+    public int heightPixels = 2340;
+    public int densityDpi = 450;
+    public float density = 2.8125f;
+    public float xdpi = 450.0f;
+    public float ydpi = 450.0f;
+    public long firstInstallTimeMs = 1785000000000L;
+    public long lastUpdateTimeMs = 1792000000000L;
+    public String secDeviceToken = "";
+    public long signSeq = 0L;
+
+    public DeviceProfileConfig copy() {
+        return fromMap(this.toJsonObject());
+    }
+
+    public static DeviceProfileConfig loadDefault() {
+        String customPath = System.getProperty("metasec.profile.path",
+                System.getenv().getOrDefault("METASEC_PROFILE_PATH", "config/device_profile.json"));
+        File f = new File(customPath);
+        if (f.isFile()) {
+            try {
+                String text = Files.readString(f.toPath(), StandardCharsets.UTF_8);
+                return fromJson(MAPPER.readTree(text));
+            } catch (Exception e) {
+                System.out.println("[profile] failed reading " + f.getAbsolutePath() + ": " + e);
+            }
+        }
+        File fAlt = new File("unidbg-signer/config/device_profile.json");
+        if (fAlt.isFile()) {
+            try {
+                String text = Files.readString(fAlt.toPath(), StandardCharsets.UTF_8);
+                return fromJson(MAPPER.readTree(text));
+            } catch (Exception ignored) {
+            }
+        }
+        try (InputStream in = DeviceProfileConfig.class.getClassLoader().getResourceAsStream("device_profile.json")) {
+            if (in != null) {
+                String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                return fromJson(MAPPER.readTree(text));
+            }
+        } catch (Exception ignored) {
+        }
+        return new DeviceProfileConfig();
+    }
+
+    public static DeviceProfileConfig fromJson(JsonNode obj) {
+        DeviceProfileConfig cfg = new DeviceProfileConfig();
+        if (obj == null || !obj.isObject()) {
+            return cfg;
+        }
+        cfg.applyOverrides(obj);
+        return cfg;
+    }
+
+    public static DeviceProfileConfig fromMap(Map<String, Object> map) {
+        if (map == null) {
+            return new DeviceProfileConfig();
+        }
+        return fromJson(MAPPER.valueToTree(map));
+    }
+
+    public void applyOverrides(JsonNode obj) {
+        if (obj == null || !obj.isObject()) {
+            return;
+        }
+        String rawPkg = str(obj, "packageName", "package_name", this.packageName);
+        if (rawPkg != null && !rawPkg.contains("..") && rawPkg.matches("^[A-Za-z0-9_.]{1,128}$")) {
+            this.packageName = rawPkg;
+        }
+        this.appId = str(obj, "appId", "aid", this.appId);
+        this.appName = str(obj, "appName", "app_name", this.appName);
+        this.appVersion = str(obj, "appVersion", "version_name", this.appVersion);
+        if (obj.has("versionCode") || obj.has("version_code")) {
+            this.versionCode = longVal(obj, obj.has("versionCode") ? "versionCode" : "version_code", this.versionCode);
+        }
+        if (obj.has("manifestVersionCode")) {
+            this.manifestVersionCode = intVal(obj, "manifestVersionCode", this.manifestVersionCode);
+        }
+        this.channel = str(obj, "channel", "channel", this.channel);
+        this.sdkVersionStr = str(obj, "sdkVersionStr", "sdk_version_str", this.sdkVersionStr);
+        this.apkSigHashMd5 = str(obj, "apkSigHashMd5", "sig_hash", this.apkSigHashMd5);
+        this.apkSignatureHex = str(obj, "apkSignatureHex", "apk_signature_hex", this.apkSignatureHex);
+
+        this.androidId = str(obj, "androidId", "openudid", this.androidId);
+        if (obj.has("deviceId") || obj.has("device_id")) {
+            String rawDid = textOrNull(obj.get(obj.has("deviceId") ? "deviceId" : "device_id"));
+            this.deviceId = validateNoCtlMax(rawDid == null ? "" : rawDid.trim(), 64, "deviceId");
+        }
+        if (obj.has("installId") || obj.has("iid")) {
+            String rawIid = textOrNull(obj.get(obj.has("installId") ? "installId" : "iid"));
+            this.installId = validateNoCtlMax(rawIid == null ? "" : rawIid.trim(), 64, "installId");
+        }
+
+        this.brand = str(obj, "brand", "device_brand", this.brand);
+        this.manufacturer = str(obj, "manufacturer", "device_manufacturer", this.manufacturer);
+        this.model = str(obj, "model", "device_model", this.model);
+        this.device = str(obj, "device", "device_name", this.device);
+        this.product = str(obj, "product", "product_name", this.product);
+        this.hardware = str(obj, "hardware", "hardware", this.hardware);
+        this.board = str(obj, "board", "soc_board", this.board);
+        this.fingerprint = str(obj, "fingerprint", "build_fingerprint", this.fingerprint);
+        this.buildId = str(obj, "buildId", "build_id", this.buildId);
+        this.display = str(obj, "display", "build_display", this.display);
+        this.buildHost = str(obj, "buildHost", "build_host", this.buildHost);
+        this.buildUser = str(obj, "buildUser", "build_user", this.buildUser);
+        this.buildTags = str(obj, "buildTags", "build_tags", this.buildTags);
+        this.buildType = str(obj, "buildType", "build_type", this.buildType);
+        this.osRelease = str(obj, "osRelease", "os_version", this.osRelease);
+        if (obj.has("sdkInt") || obj.has("os_api")) {
+            int rawSdk = intVal(obj, obj.has("sdkInt") ? "sdkInt" : "os_api", 0);
+            if (rawSdk > 0) {
+                this.sdkInt = Math.max(23, rawSdk);
+            }
+        }
+        this.securityPatch = str(obj, "securityPatch", "security_patch", this.securityPatch);
+        this.hostAbi = str(obj, "hostAbi", "host_abi", this.hostAbi);
+        this.cpuArch = str(obj, "cpuArch", "cpu_arch", this.cpuArch);
+        this.cpuHardware = str(obj, "cpuHardware", "cpu_hardware", this.cpuHardware);
+        if (obj.has("cpuCores") || obj.has("cpu_cores")) {
+            int rawCores = intVal(obj, obj.has("cpuCores") ? "cpuCores" : "cpu_cores", 0);
+            if (rawCores > 0) {
+                this.cpuCores = Math.max(4, Math.min(16, rawCores));
+            }
+        }
+        this.kernelVersion = str(obj, "kernelVersion", "kernel_version", this.kernelVersion);
+
+        this.simOperator = str(obj, "simOperator", "mcc_mnc", this.simOperator);
+        this.networkOperatorName = str(obj, "networkOperatorName", "carrier", this.networkOperatorName);
+        this.simCountryIso = str(obj, "simCountryIso", "region", this.simCountryIso).toLowerCase();
+        if (obj.has("phoneType")) {
+            this.phoneType = intVal(obj, "phoneType", this.phoneType);
+        }
+        if (obj.has("networkType")) {
+            this.networkType = intVal(obj, "networkType", this.networkType);
+        }
+        this.imei = str(obj, "imei", "imei", this.imei);
+
+        if (obj.has("widthPixels")) {
+            int rawW = intVal(obj, "widthPixels", 0);
+            if (rawW > 0) {
+                this.widthPixels = Math.max(320, rawW);
+            }
+        }
+        if (obj.has("heightPixels")) {
+            int rawH = intVal(obj, "heightPixels", 0);
+            if (rawH > 0) {
+                this.heightPixels = Math.max(480, rawH);
+            }
+        }
+        if (obj.has("densityDpi") || obj.has("dpi")) {
+            int rawDpi = intVal(obj, obj.has("densityDpi") ? "densityDpi" : "dpi", 0);
+            if (rawDpi > 0) {
+                this.densityDpi = Math.max(120, Math.min(800, rawDpi));
+                this.density = this.densityDpi / 160.0f;
+                this.xdpi = (float) this.densityDpi;
+                this.ydpi = (float) this.densityDpi;
+            }
+        }
+        if (obj.has("firstInstallTimeMs") || obj.has("first_install_ms") || obj.has("apk_first_install_time")) {
+            String k = obj.has("firstInstallTimeMs")
+                    ? "firstInstallTimeMs"
+                    : (obj.has("first_install_ms") ? "first_install_ms" : "apk_first_install_time");
+            this.firstInstallTimeMs = longVal(obj, k, this.firstInstallTimeMs);
+        }
+        if (obj.has("lastUpdateTimeMs") || obj.has("apk_last_update_time")) {
+            this.lastUpdateTimeMs = longVal(
+                    obj,
+                    obj.has("lastUpdateTimeMs") ? "lastUpdateTimeMs" : "apk_last_update_time",
+                    this.lastUpdateTimeMs);
+        }
+        if (obj.has("secDeviceToken") || obj.has("sec_device_token")) {
+            String rawSec = textOrNull(obj.get(obj.has("secDeviceToken") ? "secDeviceToken" : "sec_device_token"));
+            String cleanSec = rawSec == null ? "" : rawSec.trim();
+            if (cleanSec.length() > 512) {
+                throw new IllegalArgumentException("secDeviceToken exceeds 512-byte limit");
+            }
+            for (int i = 0; i < cleanSec.length(); i++) {
+                char ch = cleanSec.charAt(i);
+                if (ch < 0x20 || ch > 0x7E) {
+                    throw new IllegalArgumentException("secDeviceToken contains invalid control characters");
+                }
+            }
+            this.secDeviceToken = cleanSec;
+        }
+        if (obj.has("signSeq") || obj.has("sign_seq")) {
+            long rawSeq = longVal(obj, obj.has("signSeq") ? "signSeq" : "sign_seq", this.signSeq);
+            this.signSeq = Math.max(0L, rawSeq);
+        }
+    }
+
+    private static String textOrNull(JsonNode n) {
+        if (n == null || n.isNull()) {
+            return null;
+        }
+        return n.asText();
+    }
+
+    private static int intVal(JsonNode obj, String key, int fallback) {
+        JsonNode n = obj.get(key);
+        if (n == null || n.isNull()) {
+            return fallback;
+        }
+        return n.asInt(fallback);
+    }
+
+    private static long longVal(JsonNode obj, String key, long fallback) {
+        JsonNode n = obj.get(key);
+        if (n == null || n.isNull()) {
+            return fallback;
+        }
+        return n.asLong(fallback);
+    }
+
+    private static String validateNoCtlMax(String val, int maxLen, String label) {
+        if (val.length() > maxLen) {
+            throw new IllegalArgumentException(label + " exceeds " + maxLen + "-byte limit");
+        }
+        for (int i = 0; i < val.length(); i++) {
+            char ch = val.charAt(i);
+            if (ch < 0x20 || ch == 0x7F) {
+                throw new IllegalArgumentException(label + " contains invalid control characters");
+            }
+        }
+        return val;
+    }
+
+    private static String str(JsonNode obj, String key1, String key2, String fallback) {
+        int maxLen = "apkSignatureHex".equals(key1) ? 2048 : 512;
+        String v = textOrNull(obj.get(key1));
+        if (v != null && !v.isEmpty()) {
+            return validateNoCtlMax(v, maxLen, key1);
+        }
+        v = textOrNull(obj.get(key2));
+        if (v != null && !v.isEmpty()) {
+            return validateNoCtlMax(v, maxLen, key2);
+        }
+        return fallback;
+    }
+
+    public byte[] apkSignatureBytes() {
+        String hex = this.apkSignatureHex == null ? "" : this.apkSignatureHex.trim();
+        if (hex.isEmpty() || (hex.length() & 1) != 0) {
+            return new byte[]{0x30, (byte) 0x82, 0x01, 0x0a};
+        }
+        byte[] out = new byte[hex.length() / 2];
+        try {
+            for (int i = 0; i < out.length; i++) {
+                out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+            }
+            return out;
+        } catch (NumberFormatException ignored) {
+            return new byte[]{0x30, (byte) 0x82, 0x01, 0x0a};
+        }
+    }
+
+    public String resolutionString() {
+        return this.widthPixels + "x" + this.heightPixels;
+    }
+
+    public String dalvikHttpAgent() {
+        return "Dalvik/2.1.0 (Linux; U; Android " + this.osRelease + "; " + this.model + " Build/" + this.buildId + ")";
+    }
+
+    private long stableSeed(String extra) {
+        String raw = (this.androidId == null ? "" : this.androidId) + "|" + (this.deviceId == null ? "" : this.deviceId) + "|" + extra;
+        long h = 0xcbf29ce484222325L;
+        for (int i = 0; i < raw.length(); i++) {
+            h ^= raw.charAt(i);
+            h *= 0x100000001b3L;
+        }
+        return h & Long.MAX_VALUE;
+    }
+
+    private String shortStableTag(String source, int maxLen) {
+        String s = (source == null || source.isEmpty()) ? "a1b2c3d4" : source;
+        long h = stableSeed(s);
+        String enc = Long.toUnsignedString(h, 36) + Long.toUnsignedString(h ^ 0x517cc1b727220a95L, 36);
+        return enc.substring(0, Math.min(maxLen, enc.length()));
+    }
+
+    public String androidApkDir() {
+        return "/data/app/~~" + shortStableTag(this.androidId, 14) + "==" + "/" + this.packageName + "-" + shortStableTag(this.deviceId, 14) + "==";
+    }
+
+    public String androidBaseApkPath() {
+        return androidApkDir() + "/base.apk";
+    }
+
+    public String androidNativeLibDir() {
+        return androidApkDir() + "/lib/arm64";
+    }
+
+    public String androidDataDir() {
+        return "/data/user/0/" + this.packageName;
+    }
+
+    public String androidFilesDir() {
+        return androidDataDir() + "/files";
+    }
+
+    public String androidCacheDir() {
+        return androidDataDir() + "/cache";
+    }
+
+    public int effectivePid() {
+        return 10000 + (int) (stableSeed("pid") % 20000L);
+    }
+
+    public int effectiveUid() {
+        return 10150 + (int) (stableSeed("uid") % 300L);
+    }
+
+    public int effectiveBatteryLevel() {
+        return 62 + (int) (stableSeed("bat") % 34L);
+    }
+
+    public int effectiveWifiRssi() {
+        return -68 + (int) (stableSeed("rssi") % 23L);
+    }
+
+    public boolean isCellularActive() {
+        return this.networkType == 13 || this.networkType == 20;
+    }
+
+    public long effectiveFirstInstallTimeMs() {
+        long now = System.currentTimeMillis();
+        if (this.firstInstallTimeMs > 0L) {
+            long normalized = this.firstInstallTimeMs < 10_000_000_000L
+                    ? this.firstInstallTimeMs * 1000L
+                    : this.firstInstallTimeMs;
+            if (normalized <= now + 86_400_000L) {
+                return normalized;
+            }
+        }
+        long daysAgo = 45L + (stableSeed("install") % 135L);
+        return now - daysAgo * 86_400_000L;
+    }
+
+    public long effectiveLastUpdateTimeMs() {
+        long now = System.currentTimeMillis();
+        long first = effectiveFirstInstallTimeMs();
+        long ceiling = now - 3_600_000L;
+        if (this.lastUpdateTimeMs >= first && this.lastUpdateTimeMs <= ceiling) {
+            return this.lastUpdateTimeMs;
+        }
+        long updateDaysAgo = 3L + (stableSeed("update") % 18L);
+        long candidate = now - updateDaysAgo * 86_400_000L;
+        return Math.max(first, candidate);
+    }
+
+    public Map<String, Object> toJsonObject() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("packageName", this.packageName);
+        m.put("appId", this.appId);
+        m.put("appName", this.appName);
+        m.put("appVersion", this.appVersion);
+        m.put("versionCode", this.versionCode);
+        m.put("manifestVersionCode", this.manifestVersionCode);
+        m.put("channel", this.channel);
+        m.put("sdkVersionStr", this.sdkVersionStr);
+        m.put("apkSigHashMd5", this.apkSigHashMd5);
+        m.put("apkSignatureHex", this.apkSignatureHex);
+        m.put("androidId", this.androidId);
+        m.put("deviceId", this.deviceId);
+        m.put("installId", this.installId);
+        m.put("brand", this.brand);
+        m.put("manufacturer", this.manufacturer);
+        m.put("model", this.model);
+        m.put("device", this.device);
+        m.put("product", this.product);
+        m.put("hardware", this.hardware);
+        m.put("board", this.board);
+        m.put("fingerprint", this.fingerprint);
+        m.put("buildId", this.buildId);
+        m.put("display", this.display);
+        m.put("buildHost", this.buildHost);
+        m.put("buildUser", this.buildUser);
+        m.put("buildTags", this.buildTags);
+        m.put("buildType", this.buildType);
+        m.put("osRelease", this.osRelease);
+        m.put("sdkInt", this.sdkInt);
+        m.put("securityPatch", this.securityPatch);
+        m.put("hostAbi", this.hostAbi);
+        m.put("cpuArch", this.cpuArch);
+        m.put("cpuHardware", this.cpuHardware);
+        m.put("cpuCores", this.cpuCores);
+        m.put("kernelVersion", this.kernelVersion);
+        m.put("simOperator", this.simOperator);
+        m.put("networkOperatorName", this.networkOperatorName);
+        m.put("simCountryIso", this.simCountryIso);
+        m.put("phoneType", this.phoneType);
+        m.put("networkType", this.networkType);
+        m.put("imei", this.imei);
+        m.put("widthPixels", this.widthPixels);
+        m.put("heightPixels", this.heightPixels);
+        m.put("densityDpi", this.densityDpi);
+        m.put("density", this.density);
+        m.put("xdpi", this.xdpi);
+        m.put("ydpi", this.ydpi);
+        m.put("firstInstallTimeMs", this.firstInstallTimeMs);
+        m.put("lastUpdateTimeMs", this.lastUpdateTimeMs);
+        m.put("secDeviceToken", this.secDeviceToken);
+        m.put("signSeq", this.signSeq);
+        return m;
+    }
+}

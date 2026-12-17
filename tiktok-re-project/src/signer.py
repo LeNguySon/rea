@@ -31,6 +31,7 @@ from .remote_mobile_signer import (
     REMOTE_MOBILE_SIGNER,
     is_cloud_mobile_signing_enabled,
     is_remote_sign_only,
+    redact_lease_tokens,
 )
 
 GORGON_TABLE = bytes.fromhex("ce7c47e421ff095cc9da81690147cba1ed6cc4b1")
@@ -321,7 +322,11 @@ class UnidbgKeepAliveClient:
             try:
                 conn.request(method.upper(), path, body=body_bytes if payload is not None else None, headers=headers)
                 resp = conn.getresponse()
-                raw = resp.read()
+                max_unidbg_bytes = 2 * 1024 * 1024
+                raw = resp.read(max_unidbg_bytes + 1)
+                if len(raw) > max_unidbg_bytes:
+                    conn.close()
+                    raise RuntimeError(f"Unidbg response from {url} exceeded 2 MiB safety limit")
                 status = resp.status
                 with self._lock:
                     self.total_requests += 1
@@ -335,7 +340,8 @@ class UnidbgKeepAliveClient:
                     except Exception:
                         conn.close()
                 if status >= 400:
-                    raise RuntimeError(f"HTTP {status} from {url}: {raw.decode('utf-8', errors='replace')}")
+                    safe_body = redact_lease_tokens(raw[:256].decode("utf-8", errors="replace"))
+                    raise RuntimeError(f"HTTP {status} from {url}: {safe_body}")
                 return json.loads(raw.decode("utf-8"))
             except Exception as exc:
                 last_err = exc
@@ -345,7 +351,8 @@ class UnidbgKeepAliveClient:
                     pass
                 if not from_pool or attempt == 1:
                     break
-        raise RuntimeError(f"UnidbgKeepAliveClient request to {url} failed: {last_err}") from last_err
+        safe_err = redact_lease_tokens(str(last_err))
+        raise RuntimeError(f"UnidbgKeepAliveClient request to {url} failed: {safe_err}") from last_err
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -412,6 +419,7 @@ def unidbg_sign(
     device_profile: dict[str, Any] | None = None,
     sign_server: str | None = None,
     timeout: float = 15.0,
+    sec_device_token: str = "",
 ) -> dict[str, str]:
     """Call Cloud or local Unidbg SignServer (libmetasec_ov.so ObjectPool) with multi-node failover."""
     if is_cloud_mobile_signing_enabled():
@@ -425,6 +433,7 @@ def unidbg_sign(
             data_b64=data_b64,
             user_agent=user_agent,
             timestamp=timestamp,
+            sec_device_token=sec_device_token,
             device_profile=device_profile,
             mode="native",
             timeout=timeout,
@@ -445,6 +454,10 @@ def unidbg_sign(
         payload["user_agent"] = user_agent
     if timestamp is not None:
         payload["timestamp"] = str(timestamp)
+    if sec_device_token and sec_device_token.strip():
+        clean_sec = sec_device_token.strip()
+        if len(clean_sec) <= 512 and all(0x20 <= ord(c) <= 0x7E for c in clean_sec):
+            payload["sec_device_token"] = clean_sec
     if device_profile is not None:
         payload["device_profile"] = device_profile
     endpoints = resolve_unidbg_endpoints(sign_server)
@@ -943,6 +956,7 @@ def sign_request(
     data_b64: str = "",
     user_agent: str = "",
     device_profile: dict[str, Any] | None = None,
+    sec_device_token: str = "",
 ) -> dict[str, str]:
     """Unified signer: uses Cloud or local Unidbg (libmetasec_ov.so) by default, with optional Pure-Python fallback."""
     if is_cloud_mobile_signing_enabled():
@@ -957,6 +971,7 @@ def sign_request(
             user_agent=user_agent,
             timestamp=khronos,
             aid=aid,
+            sec_device_token=sec_device_token,
             device_profile=device_profile,
             mode="native" if use_unidbg else "fast",
         )
@@ -974,6 +989,7 @@ def sign_request(
                 timestamp=khronos,
                 device_profile=device_profile,
                 sign_server=sign_server,
+                sec_device_token=sec_device_token,
             )
         except Exception as exc:
             if is_strict_signing(fallback_python):
@@ -999,6 +1015,7 @@ def sign_request(
         device_id=device_id,
         aid=aid,
         device_type=dev_type,
+        sec_device_token=sec_device_token,
     )
     res = {
         "x-khronos": x_khronos,
@@ -1036,6 +1053,7 @@ class UnidbgSigner:
         data: str = "",
         khronos: int | None = None,
         device_profile: dict[str, Any] | None = None,
+        sec_device_token: str = "",
     ) -> dict[str, str]:
         return sign_request(
             url,
@@ -1051,6 +1069,7 @@ class UnidbgSigner:
             data=data,
             user_agent=user_agent,
             device_profile=device_profile,
+            sec_device_token=sec_device_token,
         )
 
 
@@ -1072,6 +1091,7 @@ class PurePythonSigner:
         data: str = "",
         khronos: int | None = None,
         device_profile: dict[str, Any] | None = None,
+        sec_device_token: str = "",
     ) -> dict[str, str]:
         return sign_request(
             url,
@@ -1084,4 +1104,5 @@ class PurePythonSigner:
             use_unidbg=False,
             data=data,
             device_profile=device_profile,
+            sec_device_token=sec_device_token,
         )

@@ -46,6 +46,7 @@ class SignerProtocol(Protocol):
         user_agent: str = "",
         data: str = "",
         khronos: int | None = None,
+        sec_device_token: str = "",
         device_profile: dict[str, Any] | None = None,
     ) -> dict[str, str]: ...
 
@@ -140,3 +141,6 @@ class PersistedDevice:
     user_period: int = 0
     last_seen_aweme_id: str = ""
     ts_sign: str = ""
+    sec_device_token: str = ""
+    sign_seq: int = 0
+    first_install_ms: int = 0

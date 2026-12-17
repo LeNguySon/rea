@@ -30,15 +30,22 @@ import com.ide.tiktok.metasec.jni.JniMockContext;
 import com.ide.tiktok.metasec.jni.MetaSecBridgeJniTemplate;
 import com.ide.tiktok.metasec.jni.ModularJniRouter;
 import com.ide.tiktok.metasec.jni.SystemServicesJniTemplate;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.File;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileAttribute;
+import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -83,6 +90,10 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
     private static final byte[] A3_SDK_VER_CIPHER = new byte[] { 62, 97, 16, 3, 91, 125, 116, 66, 62, 36, 41, 61, 85,
             69, 10, 97, 105 };
     private static final long MAX_REQUESTS_BEFORE_RECYCLE = Long.getLong("metasec.worker.maxRequests", 5000L);
+    private static final long METASEC_WRITE_VADDR = 0x1dcc98L;
+    private static final long METASEC_BSS_SIGN_SEQ_OFF = 0x1f8120L;
+    private static final long METASEC_BSS_INIT_TS_OFF = 0x1f8b50L;
+    private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
 
     private final AndroidEmulator emulator;
     private final VM vm;
@@ -108,6 +119,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
     private String sdkVersionStr = "v05.02.09-alpha.3";
     private String deviceId;
     private String installId;
+    private String boundSessionIdentityKey = "";
 
     public MetaSecEngine() throws Exception {
         this(DeviceProfileConfig::loadDefault, resolveDefaultBackend());
@@ -231,14 +243,13 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         } catch (Throwable ex) {
             System.out.println("[metasec] JNI_OnLoad incomplete: " + ex);
         }
-        this.bootstrapSdk(this.activeProfile.appId, this.deviceId, this.installId);
         this.goldenPrefStore.clear();
-        this.goldenPrefStore.putAll(this.prefStore);
         this.memoryGuard.cleanupAfterRequest();
         this.memoryGuard.captureGoldenCpuSnapshot();
-        // Capture Copy-on-Write (CoW) snapshot of ELF64 PT_LOAD[1] writable .data/.got
-        // segment (vaddr=0x1dcc98, size=0x1b0a8 = 110,760 bytes)
-        this.memoryGuard.captureGoldenMemorySnapshot(this.module.base + 0x1dcc98L, 0x1b0a8);
+        int writableLen = (int) Math.max(0x1b0a8L, this.module.size - METASEC_WRITE_VADDR);
+        this.memoryGuard.captureGoldenMemorySnapshot(this.module.base + METASEC_WRITE_VADDR, writableLen);
+        this.capturePreBootstrapArenaSnapshot();
+        this.bootstrapSdk(this.activeProfile.appId, this.deviceId, this.installId);
         this.ready = true;
         if (dynarmicAttached) {
             try {
@@ -252,7 +263,6 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
                     }
                 }
                 this.memoryGuard.cleanupAfterRequest();
-                this.invocationCount.set(0L);
             } catch (Throwable warmErr) {
                 this.ready = false;
                 try {
@@ -262,6 +272,15 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
                 throw warmErr instanceof Exception ex ? ex : new RuntimeException(warmErr);
             }
         }
+        if (!this.resetAfterRequest()) {
+            this.ready = false;
+            try {
+                this.close();
+            } catch (Exception ignored) {
+            }
+            throw new IllegalStateException("initial worker CoW arena reset failed");
+        }
+        this.invocationCount.set(0L);
     }
 
     private static boolean tryAddBackendFactory(AndroidEmulatorBuilder builder, String className) {
@@ -292,26 +311,72 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         }
     }
 
+    private void capturePreBootstrapArenaSnapshot() {
+        List<long[]> ranges = new ArrayList<>();
+        ranges.add(new long[] {
+                this.module.base + METASEC_WRITE_VADDR,
+                Math.max(0x1b0a8L, this.module.size - METASEC_WRITE_VADDR)
+        });
+        this.memoryGuard.capturePreBootstrapArena(ranges);
+    }
+
+    private static String computeSessionIdentityKey(DeviceProfileConfig p) {
+        if (p == null) {
+            return "";
+        }
+        try {
+            Map<String, Object> map = new LinkedHashMap<>(p.toJsonObject());
+            map.remove("signSeq");
+            byte[] jsonBytes = JSON_MAPPER.writeValueAsBytes(map);
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(jsonBytes);
+            StringBuilder sb = new StringBuilder(64);
+            for (byte b : digest) {
+                sb.append(String.format("%02x", b & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void syncNativeSequenceAndInstallTime(DeviceProfileConfig p) {
+        if (p == null || this.module == null || this.module.size < 0x204000L) {
+            return;
+        }
+        try {
+            long effSeq = Math.max(1L, p.signSeq);
+            byte[] seqBytes = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(effSeq - 1L).array();
+            this.emulator.getBackend().mem_write(this.module.base + METASEC_BSS_SIGN_SEQ_OFF, seqBytes);
+
+            long effInstallSec = Math.max(1L, p.effectiveFirstInstallTimeMs() / 1000L);
+            byte[] tsBytes = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(effInstallSec).array();
+            this.emulator.getBackend().mem_write(this.module.base + METASEC_BSS_INIT_TS_OFF, tsBytes);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void restorePrefStoreFromGolden(DeviceProfileConfig p) {
         this.prefStore.clear();
         this.prefStore.putAll(this.goldenPrefStore);
         this.seedPrefStoreFromProfile(p);
     }
 
-    /**
-     * Sub-millisecond Copy-on-Write (CoW) memory & profile restore without
-     * re-running JNI_OnLoad.
-     */
     public synchronized Map<String, Object> restoreCoWSnapshot() {
-        long elapsedUs = this.memoryGuard.restoreGoldenMemorySnapshotMicros();
+        long elapsedUs = this.memoryGuard.restorePreBootstrapArenaMicros();
         this.memoryGuard.cleanupAfterRequest();
         this.syncBaseProfileFromSupplier();
         this.activeProfile = this.baseProfile.copy();
+        this.deviceId = this.activeProfile.deviceId;
+        this.installId = this.activeProfile.installId;
         this.vfsResolver.setProfile(this.activeProfile);
         if (this.syscallHandler != null) {
             this.syscallHandler.setProfile(this.activeProfile);
         }
+        this.sessionHandleRef.set(0L);
+        this.sdkInitialized = false;
+        this.boundSessionIdentityKey = "";
         this.restorePrefStoreFromGolden(this.activeProfile);
+        this.bootstrapSdk(this.activeProfile.appId, this.deviceId, this.installId);
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("ok", elapsedUs > 0L);
         res.put("restored_bytes", this.memoryGuard.getGoldenMemorySnapshotSize());
@@ -320,46 +385,68 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         return res;
     }
 
-    /**
-     * Apply stateless per-request DeviceProfileConfig before executing native JNI
-     * signing.
-     */
     public synchronized void applyStatelessRequestProfile(DeviceProfileConfig requestProfile, String reqDid,
             String reqIid) {
         this.syncBaseProfileFromSupplier();
         DeviceProfileConfig merged = (requestProfile != null ? requestProfile.copy() : this.baseProfile.copy());
         if (reqDid != null && !reqDid.isEmpty()) {
             merged.deviceId = reqDid;
-        } else if (merged.deviceId == null || merged.deviceId.isEmpty()) {
+        } else if (requestProfile == null && (merged.deviceId == null || merged.deviceId.isEmpty())) {
             merged.deviceId = this.baseProfile.deviceId;
         }
         if (reqIid != null && !reqIid.isEmpty()) {
             merged.installId = reqIid;
-        } else if (merged.installId == null || merged.installId.isEmpty()) {
+        } else if (requestProfile == null && (merged.installId == null || merged.installId.isEmpty())) {
             merged.installId = this.baseProfile.installId;
         }
+        String targetKey = computeSessionIdentityKey(merged);
         this.activeProfile = merged;
         this.vfsResolver.setProfile(merged);
         if (this.syscallHandler != null) {
             this.syscallHandler.setProfile(merged);
         }
-        this.ensureIds(merged.deviceId, merged.installId);
-        this.restorePrefStoreFromGolden(merged);
+        if (this.getSessionHandle() == 0L || !targetKey.equals(this.boundSessionIdentityKey)) {
+            this.memoryGuard.cleanupAfterRequest();
+            if (this.getSessionHandle() != 0L) {
+                if (this.memoryGuard.restorePreBootstrapArenaMicros() <= 0L) {
+                    this.ready = false;
+                    throw new IllegalStateException("CoW arena restore failed during profile switch");
+                }
+            }
+            this.sessionHandleRef.set(0L);
+            this.sdkInitialized = false;
+            this.deviceId = merged.deviceId;
+            this.installId = merged.installId;
+            this.restorePrefStoreFromGolden(merged);
+            this.bootstrapSdk(merged.appId, merged.deviceId, merged.installId);
+        } else {
+            this.ensureIds(merged.deviceId, merged.installId);
+            if (merged.signSeq > 0L || merged.firstInstallTimeMs > 0L) {
+                this.syncNativeSequenceAndInstallTime(merged);
+            }
+        }
     }
 
-    /**
-     * Reset worker to clean baseline profile & golden prefStore before returning to UnidbgWorkerPool.
-     */
     public synchronized boolean resetAfterRequest() {
         this.memoryGuard.cleanupAfterRequest();
+        long restoredUs = this.memoryGuard.restorePreBootstrapArenaMicros();
+        if (restoredUs <= 0L) {
+            this.ready = false;
+            return false;
+        }
         this.syncBaseProfileFromSupplier();
         this.activeProfile = this.baseProfile.copy();
+        this.deviceId = this.activeProfile.deviceId;
+        this.installId = this.activeProfile.installId;
         this.vfsResolver.setProfile(this.activeProfile);
         if (this.syscallHandler != null) {
             this.syscallHandler.setProfile(this.activeProfile);
         }
-        this.ensureIds(this.activeProfile.deviceId, this.activeProfile.installId);
-        this.restorePrefStoreFromGolden(this.activeProfile);
+        this.prefStore.clear();
+        this.prefStore.putAll(this.goldenPrefStore);
+        this.sessionHandleRef.set(0L);
+        this.sdkInitialized = false;
+        this.boundSessionIdentityKey = "";
         long count = this.invocationCount.incrementAndGet();
         return this.ready && count < MAX_REQUESTS_BEFORE_RECYCLE;
     }
@@ -378,21 +465,17 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
     }
 
     private void seedPrefStoreFromProfile(DeviceProfileConfig p) {
-        String idsBlob = "{"
-                + "\"device_id\":\"" + (p.deviceId == null ? "" : p.deviceId) + "\","
-                + "\"install_id\":\"" + (p.installId == null ? "" : p.installId) + "\","
-                + "\"channel\":\"" + p.channel + "\","
-                + "\"app_version\":\"" + p.appVersion + "\","
-                + "\"os\":\"Android\",\"os_version\":\"" + p.osRelease + "\","
-                + "\"device_type\":\"" + p.model + "\",\"device_brand\":\"" + p.brand + "\","
-                + "\"resolution\":\"" + p.resolutionString() + "\",\"dpi\":" + p.densityDpi + ","
-                + "\"rom\":\"" + p.buildId + "\",\"host_abi\":\"" + p.hostAbi + "\""
-                + "}";
-        String tsHex = Long.toHexString(System.currentTimeMillis());
+        String secTok = p.secDeviceToken == null ? "" : p.secDeviceToken.trim();
+        long effSeq = Math.max(1L, p.signSeq);
+        String tsHex = Long.toHexString(p.effectiveFirstInstallTimeMs());
         for (String regionNs : new String[] { "-0-0-", "-0-1-" }) {
             String ns = p.appId + regionNs;
-            this.prefStore.put(ns + "sdi", idsBlob);
-            this.prefStore.putIfAbsent(ns + "ecneuq", "1");
+            if (!secTok.isEmpty()) {
+                this.prefStore.put(ns + "sdi", secTok);
+            } else {
+                this.prefStore.remove(ns + "sdi");
+            }
+            this.prefStore.put(ns + "ecneuq", Long.toString(effSeq));
             this.prefStore.put(ns + "semithc", tsHex);
         }
     }
@@ -405,10 +488,13 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         String id = (appId == null || appId.isEmpty()) ? DEFAULT_APP_ID : appId;
         if (did != null && !did.isEmpty()) {
             this.deviceId = did;
+            this.activeProfile.deviceId = did;
         }
         if (iid != null && !iid.isEmpty()) {
             this.installId = iid;
+            this.activeProfile.installId = iid;
         }
+        this.seedPrefStoreFromProfile(this.activeProfile);
         try {
             DvmObject<?> ver = this.callNative(OP_DECRYPT_STR, 0, 0L, "936948",
                     new ByteArray(this.vm, A3_SDK_VER_CIPHER));
@@ -449,6 +535,8 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         this.ready = true;
         if (this.getSessionHandle() != 0L) {
             this.warmupSigns();
+            this.syncNativeSequenceAndInstallTime(this.activeProfile);
+            this.boundSessionIdentityKey = computeSessionIdentityKey(this.activeProfile);
         }
     }
 
@@ -552,6 +640,10 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         if (!this.ready) {
             throw new IllegalStateException("engine not ready");
         }
+        if (this.getSessionHandle() == 0L) {
+            this.restorePrefStoreFromGolden(this.activeProfile);
+            this.bootstrapSdk(this.activeProfile.appId, this.activeProfile.deviceId, this.activeProfile.installId);
+        }
         try {
             DvmObject<?> result = this.callNative(
                     OP_SIGN_HTTP,
@@ -568,6 +660,10 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
     public synchronized Map<String, String> frameSign(String data, int mode) {
         if (!this.ready) {
             throw new IllegalStateException("engine not ready");
+        }
+        if (this.getSessionHandle() == 0L) {
+            this.restorePrefStoreFromGolden(this.activeProfile);
+            this.bootstrapSdk(this.activeProfile.appId, this.activeProfile.deviceId, this.activeProfile.installId);
         }
         try {
             DvmObject<?> result = this.callNative(OP_FRAME_SIGN, mode, this.getSessionHandle(), data, null);
@@ -590,12 +686,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
     }
 
     public synchronized Map<String, Object> telemetrySnapshot() {
-        this.syncBaseProfileFromSupplier();
-        this.activeProfile = this.baseProfile.copy();
-        this.vfsResolver.setProfile(this.activeProfile);
-        if (this.syscallHandler != null) {
-            this.syscallHandler.setProfile(this.activeProfile);
-        }
+        DeviceProfileConfig snapProf = this.activeProfile != null ? this.activeProfile : this.baseProfile;
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("ready", this.ready);
         m.put("backend_class", this.emulator.getBackend().getClass().getSimpleName());
@@ -604,7 +695,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         m.put("module_base", "0x" + Long.toHexString(this.module.base));
         m.put("module_size", this.module.size);
         m.put("vfs_loaded_module_base", "0x" + Long.toHexString(this.vfsResolver.getLoadedModuleBase()));
-        m.put("active_profile_model", this.activeProfile.model);
+        m.put("active_profile_model", snapProf.model);
         m.put("pref_store_keys", this.prefStore.size());
         m.put("golden_pref_store_keys", this.goldenPrefStore.size());
         m.put("invocation_count", this.invocationCount.get());
@@ -614,8 +705,8 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         m.put("mem_prot_recoveries", this.memoryGuard.getMemProtRecoveryCount());
         m.put("ptrace_intercepts", this.syscallHandler != null ? this.syscallHandler.getPtraceInterceptCount() : 0L);
         m.put("uname_intercepts", this.syscallHandler != null ? this.syscallHandler.getUnameInterceptCount() : 0L);
-        m.put("uname_release_sanitized", this.activeProfile.kernelVersion);
-        m.put("uname_machine_sanitized", this.activeProfile.cpuArch);
+        m.put("uname_release_sanitized", snapProf.kernelVersion);
+        m.put("uname_machine_sanitized", snapProf.cpuArch);
         m.put("signal_traps", this.syscallHandler != null ? this.syscallHandler.getSignalTrapCount() : 0L);
         m.put("vfs_intercepted_reads", this.vfsResolver.getInterceptedReadCount());
         m.put("vfs_path_hits", this.vfsResolver.getPathHitCounts());
@@ -641,17 +732,27 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
 
     private String buildAppConfigJson(String appId) {
         DeviceProfileConfig p = this.activeProfile;
-        String license = MetaSecEngine.jsonEscape(METASEC_LICENSE);
-        String ver = MetaSecEngine.jsonEscape(this.sdkVersionStr);
-        return "[\"" + MetaSecEngine.jsonEscape(appId) + "\",\"\",\"\",\""
-                + license + "\",\"" + ver + "\",\"" + MetaSecEngine.jsonEscape(p.channel) + "\",\""
-                + MetaSecEngine.jsonEscape(this.deviceId) + "\",\"\",\""
-                + MetaSecEngine.jsonEscape(this.installId) + "\",\"\",\"0\",\"1\",\"5\",[],[\"ms_settings_android\",\""
-                + DEFAULT_MS_SETTINGS_ANDROID + "\"]]";
-    }
-
-    private static String jsonEscape(String s) {
-        return (s == null ? "" : s).replace("\\", "\\\\").replace("\"", "\\\"");
+        List<Object> cfg = Arrays.asList(
+                appId == null ? "" : appId,
+                "",
+                "",
+                METASEC_LICENSE,
+                this.sdkVersionStr == null ? "" : this.sdkVersionStr,
+                p.channel == null ? "" : p.channel,
+                this.deviceId == null ? "" : this.deviceId,
+                "",
+                this.installId == null ? "" : this.installId,
+                "",
+                "0",
+                "1",
+                "5",
+                Arrays.asList(),
+                Arrays.asList("ms_settings_android", DEFAULT_MS_SETTINGS_ANDROID));
+        try {
+            return JSON_MAPPER.writeValueAsString(cfg);
+        } catch (Exception e) {
+            throw new IllegalStateException("failed to serialize MetaSec app config", e);
+        }
     }
 
     private StringObject[] wrapStrings(String[] values) {

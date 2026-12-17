@@ -76,6 +76,7 @@ def unidbg_sign(
     device_profile: dict[str, Any] | None = None,
     sign_server: str | None = None,
     timeout: float = 15.0,
+    sec_device_token: str = "",
 ) -> dict[str, str]:
     _require_cloud_mobile_signing()
     return REMOTE_MOBILE_SIGNER.sign_http(
@@ -88,6 +89,7 @@ def unidbg_sign(
         data_b64=data_b64,
         user_agent=user_agent,
         timestamp=timestamp,
+        sec_device_token=sec_device_token,
         device_profile=device_profile,
         mode="native",
         timeout=timeout,
@@ -131,6 +133,7 @@ def sign_request(
     data_b64: str = "",
     user_agent: str = "",
     device_profile: dict[str, Any] | None = None,
+    sec_device_token: str = "",
 ) -> dict[str, str]:
     _require_cloud_mobile_signing()
     return REMOTE_MOBILE_SIGNER.sign_http(
@@ -144,6 +147,7 @@ def sign_request(
         user_agent=user_agent,
         timestamp=khronos,
         aid=aid,
+        sec_device_token=sec_device_token,
         device_profile=device_profile,
         mode="native" if use_unidbg else "fast",
     )
@@ -172,6 +176,7 @@ class UnidbgSigner:
         data: str = "",
         khronos: int | None = None,
         device_profile: dict[str, Any] | None = None,
+        sec_device_token: str = "",
     ) -> dict[str, str]:
         return sign_request(
             url,
@@ -187,6 +192,7 @@ class UnidbgSigner:
             data=data,
             user_agent=user_agent,
             device_profile=device_profile,
+            sec_device_token=sec_device_token,
         )
 
 
