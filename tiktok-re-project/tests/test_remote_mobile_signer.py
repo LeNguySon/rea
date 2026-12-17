@@ -1094,6 +1094,66 @@ class RemoteMobileSignerTests(unittest.TestCase):
         finally:
             sys.modules.pop("src._test_signer_cloud_frame", None)
 
+    def test_auto_and_fast_all_modes_route_tos_and_edge_wasm_envelopes_cleanly(self) -> None:
+        from src.device_register import DeviceRegistrationResult, generate_realistic_device
+        from src.remote_mobile_signer import resolve_cloud_sign_mode
+        from src.sdk import TikTokSDK
+
+        _MockCloudHandler.seen_bodies.clear()
+        with patch.dict(
+            os.environ,
+            {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_ALLOW_HTTP": "1",
+                "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.test.lease",
+                "TIKTOK_CLOUD_FAST_MODE": "auto",
+            },
+            clear=False,
+        ):
+            self.assertEqual(resolve_cloud_sign_mode("/upload/v1/tos-useast5-v-0068/slice"), "fast")
+            self.assertEqual(resolve_cloud_sign_mode("/aweme/v1/feed/", category="feed"), "native")
+            sign_request(
+                "https://tos-useast5.tiktokv.us/upload/v1/tos-useast5-v-0068/slice?uploadid=1",
+                device_id="7001",
+                use_unidbg=True,
+            )
+            sign_request(
+                "https://api16-normal-useast5.tiktokv.us/passport/user/login/?aid=1233",
+                device_id="7001",
+                use_unidbg=True,
+            )
+            self.assertEqual(_MockCloudHandler.seen_bodies[-2]["mode"], "fast")
+            self.assertEqual(_MockCloudHandler.seen_bodies[-1]["mode"], "native")
+
+        _MockCloudHandler.seen_bodies.clear()
+        with patch.dict(
+            os.environ,
+            {
+                "TIKTOK_CLOUD_SIGN_URL": self.base_url,
+                "TIKTOK_CLOUD_ALLOW_HTTP": "1",
+                "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.test.lease",
+                "TIKTOK_CLOUD_FAST_MODE": "fast_all",
+                "TIKTOK_REMOTE_SIGN_ONLY": "1",
+            },
+            clear=False,
+        ):
+            prof = generate_realistic_device(region="US", seed="edge-wasm-fast-env")
+            reg = DeviceRegistrationResult(
+                device_id="71234567890",
+                install_id="71234567891",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+                new_user=False,
+                server_time=1700000000,
+                raw_response={},
+            )
+            sdk = TikTokSDK(profile=prof, registration=reg, use_unidbg=True)
+            sdk._device_token = "dt_tok"
+            sdk.prepare_api_request("GET", "/aweme/v1/feed/")
+            last_env = _MockCloudHandler.seen_bodies[-1]
+            self.assertEqual(last_env["mode"], "fast")
+            self.assertNotIn("device_guard", last_env)
+
 
 if __name__ == "__main__":
     unittest.main()

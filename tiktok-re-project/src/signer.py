@@ -32,6 +32,7 @@ from .remote_mobile_signer import (
     is_cloud_mobile_signing_enabled,
     is_remote_sign_only,
     redact_lease_tokens,
+    resolve_cloud_sign_mode,
 )
 
 GORGON_TABLE = bytes.fromhex("ce7c47e421ff095cc9da81690147cba1ed6cc4b1")
@@ -960,6 +961,7 @@ def sign_request(
 ) -> dict[str, str]:
     """Unified signer: uses Cloud or local Unidbg (libmetasec_ov.so) by default, with optional Pure-Python fallback."""
     if is_cloud_mobile_signing_enabled():
+        eff_mode = resolve_cloud_sign_mode(urlparse(url).path, default_mode="native") if use_unidbg else "fast"
         return REMOTE_MOBILE_SIGNER.sign_http(
             url=url,
             cookies=cookies,
@@ -973,7 +975,7 @@ def sign_request(
             aid=aid,
             sec_device_token=sec_device_token,
             device_profile=device_profile,
-            mode="native" if use_unidbg else "fast",
+            mode=eff_mode,
         )
     if use_unidbg:
         try:

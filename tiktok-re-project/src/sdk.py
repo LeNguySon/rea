@@ -1503,7 +1503,7 @@ class TikTokSDK:
                     "ts_sign": tg_ts_sign,
                 }
             dg_arg: dict[str, Any] | None = None
-            if self._device_token:
+            if self._device_token and (eff_cloud_mode != "fast" or ticket_guard_spec is not None):
                 dg_arg = {
                     "device_token": self._device_token,
                     "request_path": norm_path,

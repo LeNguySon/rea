@@ -10,7 +10,11 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
-from .remote_mobile_signer import REMOTE_MOBILE_SIGNER, is_cloud_mobile_signing_enabled
+from .remote_mobile_signer import (
+    REMOTE_MOBILE_SIGNER,
+    is_cloud_mobile_signing_enabled,
+    resolve_cloud_sign_mode,
+)
 
 DEFAULT_UNIDBG_URL = ""
 DEFAULT_WEB_UA = (
@@ -136,6 +140,7 @@ def sign_request(
     sec_device_token: str = "",
 ) -> dict[str, str]:
     _require_cloud_mobile_signing()
+    eff_mode = resolve_cloud_sign_mode(urlparse(url).path, default_mode="native") if use_unidbg else "fast"
     return REMOTE_MOBILE_SIGNER.sign_http(
         url=url,
         cookies=cookies,
@@ -149,7 +154,7 @@ def sign_request(
         aid=aid,
         sec_device_token=sec_device_token,
         device_profile=device_profile,
-        mode="native" if use_unidbg else "fast",
+        mode=eff_mode,
     )
 
 
