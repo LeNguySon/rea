@@ -80,6 +80,7 @@ from .cookie_bridge import (
     TikTokTokenBeatManager,
     TokenBeatResult,
     _strip_web_only_cookies,
+    is_web_tiktok_host as _is_web_tiktok_host,
 )
 from .device_register import (
     DEFAULT_LOG_HOST,
@@ -368,6 +369,34 @@ from .transport_pipeline import (
 from .warmup_orchestrator import WarmupOrchestrator
 
 DEFAULT_API_HOST = DEFAULT_BASE_URL
+
+
+def _is_successful_mobile_response(resp: ApiResponse) -> bool:
+    if not resp.ok:
+        return False
+    data = resp.json_data
+    if data is None and resp.body and resp.body.lstrip().startswith(b"{"):
+        try:
+            data = json.loads(resp.body.decode("utf-8", errors="replace"))
+        except Exception:
+            data = None
+    if isinstance(data, dict):
+        if str(data.get("message") or "").strip().lower() == "error":
+            return False
+        inner = data.get("data")
+        if isinstance(inner, dict) and "is_login" in inner:
+            raw_is_login = inner.get("is_login")
+            if raw_is_login is False or str(raw_is_login).strip().lower() in ("false", "0"):
+                return False
+        inner_code = inner.get("error_code") if isinstance(inner, dict) else 0
+        raw_code = data.get("error_code") or 0
+        raw_status = data.get("status_code") or 0
+        try:
+            if int(inner_code or raw_code or raw_status or 0) != 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
 
 
 def _attach_rotated_mobile_session_fields(
@@ -762,8 +791,7 @@ class TikTokSDK:
 
     def _harvest_response_security_keys(self, resp: ApiResponse) -> dict[str, str]:
         """Extract post-registration & runtime security tokens from HTTP response headers/cookies/JSON."""
-        resp_host = (urllib.parse.urlparse(str(resp.url or "")).hostname or "").strip().lower()
-        if resp_host == "tiktok.com" or resp_host.endswith(".tiktok.com"):
+        if _is_web_tiktok_host(resp.url):
             return {}
         low_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
         with self._cookie_lock:
@@ -1753,13 +1781,19 @@ class TikTokSDK:
             anchor=anchor,
         )
         resp = self.client.execute(req)
-        self._harvest_response_security_keys(resp)
+        req_is_web = _is_web_tiktok_host(host) or _is_web_tiktok_host(resp.url)
+        should_harvest = not req_is_web and _is_successful_mobile_response(resp)
+        if should_harvest:
+            self._harvest_response_security_keys(resp)
         if self.store is not None and self.device_id:
-            with self._cookie_lock:
-                merged_cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+            touch_cookies: dict[str, str] | None = None
+            if should_harvest:
+                with self._cookie_lock:
+                    merged_cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+                touch_cookies = _strip_web_only_cookies(merged_cookies)
             self.store.touch(
                 self.device_id,
-                cookies=merged_cookies,
+                cookies=touch_cookies,
             )
             if self.risk_monitor is not None:
                 self.risk_monitor.check_response(resp, self.device_id, endpoint=path)
@@ -3919,14 +3953,19 @@ class TikTokSDK:
             prepare_for_host_fn=_prepare_for_host,
             dispatch_fn=self.client.execute,
         )
-        if spec.host_type not in ("web", "webcast_web"):
+        req_is_web = spec.host_type in ("web", "webcast_web") or _is_web_tiktok_host(resp.url)
+        should_harvest = not req_is_web and _is_successful_mobile_response(resp)
+        if should_harvest:
             self._harvest_response_security_keys(resp)
         if self.store is not None and self.device_id:
-            with self._cookie_lock:
-                merged_cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+            touch_cookies: dict[str, str] | None = None
+            if should_harvest:
+                with self._cookie_lock:
+                    merged_cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+                touch_cookies = _strip_web_only_cookies(merged_cookies)
             self.store.touch(
                 self.device_id,
-                cookies=merged_cookies,
+                cookies=touch_cookies,
             )
             if self.risk_monitor is not None:
                 self.risk_monitor.check_response(resp, self.device_id, endpoint=spec.path)
@@ -4896,7 +4935,15 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             print(json.dumps(out, indent=2, ensure_ascii=False))
         else:
             resp = sdk.call(args.method, args.path, encrypt=args.encrypt, host=validated_host)
-            print(json.dumps({"status_code": resp.status_code, "ok": resp.ok, "json": resp.json_data or resp.body[:300].decode("utf-8", "replace")}, indent=2, ensure_ascii=False))
+            call_out: dict[str, Any] = {
+                "status_code": resp.status_code,
+                "ok": resp.ok,
+                "json": resp.json_data or resp.body[:300].decode("utf-8", "replace"),
+            }
+            is_web_call = _is_web_tiktok_host(validated_host) or _is_web_tiktok_host(resp.url)
+            if not is_web_call and _is_successful_mobile_response(resp):
+                _attach_rotated_mobile_session_fields(call_out, sdk)
+            print(json.dumps(call_out, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "token-beat":
         raw_beat_proxy = resolve_secret_cli_arg(None, args.proxy_file)
@@ -4940,41 +4987,40 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         err_code = int(inner.get("error_code") or raw.get("error_code") or raw.get("status_code") or 0)
         msg = str(raw.get("message") or beat_res.error_message or ("success" if beat_res.success else "error"))
         session_alive = bool(beat_res.success and msg.strip().lower() == "success" and err_code == 0)
-        if sdk.store is not None and sdk.device_id:
+        is_mobile_beat = session_alive and not _is_web_tiktok_host(beat_res.cluster_used)
+        if is_mobile_beat and sdk.store is not None and sdk.device_id:
             with sdk._cookie_lock:
                 merged_cookies = {**sdk.client.export_cookies(), **sdk.cookie_jar.export_dict()}
             if beat_res.harvested_cookies:
                 merged_cookies.update(beat_res.harvested_cookies)
+            clean_cookies = _strip_web_only_cookies(merged_cookies)
             sdk.store.update_security_keys(
                 sdk.device_id,
                 x_tt_token=beat_res.x_tt_token or None,
                 store_idc=beat_res.store_idc or None,
                 store_country=beat_res.store_country or None,
-                cookies=merged_cookies,
+                cookies=clean_cookies,
             )
         http_status = int(raw.get("_http_status") or (200 if (beat_res.success or raw) else 0))
         is_captcha = err_code in (1105, 1110, 10006) or "captcha" in msg.lower()
         reversion_verdict = "PASS" if session_alive else "FAIL"
-        print(
-            json.dumps(
-                {
-                    "status_code": http_status,
-                    "ok": session_alive,
-                    "dry_run": False,
-                    "alive": session_alive,
-                    "session_alive": session_alive,
-                    "error_code": err_code,
-                    "cookie_reversion_check": reversion_verdict,
-                    "message": msg,
-                    "user_id": beat_res.user_id,
-                    "x_tt_token_present": bool(beat_res.x_tt_token or sdk._x_tt_token),
-                    "cluster_used": beat_res.cluster_used,
-                    "is_captcha_required": is_captcha,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
+        beat_out: dict[str, Any] = {
+            "status_code": http_status,
+            "ok": session_alive,
+            "dry_run": False,
+            "alive": session_alive,
+            "session_alive": session_alive,
+            "error_code": err_code,
+            "cookie_reversion_check": reversion_verdict,
+            "message": msg,
+            "user_id": beat_res.user_id,
+            "x_tt_token_present": bool(beat_res.x_tt_token or sdk._x_tt_token),
+            "cluster_used": beat_res.cluster_used,
+            "is_captcha_required": is_captcha,
+        }
+        if is_mobile_beat:
+            _attach_rotated_mobile_session_fields(beat_out, sdk)
+        print(json.dumps(beat_out, indent=2, ensure_ascii=False))
         return 0 if session_alive else 1
     if args.cmd == "import-browser-cookie":
         raw_cookie = args.cookie

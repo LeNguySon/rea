@@ -107,6 +107,15 @@ _WEB_ONLY_COOKIE_PREFIXES: Final[tuple[str, ...]] = (
 )
 
 
+def is_web_tiktok_host(url_or_host: str | None) -> bool:
+    raw = str(url_or_host or "").strip()
+    if not raw:
+        return False
+    parsed_host = urllib.parse.urlparse(raw).hostname if "://" in raw else raw.split(":", 1)[0].split("/", 1)[0]
+    host = (parsed_host or "").strip().lower()
+    return host == "tiktok.com" or host.endswith(".tiktok.com")
+
+
 def _strip_web_only_cookies(cookies: dict[str, str]) -> dict[str, str]:
     cleaned: dict[str, str] = {}
     for k, v in cookies.items():
@@ -979,6 +988,15 @@ class TikTokTokenBeatManager:
             ts=ts,
         )
 
+    def _read_only_cookie_snapshot(self, cookies: NormalizedSessionCookies) -> tuple[dict[str, str], str, str]:
+        client_cookies = _strip_web_only_cookies(self.sdk.client.export_cookies())
+        merged_cookies = _strip_web_only_cookies(
+            {**self.sdk.cookie_jar.export_dict(), **client_cookies}
+        )
+        odin_val = merged_cookies.get("odin_tt") or cookies.odin_tt
+        sess_val = merged_cookies.get("sessionid") or cookies.session_id
+        return merged_cookies, odin_val, sess_val
+
     def parse_passport_response(
         self,
         resp: ApiResponse,
@@ -989,19 +1007,9 @@ class TikTokTokenBeatManager:
     ) -> TokenBeatResult:
         """Parse `/passport/token/beat*` or `/passport/account/info/v2/` response & harvest `X-Tt-Token`."""
         prev_x_tt_token = getattr(self.sdk, "_x_tt_token", "") or ""
-        harvested = self.sdk._harvest_response_security_keys(resp)
         low_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
-        resp_hdr_token = (
-            low_hdrs.get("x-tt-token")
-            or harvested.get("x_tt_token")
-            or ""
-        )
-        hdr_token = resp_hdr_token or prev_x_tt_token
-        tg_hdrs = self.sdk.ticket_guard.build_ticket_guard_v3_headers(
-            ticket=hdr_token or cookies.session_id or self.sdk.device_id or "anon_ticket",
-            request_path=request_path,
-            ts_sign=harvested.get("ts_sign") or getattr(self.sdk, "_ts_sign", ""),
-        )
+        raw_resp_hdr_token = str(low_hdrs.get("x-tt-token") or "").strip()
+        hdr_token = raw_resp_hdr_token or prev_x_tt_token
 
         data: dict[str, Any] = {}
         if isinstance(resp.json_data, dict):
@@ -1023,16 +1031,6 @@ class TikTokTokenBeatManager:
             or 0
         )
 
-        client_cookies = _strip_web_only_cookies(self.sdk.client.export_cookies())
-        if client_cookies:
-            for dom in _MOBILE_COOKIE_DOMAINS:
-                self.sdk.cookie_jar.import_dict(client_cookies, domain=dom)
-        merged_cookies = _strip_web_only_cookies(
-            {**self.sdk.cookie_jar.export_dict(), **client_cookies}
-        )
-        odin_val = merged_cookies.get("odin_tt") or cookies.odin_tt
-        sess_val = merged_cookies.get("sessionid") or cookies.session_id
-
         raw_err_desc = str(
             inner.get("description")
             or data.get("description")
@@ -1053,53 +1051,28 @@ class TikTokTokenBeatManager:
             )
         )
 
-        if resp.status_code == 200 and (msg == "success" or (not msg and err_code == 0 and (inner or hdr_token))) and err_code == 0:
-            if is_banned:
-                return TokenBeatResult(
-                    success=False,
-                    user_id=str(inner.get("user_id") or inner.get("user_id_str") or cookies.numeric_user_id or cookies.uid_tt or "").strip(),
-                    session_id=sess_val,
-                    x_tt_token=hdr_token,
-                    odin_tt=odin_val,
-                    ticket_guard_headers=tg_hdrs,
-                    is_login=False,
-                    account_banned=True,
-                    error_code=ban_code or 1024,
-                    error_message=ban_msg,
-                    cluster_used=cluster,
-                    harvested_cookies=merged_cookies,
-                    raw_data=data,
-                )
-            if explicit_not_logged_in:
-                resp_idc = str(
-                    low_hdrs.get("x-tt-store-idc")
-                    or harvested.get("store_idc")
-                    or cookies.store_idc
-                    or ""
-                ).strip().lower()
-                resp_cc = str(
-                    low_hdrs.get("x-tt-store-region")
-                    or harvested.get("store_country")
-                    or cookies.store_country_code
-                    or ""
-                ).strip().lower()
-                return TokenBeatResult(
-                    success=False,
-                    user_id=str(inner.get("user_id") or inner.get("user_id_str") or cookies.numeric_user_id or cookies.uid_tt or "").strip(),
-                    store_country=resp_cc,
-                    store_idc=resp_idc,
-                    session_id=sess_val,
-                    x_tt_token=hdr_token,
-                    odin_tt=odin_val,
-                    ticket_guard_headers=tg_hdrs,
-                    is_login=False,
-                    account_banned=False,
-                    error_code=1004,
-                    error_message="Phiên đăng nhập không còn hiệu lực (is_login=false)",
-                    cluster_used=cluster,
-                    harvested_cookies=merged_cookies,
-                    raw_data=data,
-                )
+        is_passport_ok = (
+            resp.status_code == 200
+            and (msg == "success" or (not msg and err_code == 0 and (inner or hdr_token)))
+            and err_code == 0
+        )
+
+        if is_passport_ok and not is_banned and not explicit_not_logged_in:
+            is_web_resp = is_web_tiktok_host(cluster) or is_web_tiktok_host(resp.url)
+            harvested = {} if is_web_resp else self.sdk._harvest_response_security_keys(resp)
+            resp_hdr_token = raw_resp_hdr_token or harvested.get("x_tt_token") or ""
+            hdr_token = resp_hdr_token or prev_x_tt_token
+            tg_hdrs = self.sdk.ticket_guard.build_ticket_guard_v3_headers(
+                ticket=hdr_token or cookies.session_id or self.sdk.device_id or "anon_ticket",
+                request_path=request_path,
+                ts_sign=harvested.get("ts_sign") or getattr(self.sdk, "_ts_sign", ""),
+            )
+            if not is_web_resp:
+                client_cookies = _strip_web_only_cookies(self.sdk.client.export_cookies())
+                if client_cookies:
+                    for dom in _MOBILE_COOKIE_DOMAINS:
+                        self.sdk.cookie_jar.import_dict(client_cookies, domain=dom)
+            merged_cookies, odin_val, sess_val = self._read_only_cookie_snapshot(cookies)
             uid = str(
                 inner.get("user_id")
                 or inner.get("user_id_str")
@@ -1112,7 +1085,7 @@ class TikTokTokenBeatManager:
                 or low_hdrs.get("x-tt-store-sec-uid")
                 or ""
             ).strip()
-            if uid and sec_uid:
+            if not is_web_resp and uid and sec_uid:
                 self.sdk.bind_sec_uid(uid, sec_uid)
 
             unique_id = str(
@@ -1134,7 +1107,7 @@ class TikTokTokenBeatManager:
                 or str(inner.get("token") or inner.get("x_tt_token") or "").strip()
                 or hdr_token
             )
-            if token_val:
+            if not is_web_resp and token_val:
                 self.sdk._x_tt_token = token_val
                 if token_val != prev_x_tt_token and not harvested.get("ts_sign"):
                     self.sdk._ts_sign = ""
@@ -1143,6 +1116,7 @@ class TikTokTokenBeatManager:
                 inner.get("store_country")
                 or inner.get("country_code")
                 or harvested.get("store_country")
+                or low_hdrs.get("x-tt-store-region")
                 or cookies.store_country_code
                 or ""
             ).strip().lower()
@@ -1150,12 +1124,13 @@ class TikTokTokenBeatManager:
                 inner.get("store_vdc")
                 or inner.get("store_idc")
                 or harvested.get("store_idc")
+                or low_hdrs.get("x-tt-store-idc")
                 or cookies.store_idc
                 or ""
             ).strip().lower()
-            if store_idc:
+            if not is_web_resp and store_idc:
                 self.sdk._store_idc = store_idc
-            if store_country:
+            if not is_web_resp and store_country:
                 self.sdk._store_country = store_country
 
             return TokenBeatResult(
@@ -1181,16 +1156,61 @@ class TikTokTokenBeatManager:
                 raw_data=data,
             )
 
-        resp_idc = str(
-            low_hdrs.get("x-tt-store-idc")
-            or harvested.get("store_idc")
-            or ""
-        ).strip().lower()
-        resp_cc = str(
-            low_hdrs.get("x-tt-store-region")
-            or harvested.get("store_country")
-            or ""
-        ).strip().lower()
+        tg_hdrs = self.sdk.ticket_guard.build_ticket_guard_v3_headers(
+            ticket=hdr_token or cookies.session_id or self.sdk.device_id or "anon_ticket",
+            request_path=request_path,
+            ts_sign=getattr(self.sdk, "_ts_sign", ""),
+        )
+        merged_cookies, odin_val, sess_val = self._read_only_cookie_snapshot(cookies)
+
+        if is_passport_ok and is_banned:
+            return TokenBeatResult(
+                success=False,
+                user_id=str(inner.get("user_id") or inner.get("user_id_str") or cookies.numeric_user_id or cookies.uid_tt or "").strip(),
+                session_id=sess_val,
+                x_tt_token=hdr_token,
+                odin_tt=odin_val,
+                ticket_guard_headers=tg_hdrs,
+                is_login=False,
+                account_banned=True,
+                error_code=ban_code or 1024,
+                error_message=ban_msg,
+                cluster_used=cluster,
+                harvested_cookies=merged_cookies,
+                raw_data=data,
+            )
+
+        if is_passport_ok and explicit_not_logged_in:
+            resp_idc = str(
+                low_hdrs.get("x-tt-store-idc")
+                or cookies.store_idc
+                or ""
+            ).strip().lower()
+            resp_cc = str(
+                low_hdrs.get("x-tt-store-region")
+                or cookies.store_country_code
+                or ""
+            ).strip().lower()
+            return TokenBeatResult(
+                success=False,
+                user_id=str(inner.get("user_id") or inner.get("user_id_str") or cookies.numeric_user_id or cookies.uid_tt or "").strip(),
+                store_country=resp_cc,
+                store_idc=resp_idc,
+                session_id=sess_val,
+                x_tt_token=hdr_token,
+                odin_tt=odin_val,
+                ticket_guard_headers=tg_hdrs,
+                is_login=False,
+                account_banned=False,
+                error_code=1004,
+                error_message="Phiên đăng nhập không còn hiệu lực (is_login=false)",
+                cluster_used=cluster,
+                harvested_cookies=merged_cookies,
+                raw_data=data,
+            )
+
+        resp_idc = str(low_hdrs.get("x-tt-store-idc") or "").strip().lower()
+        resp_cc = str(low_hdrs.get("x-tt-store-region") or "").strip().lower()
         err_msg = str(
             inner.get("description")
             or data.get("description")

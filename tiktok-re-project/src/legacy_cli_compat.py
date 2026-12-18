@@ -2641,11 +2641,15 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "tiktok-2fa":
+        from .sdk import _attach_rotated_mobile_session_fields, _is_successful_mobile_response
+
         if args.action in ("add", "remove", "remove-all") and not args.verify_ticket:
             print("error: --verify-ticket required for add/remove", file=sys.stderr)
             return 2
         sdk = _resolve_sdk_for_args(args)
-        sdk.client.import_cookies({"sessionid": args.session_id})
+        sid_arg = str(getattr(args, "session_id", "") or "").strip()
+        if sid_arg:
+            sdk.client.import_cookies({"sessionid": sid_arg})
         if args.action == "list-ways":
             req = sdk.two_step_suite.prepare_list_available_ways()
         elif args.action == "get-list":
@@ -2659,13 +2663,23 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             return 2
         if getattr(args, "live", False):
             resp = sdk.client.execute(req)
-            print(json.dumps(resp.json_data or {"status_code": resp.status_code}, indent=2, ensure_ascii=False))
-            return 0 if resp.status_code == 200 else 1
+            out_2fa = dict(resp.json_data) if isinstance(resp.json_data, dict) else {"status_code": resp.status_code}
+            ok_2fa = _is_successful_mobile_response(resp)
+            if ok_2fa:
+                sdk._harvest_response_security_keys(resp)
+                _attach_rotated_mobile_session_fields(out_2fa, sdk)
+            print(json.dumps(out_2fa, indent=2, ensure_ascii=False))
+            return 0 if ok_2fa else 1
         print(json.dumps({"mode": "offline_plan", "action": args.action, "method": req["method"], "url": req["url"]}, indent=2))
         return 0
 
     if cmd == "tiktok-exec":
-        from .sdk import _redact_request_headers
+        from .sdk import (
+            _attach_rotated_mobile_session_fields,
+            _is_successful_mobile_response,
+            _is_web_tiktok_host,
+            _redact_request_headers,
+        )
 
         sdk = _resolve_sdk_for_args(args)
         parsed = urllib.parse.urlparse(args.url)
@@ -2693,6 +2707,10 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         else:
             t0 = time.perf_counter()
             resp = sdk.client.execute(req)
+            is_web_exec = _is_web_tiktok_host(validated_host) or _is_web_tiktok_host(resp.url)
+            can_harvest_exec = not is_web_exec and _is_successful_mobile_response(resp)
+            if can_harvest_exec:
+                sdk._harvest_response_security_keys(resp)
             out = {
                 "url": req["url"],
                 "method": req["method"],
@@ -2703,6 +2721,8 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 "headers": safe_hdrs,
                 "body_preview": (resp.body or b"")[:256].decode("utf-8", errors="replace"),
             }
+            if can_harvest_exec:
+                _attach_rotated_mobile_session_fields(out, sdk)
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0 if int(out["status_code"]) in (200, 201, 204) else 1
 

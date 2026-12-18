@@ -4554,6 +4554,18 @@ class TikTokAdvancedVideoManager:
         self._legacy_session_store = session_store
         self._legacy_device_manager = device_manager
 
+    def _execute_and_harvest(self, req: dict[str, Any]) -> ApiResponse:
+        from .sdk import _is_successful_mobile_response, _is_web_tiktok_host
+
+        resp = self.sdk.client.execute(req)
+        if (
+            not _is_web_tiktok_host(resp.url)
+            and _is_successful_mobile_response(resp)
+            and hasattr(self.sdk, "_harvest_response_security_keys")
+        ):
+            self.sdk._harvest_response_security_keys(resp)
+        return resp
+
     @staticmethod
     def _utf16_offset(text: str, py_index: int) -> int:
         return TikTokVideoUploadEngine._utf16_offset(text, py_index)
@@ -4610,7 +4622,7 @@ class TikTokAdvancedVideoManager:
         return self.sdk.prepare_catalog_request("create_aweme", payload=payload, ts=ts)
 
     def publish_video(self, spec: PublishVideoSpec | ExtendedPublishVideoSpec) -> ApiResponse:
-        return self.sdk.client.execute(self.prepare_create_aweme(spec))
+        return self._execute_and_harvest(self.prepare_create_aweme(spec))
 
     def prepare_scheduled_publish(
         self,
@@ -4645,7 +4657,7 @@ class TikTokAdvancedVideoManager:
         spec: PublishVideoSpec | ExtendedPublishVideoSpec,
         schedule_timestamp: int,
     ) -> ApiResponse:
-        return self.sdk.client.execute(self.prepare_scheduled_publish(spec, schedule_timestamp))
+        return self._execute_and_harvest(self.prepare_scheduled_publish(spec, schedule_timestamp))
 
     def prepare_pin_video(
         self,
@@ -4680,7 +4692,7 @@ class TikTokAdvancedVideoManager:
         return self.sdk.prepare_catalog_request("playlist_item_add", payload=payload, ts=ts)
 
     def manage_playlist_items(self, mix_id: str, item_ids: list[str], *, action: str = "add") -> ApiResponse:
-        return self.sdk.client.execute(self.prepare_playlist_item(mix_id, item_ids, action=action))
+        return self._execute_and_harvest(self.prepare_playlist_item(mix_id, item_ids, action=action))
 
     def prepare_modify_post_metadata(
         self,
@@ -4711,11 +4723,11 @@ class TikTokAdvancedVideoManager:
         *,
         use_dex_edit_v1: bool = True,
     ) -> ApiResponse:
-        resp = self.sdk.client.execute(
+        resp = self._execute_and_harvest(
             self.prepare_modify_post_metadata(aweme_id, new_caption, use_dex_edit_v1=use_dex_edit_v1)
         )
         if not use_dex_edit_v1 and isinstance(resp.json_data, dict) and resp.json_data.get("status_code") == 1:
-            return self.sdk.client.execute(
+            return self._execute_and_harvest(
                 self.prepare_modify_post_metadata(aweme_id, new_caption, use_dex_edit_v1=True)
             )
         return resp
@@ -4757,7 +4769,7 @@ class TikTokAdvancedVideoManager:
         )
 
     def modify_visibility(self, aweme_id: str, privacy: VideoPrivacy | int | str) -> ApiResponse:
-        return self.sdk.client.execute(self.prepare_modify_visibility(aweme_id, privacy))
+        return self._execute_and_harvest(self.prepare_modify_visibility(aweme_id, privacy))
 
     def prepare_delete_video(
         self,
@@ -4831,7 +4843,7 @@ class TikTokAdvancedVideoManager:
         )
 
     def authorize_spark_ads(self, aweme_id: str, *, duration_days: int = 30, promote_status: int = 1) -> ApiResponse:
-        return self.sdk.client.execute(
+        return self._execute_and_harvest(
             self.prepare_spark_ads_auth(aweme_id, duration_days=duration_days, promote_status=promote_status)
         )
 
@@ -4964,7 +4976,7 @@ class TikTokAdvancedVideoManager:
         )
 
     def submit_audit_appeal(self, aweme_id: str, appeal_reason: str) -> ApiResponse:
-        return self.sdk.client.execute(self.prepare_audit_appeal(aweme_id, appeal_reason))
+        return self._execute_and_harvest(self.prepare_audit_appeal(aweme_id, appeal_reason))
 
     def prepare_pin_comment(
         self,
@@ -4986,7 +4998,7 @@ class TikTokAdvancedVideoManager:
         )
 
     def pin_comment(self, aweme_id: str, comment_id: str, *, pin: bool = True) -> ApiResponse:
-        return self.sdk.client.execute(self.prepare_pin_comment(aweme_id, comment_id, pin=pin))
+        return self._execute_and_harvest(self.prepare_pin_comment(aweme_id, comment_id, pin=pin))
 
     def prepare_delete_comment(self, comment_id: str, *, ts: int | None = None) -> dict[str, Any]:
         """Prepare `POST /aweme/v1/comment/delete/` comment deletion request."""
@@ -4997,7 +5009,7 @@ class TikTokAdvancedVideoManager:
         )
 
     def delete_comment(self, comment_id: str) -> ApiResponse:
-        return self.sdk.client.execute(self.prepare_delete_comment(comment_id))
+        return self._execute_and_harvest(self.prepare_delete_comment(comment_id))
 
     def prepare_comment_filter_words(self, *, ts: int | None = None) -> dict[str, Any]:
         """Prepare `GET /aweme/v2/comment/filter/get_words/` comment keyword filter query."""
@@ -5018,7 +5030,7 @@ class TikTokAdvancedVideoManager:
         )
 
     def update_comment_filter_words(self, words: list[str]) -> ApiResponse:
-        return self.sdk.client.execute(self.prepare_update_comment_filter_words(words))
+        return self._execute_and_harvest(self.prepare_update_comment_filter_words(words))
 
 
 # ============================================================================
