@@ -125,6 +125,7 @@ _CLOUD_NATIVE_SENSITIVE_MARKERS = (
     "2fa",
     "two_step",
     "digg",
+    "comment",
 )
 
 

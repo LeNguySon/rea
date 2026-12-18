@@ -1159,6 +1159,7 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
         target_p.add_argument("--proxy-file", type=str, default="", help="DACL ephemeral file with proxy URL")
         target_p.add_argument("--seed", type=str, default=None, help="Per-account opaque seed for a deterministic hardware identity")
         target_p.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
+        target_p.add_argument("--no-precondition", action="store_true", help="Skip causal browsing/comment-panel precondition")
         target_p.add_argument("--dry-run", action="store_true", help="Prepare signed request without live network call")
         target_p.add_argument("--json", action="store_true")
 
@@ -1171,8 +1172,10 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     p_cmt = sub_int.add_parser("comment")
     _add_interact_net_args(p_cmt)
     p_cmt.add_argument("--aweme-id", type=str, required=True)
-    p_cmt.add_argument("--text", type=str, required=True)
+    p_cmt.add_argument("--text", type=str, default="")
+    p_cmt.add_argument("--text-file", type=str, default="", help="UTF-8 file containing comment text")
     p_cmt.add_argument("--reply-id", type=str, default="")
+    p_cmt.add_argument("--reply-to-reply-id", type=str, default="")
 
     p_fol = sub_int.add_parser("follow")
     _add_interact_net_args(p_fol)
@@ -2142,120 +2145,180 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         like_cid = ""
         comments_aweme_id = ""
         comments_parent_cid = ""
-        if subact == "like":
-            aweme_id = _extract_aweme_id(args.aweme_id)
-            act = 0 if getattr(args, "unlike", False) else 1
-            cid = str(getattr(args, "comment_id", "") or "").strip()
-            like_cid = cid
-            if dry_run:
-                prep = (
-                    sdk.prepare_like_comment(cid, aweme_id=aweme_id, digg_type=1 if act == 1 else 2)
-                    if cid
-                    else sdk.prepare_like_video(aweme_id, digg_type=act)
+        from .sdk import SignatureError, _attach_rotated_mobile_session_fields
+
+        skip_precond = bool(getattr(args, "no_precondition", False))
+        try:
+            if subact == "like":
+                aweme_id = _extract_aweme_id(args.aweme_id)
+                act = 0 if getattr(args, "unlike", False) else 1
+                cid = str(getattr(args, "comment_id", "") or "").strip()
+                like_cid = cid
+                if dry_run:
+                    prep = (
+                        sdk.prepare_like_comment(cid, aweme_id=aweme_id, digg_type=1 if act == 1 else 2)
+                        if cid
+                        else sdk.prepare_like_video(aweme_id, digg_type=act)
+                    )
+                    dry_out: dict[str, Any] = {"success": True, "dry_run": True, "status_code": 0, "action": "like", "aweme_id": aweme_id, "unlike": act == 0, "url": prep.get("url", "")}
+                    if cid:
+                        dry_out["cid"] = cid
+                    print(json.dumps(dry_out, indent=2, ensure_ascii=False))
+                    return 0
+                if not skip_precond:
+                    sdk.run_interaction_precondition(
+                        "like_comment" if cid else "like",
+                        aweme_id,
+                        comment_id=cid,
+                    )
+                resp = sdk.like_comment(cid, aweme_id=aweme_id, digg_type=1 if act == 1 else 2) if cid else sdk.like_video(aweme_id, digg_type=act)
+            elif subact == "comment":
+                aweme_id = _extract_aweme_id(args.aweme_id)
+                text_file_arg = str(getattr(args, "text_file", "") or "").strip()
+                if text_file_arg:
+                    try:
+                        text = Path(text_file_arg).read_text(encoding="utf-8").strip()
+                    except OSError as exc:
+                        print(json.dumps({"success": False, "status_code": -1, "error_message": f"Cannot read --text-file: {exc}"}, indent=2, ensure_ascii=False))
+                        return 1
+                else:
+                    text = str(getattr(args, "text", "") or "").strip()
+                if not text:
+                    print(json.dumps({"success": False, "status_code": -1, "error_message": "Comment text must not be empty"}, indent=2, ensure_ascii=False))
+                    return 1
+                reply_id = str(getattr(args, "reply_id", "") or "").strip()
+                reply_to_reply_id = str(getattr(args, "reply_to_reply_id", "") or "").strip()
+                if "|" in reply_id and not reply_to_reply_id:
+                    left_cid, right_cid = reply_id.split("|", 1)
+                    reply_id = left_cid.strip()
+                    reply_to_reply_id = right_cid.strip()
+                if dry_run:
+                    prep = sdk.prepare_post_comment(
+                        aweme_id,
+                        text,
+                        reply_id=reply_id,
+                        reply_to_reply_id=reply_to_reply_id,
+                    )
+                    print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "comment", "aweme_id": aweme_id, "text": text, "reply_id": reply_id, "reply_to_reply_id": reply_to_reply_id, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                    return 0
+                if not skip_precond:
+                    reply_id, reply_to_reply_id = sdk.run_interaction_precondition(
+                        "reply_comment" if reply_id else "comment",
+                        aweme_id,
+                        reply_id=reply_id,
+                        reply_to_reply_id=reply_to_reply_id,
+                    )
+                resp = sdk.post_comment(
+                    aweme_id,
+                    text,
+                    reply_id=reply_id,
+                    reply_to_reply_id=reply_to_reply_id,
                 )
-                dry_out: dict[str, Any] = {"success": True, "dry_run": True, "status_code": 0, "action": "like", "aweme_id": aweme_id, "unlike": act == 0, "url": prep.get("url", "")}
-                if cid:
-                    dry_out["cid"] = cid
-                print(json.dumps(dry_out, indent=2, ensure_ascii=False))
-                return 0
-            resp = sdk.like_comment(cid, aweme_id=aweme_id, digg_type=1 if act == 1 else 2) if cid else sdk.like_video(aweme_id, digg_type=act)
-        elif subact == "comment":
-            aweme_id = _extract_aweme_id(args.aweme_id)
-            text = str(getattr(args, "text", "") or "").strip()
-            if not text:
-                print(json.dumps({"success": False, "status_code": -1, "error_message": "Comment text must not be empty"}, indent=2, ensure_ascii=False))
-                return 1
-            reply_id = str(getattr(args, "reply_id", "") or "").strip()
-            if dry_run:
-                prep = sdk.prepare_post_comment(aweme_id, text, reply_id=reply_id)
-                print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "comment", "aweme_id": aweme_id, "text": text, "reply_id": reply_id, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
-                return 0
-            resp = sdk.post_comment(aweme_id, text, reply_id=reply_id)
-        elif subact == "follow":
-            uid, sec_uid, handle = _parse_follow_inputs(
-                getattr(args, "user_id", ""),
-                getattr(args, "sec_user_id", ""),
-                getattr(args, "target", ""),
-            )
-            uid, sec_uid, handle = _resolve_follow_target(sdk, uid, sec_uid, handle, dry_run=dry_run)
-            act = 0 if getattr(args, "unfollow", False) else 1
-            enter_from = str(getattr(args, "enter_from", "others_homepage") or "others_homepage")
-            if not uid and not sec_uid and (not dry_run or not handle):
-                err_msg = f"Cannot resolve user_id/sec_user_id for target '{handle or getattr(args, 'target', '')}'"
-                print(json.dumps({"success": False, "status_code": -1, "error_message": err_msg}, indent=2, ensure_ascii=False))
-                return 1
-            if dry_run:
-                prep = sdk.prepare_follow_user(user_id=uid, sec_user_id=sec_uid, follow_type=act, enter_from=enter_from)
-                print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "follow", "user_id": uid, "sec_user_id": sec_uid, "handle": handle, "unfollow": act == 0, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
-                return 0
-            resp = sdk.follow_user(user_id=uid, sec_user_id=sec_uid, follow_type=act, enter_from=enter_from)
-        elif subact == "collect":
-            aweme_id = _extract_aweme_id(args.aweme_id)
-            act = 0 if getattr(args, "uncollect", False) else 1
-            if dry_run:
-                prep = sdk.prepare_collect_video(aweme_id, action=act)
-                print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "collect", "aweme_id": aweme_id, "uncollect": act == 0, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
-                return 0
-            resp = sdk.collect_video(aweme_id, action=act)
-        elif subact == "feed":
-            p = {"count": str(getattr(args, "count", 6))}
-            if dry_run:
-                prep = sdk.prepare_catalog_request("feed_v1", params=p)
-                print(json.dumps({"success": True, "dry_run": True, "status_code": 200, "action": "feed", "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
-                return 0
-            resp = sdk.call_catalog("feed_v1", params=p)
-        elif subact == "comments":
-            aweme_id = _extract_aweme_id(args.aweme_id)
-            parent_cid = str(getattr(args, "comment_id", "") or "").strip()
-            comments_aweme_id = aweme_id
-            comments_parent_cid = parent_cid
-            if parent_cid:
-                spec_name = "comment_replies"
-                p = {
-                    "item_id": aweme_id,
-                    "comment_id": parent_cid,
-                    "cursor": str(args.cursor),
-                    "count": str(args.count),
-                    "channel_id": "0",
-                    "user_avatar_shrink": "64_64",
-                    "enter_from": "homepage_hot",
-                    "top_ids": "",
-                    "insert_ids": "",
-                    "need_translation": "false",
-                }
+            elif subact == "follow":
+                uid, sec_uid, handle = _parse_follow_inputs(
+                    getattr(args, "user_id", ""),
+                    getattr(args, "sec_user_id", ""),
+                    getattr(args, "target", ""),
+                )
+                uid, sec_uid, handle = _resolve_follow_target(sdk, uid, sec_uid, handle, dry_run=dry_run)
+                act = 0 if getattr(args, "unfollow", False) else 1
+                enter_from = str(getattr(args, "enter_from", "others_homepage") or "others_homepage")
+                if not uid and not sec_uid and (not dry_run or not handle):
+                    err_msg = f"Cannot resolve user_id/sec_user_id for target '{handle or getattr(args, 'target', '')}'"
+                    print(json.dumps({"success": False, "status_code": -1, "error_message": err_msg}, indent=2, ensure_ascii=False))
+                    return 1
+                if dry_run:
+                    prep = sdk.prepare_follow_user(user_id=uid, sec_user_id=sec_uid, follow_type=act, enter_from=enter_from)
+                    print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "follow", "user_id": uid, "sec_user_id": sec_uid, "handle": handle, "unfollow": act == 0, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                    return 0
+                resp = sdk.follow_user(user_id=uid, sec_user_id=sec_uid, follow_type=act, enter_from=enter_from)
+            elif subact == "collect":
+                aweme_id = _extract_aweme_id(args.aweme_id)
+                act = 0 if getattr(args, "uncollect", False) else 1
+                if dry_run:
+                    prep = sdk.prepare_collect_video(aweme_id, action=act)
+                    print(json.dumps({"success": True, "dry_run": True, "status_code": 0, "action": "collect", "aweme_id": aweme_id, "uncollect": act == 0, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                    return 0
+                resp = sdk.collect_video(aweme_id, action=act)
+            elif subact == "feed":
+                p = {"count": str(getattr(args, "count", 6))}
+                if dry_run:
+                    prep = sdk.prepare_catalog_request("feed_v1", params=p)
+                    print(json.dumps({"success": True, "dry_run": True, "status_code": 200, "action": "feed", "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                    return 0
+                resp = sdk.call_catalog("feed_v1", params=p)
+            elif subact == "comments":
+                aweme_id = _extract_aweme_id(args.aweme_id)
+                parent_cid = str(getattr(args, "comment_id", "") or "").strip()
+                comments_aweme_id = aweme_id
+                comments_parent_cid = parent_cid
+                if parent_cid:
+                    spec_name = "comment_replies"
+                    p = {
+                        "item_id": aweme_id,
+                        "comment_id": parent_cid,
+                        "cursor": str(args.cursor),
+                        "count": str(args.count),
+                        "channel_id": "0",
+                        "user_avatar_shrink": "64_64",
+                        "enter_from": "homepage_hot",
+                        "top_ids": "",
+                        "insert_ids": "",
+                        "need_translation": "false",
+                    }
+                else:
+                    spec_name = "comment_list"
+                    p = {
+                        "aweme_id": aweme_id,
+                        "cursor": str(args.cursor),
+                        "count": str(args.count),
+                        "channel_id": "0",
+                        "enter_from": "homepage_hot",
+                    }
+                if dry_run:
+                    prep = sdk.prepare_catalog_request(spec_name, params=p)
+                    print(json.dumps({
+                        "success": True,
+                        "dry_run": True,
+                        "status_code": 0,
+                        "action": "comment_replies" if parent_cid else "comments",
+                        "aweme_id": aweme_id,
+                        "parent_cid": parent_cid,
+                        "url": prep.get("url", ""),
+                    }, indent=2, ensure_ascii=False))
+                    return 0
+                resp = sdk.call_catalog(spec_name, params=p)
+            elif subact == "detail":
+                aweme_id = _extract_aweme_id(args.aweme_id)
+                p = {"aweme_id": aweme_id}
+                if dry_run:
+                    prep = sdk.prepare_catalog_request("video_detail", params=p)
+                    print(json.dumps({"success": True, "dry_run": True, "status_code": 200, "action": "detail", "aweme_id": aweme_id, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
+                    return 0
+                resp = sdk.call_catalog("video_detail", params=p)
             else:
-                spec_name = "comment_list"
-                p = {
-                    "aweme_id": aweme_id,
-                    "cursor": str(args.cursor),
-                    "count": str(args.count),
-                    "channel_id": "0",
-                    "enter_from": "homepage_hot",
-                }
-            if dry_run:
-                prep = sdk.prepare_catalog_request(spec_name, params=p)
-                print(json.dumps({
-                    "success": True,
-                    "dry_run": True,
-                    "status_code": 0,
-                    "action": "comment_replies" if parent_cid else "comments",
-                    "aweme_id": aweme_id,
-                    "parent_cid": parent_cid,
-                    "url": prep.get("url", ""),
-                }, indent=2, ensure_ascii=False))
-                return 0
-            resp = sdk.call_catalog(spec_name, params=p)
-        elif subact == "detail":
-            aweme_id = _extract_aweme_id(args.aweme_id)
-            p = {"aweme_id": aweme_id}
-            if dry_run:
-                prep = sdk.prepare_catalog_request("video_detail", params=p)
-                print(json.dumps({"success": True, "dry_run": True, "status_code": 200, "action": "detail", "aweme_id": aweme_id, "url": prep.get("url", "")}, indent=2, ensure_ascii=False))
-                return 0
-            resp = sdk.call_catalog("video_detail", params=p)
-        else:
+                return 1
+        except SignatureError as exc:
+            from .remote_mobile_signer import redact_lease_tokens
+
+            err_payload: dict[str, Any] = {
+                "success": False,
+                "status_code": -2,
+                "challenge_required": True,
+                "challenge_kind": "ticket_guard",
+                "session_zti": True,
+                "error_message": (
+                    "Tài khoản hiện cần xác minh thêm cho tác vụ tương tác "
+                    "— hãy đăng nhập lại tài khoản trên điện thoại hoặc kiểm tra phiên"
+                ),
+                "diagnostic_reason": redact_lease_tokens(str(exc)),
+            }
+            if not dry_run:
+                _attach_rotated_mobile_session_fields(err_payload, sdk)
+            print(json.dumps(err_payload, indent=2, ensure_ascii=False))
             return 1
-        data = dict(resp.json_data) if isinstance(resp.json_data, dict) else {"status_code": resp.status_code}
+        is_empty_200 = resp.status_code == 200 and not isinstance(resp.json_data, dict)
+        data = dict(resp.json_data) if isinstance(resp.json_data, dict) else {"status_code": -3 if is_empty_200 else resp.status_code}
         tt_code = data.get("status_code")
         try:
             code_num = int(tt_code) if tt_code is not None else resp.status_code
@@ -2265,10 +2328,10 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         tg_res_raw = low_hdrs.get("tt-ticket-guard-result", "").strip()
         tg_res = int(tg_res_raw) if tg_res_raw.lstrip("-").isdigit() else None
         zti_hdr = low_hdrs.get("x-tt-passport-ztis", "").strip()
-        ch_suite = getattr(sdk, "challenge_suite", None)
-        if ch_suite is None:
-            from .feature_suites import TikTokChallengeAndTuringSuite
+        from .feature_suites import TikTokChallengeAndTuringSuite
 
+        ch_suite = getattr(sdk, "challenge_suite", None)
+        if not isinstance(ch_suite, TikTokChallengeAndTuringSuite):
             ch_suite = TikTokChallengeAndTuringSuite(sdk)
         ch = ch_suite.inspect_response(resp)
         is_zti = zti_hdr == "2" or tg_res in (1101, 1103)
@@ -2304,7 +2367,14 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             data["total"] = _safe_int_val(data.get("total"), len(norm_items))
             data["has_more"] = bool(data.get("has_more"))
         if not ok and not data.get("error_message"):
-            data["error_message"] = str(data.get("status_msg") or data.get("message") or f"status_code={code_num}")
+            if is_empty_200:
+                data["empty_response"] = True
+                data["error_message"] = (
+                    "Máy chủ từ chối phản hồi nội dung tương tác (phản hồi rỗng) — "
+                    "hãy kiểm tra lại vùng proxy hoặc đăng nhập lại phiên điện thoại đồng bộ"
+                )
+            else:
+                data["error_message"] = str(data.get("status_msg") or data.get("message") or f"status_code={code_num}")
         if not dry_run:
             from .sdk import _attach_rotated_mobile_session_fields
 

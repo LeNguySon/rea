@@ -723,8 +723,8 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("follow_request_reject", "interaction", "POST", Endpoints.COMMIT_FOLLOW_REQUEST_REJECT, "api", _FORM_CT, False, True, True, 2, dex_sources=("classes18.dex",), description="Reject a follower request on private account"),
         ApiEndpointSpec("comment_list_v1", "interaction", "GET", Endpoints.COMMENT_LIST_V1, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20", "user_avatar_shrink": "64_64", "ad_price_type": "0", "offline_pin_comment": "1"}, web_mirror_path="/api/comment/list/", dex_sources=("classes9.dex",), description="Fetch video comments (v1)"),
         ApiEndpointSpec("comment_list", "interaction", "GET", Endpoints.COMMENT_LIST_V2, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20", "load_type": "0", "user_avatar_shrink": "64_64", "ad_pricing_type": "0", "forward_page_type": "1", "ad_creative_id": "0", "scenario": "0", "offline_pin_comment": "1"}, web_mirror_path="/api/comment/list/", dex_sources=("classes9.dex", "classes12.dex"), description="Fetch video comments (v2)"),
-        ApiEndpointSpec("comment_replies", "interaction", "GET", Endpoints.COMMENT_LIST_REPLY, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20", "user_avatar_shrink": "64_64"}, dex_sources=("classes9.dex",), description="Fetch replies to a comment"),
-        ApiEndpointSpec("post_comment", "interaction", "POST", Endpoints.COMMENT_PUBLISH, "api", _FORM_CT, False, True, True, 2, default_payload={"reply_id": "", "text_extra": "[]", "image_extra": "[]", "sticker_info": "", "is_self_see": "0", "reply_to_reply_id": "", "channel_id": "0", "action_type": "0", "ad_info": "", "publish_scenario": "0", "skip_rethink": "0", "current_shown_count": "0"}, web_mirror_path="/api/comment/publish/", dex_sources=("classes9.dex", "classes12.dex", "classes15.dex"), description="Publish a comment on a video (CommentApi.java:113 & CommentApiV2.java:56)"),
+        ApiEndpointSpec("comment_replies", "interaction", "GET", Endpoints.COMMENT_LIST_REPLY, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20", "user_avatar_shrink": "64_64", "need_translation": "false", "author_relation_type": "-1", "is_non_personalized": "false"}, dex_sources=("classes9.dex",), description="Fetch replies to a comment"),
+        ApiEndpointSpec("post_comment", "interaction", "POST", Endpoints.COMMENT_PUBLISH, "api", _FORM_CT, False, True, True, 2, default_payload={"text_extra": "[]", "image_extra": "[]", "sticker_info": "", "is_self_see": "0", "channel_id": "0", "action_type": "0", "publish_scenario": "0", "skip_rethink": "0", "current_shown_count": "0"}, web_mirror_path="/api/comment/publish/", dex_sources=("classes9.dex", "classes12.dex", "classes15.dex"), description="Publish a comment on a video (CommentApi.java:113 & CommentApiV2.java:56)"),
         ApiEndpointSpec("delete_comment", "interaction", "POST", Endpoints.COMMENT_DELETE, "api", _FORM_CT, False, True, True, 2, default_payload={"channel_id": "0", "scenario": "0"}, dex_sources=("classes9.dex", "classes12.dex"), description="Delete own comment by cid (CommentApiV2.java:29)"),
         ApiEndpointSpec("like_comment", "interaction", "POST", Endpoints.COMMENT_DIGG, "api", _FORM_CT, False, True, True, 2, default_payload={"digg_type": "1", "channel_id": "0"}, web_mirror_path="/api/comment/digg/", dex_sources=("classes9.dex", "classes15.dex"), description="Like (digg_type=1), unlike (2), dislike (3), or undislike (4) a comment"),
         ApiEndpointSpec("dex_like_comment_get", "interaction", "GET", Endpoints.COMMENT_DIGG, "api", None, False, True, True, 2, default_params={"digg_type": "1", "channel_id": "0"}, web_mirror_path="/api/comment/digg/", dex_sources=("classes9.dex", "classes15.dex"), description="DEX-exact @OUI GET /aweme/v1/comment/digg/ (CommentApi.java:88 & CommentLikeViewModel.java:159)"),
@@ -1540,11 +1540,14 @@ class AppLogPreconditionBuilder:
         btn_coords = {
             "like": (988.0, 1340.0, "click_digg"),
             "comment": (988.0, 1520.0, "click_comment"),
+            "like_comment": (992.0, 1480.0, "click_comment_like"),
+            "reply_comment": (420.0, 1510.0, "click_comment_reply"),
             "follow": (988.0, 1160.0, "click_follow"),
             "collect": (988.0, 1700.0, "click_favorite"),
             "repost": (988.0, 1860.0, "click_share"),
         }
-        tx, ty, click_event_name = btn_coords.get(action_type.lower(), (988.0, 1340.0, "click_digg"))
+        norm_act = action_type.lower().strip()
+        tx, ty, click_event_name = btn_coords.get(norm_act, (988.0, 1340.0, "click_digg"))
         tap_report = KinematicTouchSynthesizer.synthesize_tap(
             tx, ty, start_time_ms=t_action - 68, dwell_ms=68, seed=seed
         )
@@ -1587,6 +1590,27 @@ class AppLogPreconditionBuilder:
                 "event_index": self._next_idx(),
                 "session_id": self.session_id,
             },
+        ]
+        if norm_act in ("like_comment", "reply_comment"):
+            open_panel_ms = max(t_play + 120, tap_report.start_time_ms - 520)
+            panel_tap = KinematicTouchSynthesizer.synthesize_tap(
+                988.0, 1520.0, start_time_ms=open_panel_ms - 64, dwell_ms=64, seed=seed
+            )
+            events.append(
+                {
+                    "event": "click_comment",
+                    "params": {
+                        "aweme_id": aweme_id,
+                        "enter_from": enter_from,
+                        "channel_id": channel_id,
+                        **panel_tap.to_applog_touch_params(),
+                    },
+                    "local_time_ms": open_panel_ms,
+                    "event_index": self._next_idx(),
+                    "session_id": self.session_id,
+                }
+            )
+        events.append(
             {
                 "event": click_event_name,
                 "params": {
@@ -1599,8 +1623,8 @@ class AppLogPreconditionBuilder:
                 "local_time_ms": t_action,
                 "event_index": self._next_idx(),
                 "session_id": self.session_id,
-            },
-        ]
+            }
+        )
         return {
             "action_type": action_type.lower(),
             "aweme_id": aweme_id,

@@ -376,10 +376,13 @@ def _attach_rotated_mobile_session_fields(
     always_include_keys: bool = False,
 ) -> dict[str, Any]:
     snap_fn = getattr(sdk, "collected_keys_snapshot", None)
-    snap = snap_fn() if callable(snap_fn) else {}
-    client_cookies = sdk.client.export_cookies() if hasattr(sdk, "client") and hasattr(sdk.client, "export_cookies") else {}
+    snap_raw = snap_fn() if callable(snap_fn) else {}
+    snap = snap_raw if isinstance(snap_raw, dict) else {}
+    cc_raw = sdk.client.export_cookies() if hasattr(sdk, "client") and hasattr(sdk.client, "export_cookies") else {}
+    client_cookies = cc_raw if isinstance(cc_raw, dict) else {}
     jar = getattr(sdk, "cookie_jar", None)
-    jar_cookies = jar.export_dict() if jar is not None and hasattr(jar, "export_dict") else {}
+    jc_raw = jar.export_dict() if jar is not None and hasattr(jar, "export_dict") else {}
+    jar_cookies = jc_raw if isinstance(jc_raw, dict) else {}
     merged_cookies = {**client_cookies, **jar_cookies}
     clean_cookies = _strip_web_only_cookies(merged_cookies)
     cookie_header = "; ".join(f"{k}={v}" for k, v in clean_cookies.items() if k and v)
@@ -1972,6 +1975,10 @@ class TikTokSDK:
         enter_from: str = "homepage_hot",
         watch_duration_sec: float | None = 4.5,
         comment_text: str = "Awesome video!",
+        comment_id: str = "",
+        reply_id: str = "",
+        reply_to_reply_id: str = "",
+        digg_type: int = 1,
         target_user_id: str = "7506796457644917782",
         target_sec_user_id: str = "MS4wLjABAAAA_sec_uid",
         ts: int | None = None,
@@ -1979,7 +1986,7 @@ class TikTokSDK:
     ) -> dict[str, Any]:
         """Prepare a causally synchronized (1) Precondition AppLog Batch (`POST /service/2/app_log/?tt_data=a`
         containing Cubic Bézier + Minimum-Jerk `slide_slip`, `feed_show`, `video_play`, `play_time`, and `click_*`
-        with coupled IMU recoil) and (2) the anchored Social Interaction Request (`like`/`comment`/`follow`/`collect`/`repost`)
+        with coupled IMU recoil) and (2) the anchored Social Interaction Request (`like`/`comment`/`like_comment`/`reply_comment`/`follow`/`collect`/`repost`)
         sharing the exact same `TemporalAnchor` (`t_tap == _rticket == x-ss-req-ticket`) and chained `ttreq` cookie."""
         anchor = TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
         kin_bundle = self.applog_precondition.build_interaction_precondition_chain(
@@ -2006,8 +2013,23 @@ class TikTokSDK:
         )
 
         act = action_type.lower().strip()
-        if act == "comment":
-            action_req = self.prepare_post_comment(aweme_id, comment_text, enter_from=enter_from, ts=anchor.epoch_sec)
+        if act in ("comment", "reply_comment"):
+            action_req = self.prepare_post_comment(
+                aweme_id,
+                comment_text,
+                reply_id=reply_id,
+                reply_to_reply_id=reply_to_reply_id,
+                enter_from=enter_from,
+                ts=anchor.epoch_sec,
+            )
+        elif act == "like_comment":
+            action_req = self.prepare_like_comment(
+                comment_id,
+                aweme_id,
+                digg_type=digg_type,
+                enter_from=enter_from,
+                ts=anchor.epoch_sec,
+            )
         elif act == "follow":
             action_req = self.prepare_follow_user(target_user_id, target_sec_user_id, enter_from=enter_from, ts=anchor.epoch_sec)
         elif act == "collect":
@@ -2015,13 +2037,207 @@ class TikTokSDK:
         elif act == "repost":
             action_req = self.prepare_repost_video(aweme_id, text=comment_text, enter_from=enter_from, ts=anchor.epoch_sec)
         else:
-            action_req = self.prepare_like_video(aweme_id, digg_type=1, enter_from=enter_from, ts=anchor.epoch_sec)
+            action_req = self.prepare_like_video(aweme_id, digg_type=digg_type, enter_from=enter_from, ts=anchor.epoch_sec)
 
         return {
             "kinematic_bundle": kin_bundle,
             "precondition_applog_request": applog_req,
             "interaction_request": action_req,
         }
+
+    def ensure_ticket_guard_ready(
+        self,
+        endpoint_name: str = "social_interact",
+        *,
+        require_authenticated: bool = False,
+    ) -> None:
+        with self._cookie_lock:
+            cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+        has_session_cookies = bool(
+            cookies.get("sessionid") or cookies.get("sessionid_ss") or cookies.get("sid_tt")
+        )
+        if not self._x_tt_token:
+            if not has_session_cookies and not require_authenticated:
+                return
+            if has_session_cookies:
+                self.call_catalog("passport_token_beat_v2")
+            if not self._x_tt_token:
+                raise SignatureError(
+                    endpoint_name,
+                    "Missing mobile x-tt-token required for TicketGuard v3 signature; re-import or refresh mobile session",
+                    None,
+                )
+        elif not self._ts_sign and has_session_cookies and not getattr(self, "_ticket_guard_ts_refreshed", False):
+            self._ticket_guard_ts_refreshed = True
+            self.call_catalog("passport_token_beat_v2")
+
+    @staticmethod
+    def _match_comment_reply_hierarchy(
+        comments: Any,
+        target_cid: str,
+    ) -> tuple[bool, str, str]:
+        clean_target = str(target_cid or "").strip()
+        if not clean_target or not isinstance(comments, list):
+            return False, clean_target, ""
+        for item in comments:
+            if not isinstance(item, dict):
+                continue
+            item_cid = str(item.get("cid") or "").strip()
+            item_parent = str(item.get("reply_id") or "").strip()
+            if item_cid == clean_target:
+                if item_parent and item_parent != "0" and item_parent != item_cid:
+                    return True, item_parent, item_cid
+                return True, item_cid, ""
+            replies = item.get("reply_comment")
+            if isinstance(replies, list):
+                for sub in replies:
+                    if not isinstance(sub, dict):
+                        continue
+                    sub_cid = str(sub.get("cid") or "").strip()
+                    if sub_cid == clean_target:
+                        root_cid = str(sub.get("reply_id") or item_cid or "").strip()
+                        if root_cid and root_cid != "0" and root_cid != sub_cid:
+                            return True, root_cid, sub_cid
+                        return True, sub_cid, ""
+        return False, clean_target, ""
+
+    @classmethod
+    def _resolve_comment_reply_hierarchy(
+        cls,
+        comments: Any,
+        target_cid: str,
+    ) -> tuple[str, str]:
+        _, root_cid, sub_cid = cls._match_comment_reply_hierarchy(comments, target_cid)
+        return root_cid, sub_cid
+
+    def run_interaction_precondition(
+        self,
+        action_type: str,
+        aweme_id: str,
+        *,
+        comment_id: str = "",
+        reply_id: str = "",
+        reply_to_reply_id: str = "",
+        enter_from: str = "homepage_hot",
+    ) -> tuple[str, str]:
+        from .api_catalog import resolve_channel_id
+
+        with self._cookie_lock:
+            cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+        has_session_state = bool(
+            self.store is not None
+            or self._x_tt_token
+            or cookies.get("sessionid")
+            or cookies.get("sessionid_ss")
+            or cookies.get("sid_tt")
+        )
+        eff_reply = str(reply_id or "").strip()
+        eff_sub_reply = str(reply_to_reply_id or "").strip()
+        if "|" in eff_reply and not eff_sub_reply:
+            left, right = eff_reply.split("|", 1)
+            eff_reply = left.strip()
+            eff_sub_reply = right.strip()
+        if not has_session_state:
+            return eff_reply, eff_sub_reply
+        self.ensure_ticket_guard_ready(action_type, require_authenticated=(self.store is not None))
+
+        act = action_type.lower().strip()
+        clean_aweme = str(aweme_id or "").strip()
+        ch_id = str(resolve_channel_id(enter_from))
+        if act in ("like_comment", "reply_comment") and clean_aweme:
+            cl_resp = self.call_catalog(
+                "comment_list",
+                params={
+                    "aweme_id": clean_aweme,
+                    "cursor": "0",
+                    "count": "20",
+                    "channel_id": ch_id,
+                    "enter_from": enter_from,
+                },
+            )
+            raw_comments = (
+                cl_resp.json_data.get("comments")
+                if isinstance(cl_resp.json_data, dict)
+                else None
+            )
+            if act == "reply_comment" and eff_reply:
+                if eff_sub_reply:
+                    self.call_catalog(
+                        "comment_replies",
+                        params={
+                            "item_id": clean_aweme,
+                            "comment_id": eff_reply,
+                            "cursor": "0",
+                            "count": "20",
+                            "channel_id": ch_id,
+                            "enter_from": enter_from,
+                        },
+                    )
+                else:
+                    matched, resolved_root, resolved_sub = self._match_comment_reply_hierarchy(
+                        raw_comments,
+                        eff_reply,
+                    )
+                    if matched:
+                        eff_reply, eff_sub_reply = resolved_root, resolved_sub
+                        if eff_sub_reply:
+                            self.call_catalog(
+                                "comment_replies",
+                                params={
+                                    "item_id": clean_aweme,
+                                    "comment_id": eff_reply,
+                                    "cursor": "0",
+                                    "count": "20",
+                                    "channel_id": ch_id,
+                                    "enter_from": enter_from,
+                                },
+                            )
+                    elif isinstance(raw_comments, list):
+                        expanded = 0
+                        for top_item in raw_comments:
+                            if not isinstance(top_item, dict) or expanded >= 3:
+                                continue
+                            parent_cid = str(top_item.get("cid") or "").strip()
+                            total_replies = int(top_item.get("reply_comment_total") or 0)
+                            if not parent_cid or total_replies <= 0:
+                                continue
+                            expanded += 1
+                            rep_resp = self.call_catalog(
+                                "comment_replies",
+                                params={
+                                    "item_id": clean_aweme,
+                                    "comment_id": parent_cid,
+                                    "cursor": "0",
+                                    "count": "20",
+                                    "channel_id": ch_id,
+                                    "enter_from": enter_from,
+                                },
+                            )
+                            rep_items = (
+                                rep_resp.json_data.get("comments")
+                                if isinstance(rep_resp.json_data, dict)
+                                else None
+                            )
+                            sub_hit, _, _ = self._match_comment_reply_hierarchy(rep_items, eff_reply)
+                            if sub_hit:
+                                eff_sub_reply = eff_reply
+                                eff_reply = parent_cid
+                                break
+        elif act in ("like", "comment") and clean_aweme and clean_aweme.isdigit():
+            if self._last_seen_aweme_id != clean_aweme:
+                self._last_seen_aweme_id = clean_aweme
+                if self.store is not None and self.device_id:
+                    self.store.update_security_keys(self.device_id, last_seen_aweme_id=clean_aweme)
+
+        if clean_aweme:
+            kin_bundle = self.applog_precondition.build_interaction_precondition_chain(
+                aweme_id=clean_aweme,
+                action_type=act,
+                enter_from=enter_from,
+                sensor_snapshot=self.sensor.to_dict(),
+            )
+            self.send_app_log(events=kin_bundle["events_v3"], encrypt=True)
+        return eff_reply, eff_sub_reply
 
     def register_packet_enricher(self, enricher: FeaturePacketEnricherProtocol) -> None:
         """Register a polymorphic `FeaturePacketEnricherProtocol` (`X.C1MU<C35329DtU>`) into the outgoing packet pipeline."""
@@ -2109,6 +2325,7 @@ class TikTokSDK:
         """Execute Video Like (`digg_type=1`) or Unlike (`digg_type=0`) on `/aweme/v1/commit/item/digg/`."""
         from .api_catalog import resolve_channel_id
 
+        self.ensure_ticket_guard_ready("like_video")
         fields = {
             "aweme_id": str(aweme_id),
             "enter_from": enter_from,
@@ -2172,6 +2389,7 @@ class TikTokSDK:
         """Execute Comment Like/Unlike/Dislike on `/aweme/v1/comment/digg/`."""
         from .api_catalog import resolve_channel_id
 
+        self.ensure_ticket_guard_ready("like_comment")
         fields = {
             "cid": str(cid),
             "aweme_id": str(aweme_id),
@@ -2184,6 +2402,55 @@ class TikTokSDK:
                 return self.call_catalog("like_comment", payload=fields)
             return resp
         return self.call_catalog("like_comment", payload=fields)
+
+    @staticmethod
+    def _build_post_comment_form_payload(
+        aweme_id: str,
+        text: str,
+        *,
+        reply_id: str = "",
+        reply_to_reply_id: str = "",
+        enter_from: str = "homepage_hot",
+        is_self_see: int = 0,
+        skip_rethink: int = 0,
+        publish_scenario: int = 0,
+        action_type: int = 0,
+        text_extra: str = "[]",
+        image_extra: str = "[]",
+        sticker_info: str = "",
+        ad_info: str = "",
+        current_shown_count: str = "0",
+    ) -> dict[str, str]:
+        from .api_catalog import resolve_channel_id
+
+        clean_reply = str(reply_id or "").strip()
+        if clean_reply == "0":
+            clean_reply = ""
+        clean_sub_reply = str(reply_to_reply_id or "").strip()
+        if clean_sub_reply in ("0", clean_reply):
+            clean_sub_reply = ""
+        clean_ad_info = str(ad_info or "").strip()
+
+        form: dict[str, str] = {
+            "aweme_id": str(aweme_id),
+            "text": str(text),
+        }
+        if clean_reply:
+            form["reply_id"] = clean_reply
+        form["text_extra"] = str(text_extra)
+        form["image_extra"] = str(image_extra)
+        form["sticker_info"] = str(sticker_info)
+        form["is_self_see"] = str(int(is_self_see))
+        if clean_sub_reply:
+            form["reply_to_reply_id"] = clean_sub_reply
+        form["channel_id"] = str(resolve_channel_id(enter_from))
+        form["action_type"] = str(int(action_type))
+        if clean_ad_info:
+            form["ad_info"] = clean_ad_info
+        form["publish_scenario"] = str(int(publish_scenario))
+        form["skip_rethink"] = str(int(skip_rethink))
+        form["current_shown_count"] = str(current_shown_count)
+        return form
 
     def prepare_post_comment(
         self,
@@ -2205,24 +2472,20 @@ class TikTokSDK:
         """Prepare signed Comment Publish request matching `CommentApi.java:113-155` & `CommentApiV2.java:56-98`
         (`@OUL("/aweme/v1/comment/publish/") @OUX` FormUrlEncoded) + `TabletCommonParamsInterceptor`.
         """
-        from .api_catalog import resolve_channel_id
-
-        form_payload = {
-            "aweme_id": str(aweme_id),
-            "text": str(text),
-            "reply_id": str(reply_id),
-            "text_extra": str(text_extra),
-            "image_extra": str(image_extra),
-            "sticker_info": str(sticker_info),
-            "is_self_see": str(int(is_self_see)),
-            "reply_to_reply_id": str(reply_to_reply_id),
-            "channel_id": str(resolve_channel_id(enter_from)),
-            "action_type": str(int(action_type)),
-            "ad_info": "",
-            "publish_scenario": str(int(publish_scenario)),
-            "skip_rethink": str(int(skip_rethink)),
-            "current_shown_count": "0",
-        }
+        form_payload = self._build_post_comment_form_payload(
+            aweme_id,
+            text,
+            reply_id=reply_id,
+            reply_to_reply_id=reply_to_reply_id,
+            enter_from=enter_from,
+            is_self_see=is_self_see,
+            skip_rethink=skip_rethink,
+            publish_scenario=publish_scenario,
+            action_type=action_type,
+            text_extra=text_extra,
+            image_extra=image_extra,
+            sticker_info=sticker_info,
+        )
         return self.prepare_catalog_request("post_comment", payload=form_payload, ts=ts)
 
     def post_comment(
@@ -2237,7 +2500,8 @@ class TikTokSDK:
         skip_rethink: int = 0,
     ) -> ApiResponse:
         """Publish a comment on `/aweme/v1/comment/publish/` (live-verified `status_code=0`, returns `comment.cid`)."""
-        req = self.prepare_post_comment(
+        self.ensure_ticket_guard_ready("post_comment")
+        form_payload = self._build_post_comment_form_payload(
             aweme_id,
             text,
             reply_id=reply_id,
@@ -2246,9 +2510,7 @@ class TikTokSDK:
             is_self_see=is_self_see,
             skip_rethink=skip_rethink,
         )
-        resp = self.client.execute(req)
-        self._harvest_response_security_keys(resp)
-        return resp
+        return self.call_catalog("post_comment", payload=form_payload)
 
     def prepare_delete_comment(
         self,
@@ -3215,6 +3477,7 @@ class TikTokSDK:
         non_idempotent_endpoints = frozenset({
             "create_aweme",
             "studio_web_project_post_v1",
+            "post_comment",
             "comment_publish",
             "dm_send",
         })
@@ -3222,6 +3485,7 @@ class TikTokSDK:
             spec.name in non_idempotent_endpoints
             or str(name_or_path or "").strip().lower() in non_idempotent_endpoints
             or "/aweme/v1/create/aweme" in str(spec.path or "")
+            or "/aweme/v1/comment/publish" in str(spec.path or "")
             or "/tiktok/web/project/post/v1" in str(spec.path or "")
         )
         retry_attempt = 0

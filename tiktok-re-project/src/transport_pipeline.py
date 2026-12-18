@@ -595,15 +595,20 @@ class SocialInteractionEngagementEnricher:
 
         # 4. Comment Publish (`CommentApi.java:113-155`, `CommentApiV2.java:56-98`)
         elif norm == "/aweme/v1/comment/publish" and ctx.form_body is not None:
-            ctx.form_body.setdefault("reply_id", "")
+            raw_rep = str(ctx.form_body.get("reply_id") or "").strip()
+            if not raw_rep or raw_rep == "0":
+                ctx.form_body.pop("reply_id", None)
+            raw_sub = str(ctx.form_body.get("reply_to_reply_id") or "").strip()
+            if not raw_sub or raw_sub == "0" or raw_sub == raw_rep:
+                ctx.form_body.pop("reply_to_reply_id", None)
+            if not str(ctx.form_body.get("ad_info") or "").strip():
+                ctx.form_body.pop("ad_info", None)
             ctx.form_body.setdefault("text_extra", "[]")
             ctx.form_body.setdefault("image_extra", "[]")
             ctx.form_body.setdefault("sticker_info", "")
             ctx.form_body.setdefault("is_self_see", "0")
-            ctx.form_body.setdefault("reply_to_reply_id", "")
             ctx.form_body.setdefault("channel_id", resolved_cid)
             ctx.form_body.setdefault("action_type", "0")
-            ctx.form_body.setdefault("ad_info", "")
             ctx.form_body.setdefault("publish_scenario", "0")
             ctx.form_body.setdefault("skip_rethink", "0")
             ctx.form_body.setdefault("current_shown_count", "0")
@@ -618,12 +623,21 @@ class SocialInteractionEngagementEnricher:
             target.setdefault("digg_type", "1")
             target.setdefault("channel_id", resolved_cid)
 
-        # 7. Comment List v1/v2 & Reply List (`CommentApi.java:24-79`)
+        # 7. Comment List v1/v2 & Reply List (`CommentApi.java:94-110, 380-381`)
         elif norm in ("/aweme/v1/comment/list", "/aweme/v2/comment/list", "/aweme/v1/comment/list/reply"):
             ctx.query_params.setdefault("user_avatar_shrink", "64_64")
-            if norm != "/aweme/v1/comment/list/reply":
+            if norm == "/aweme/v1/comment/list":
                 ctx.query_params.setdefault("ad_price_type", "0")
                 ctx.query_params.setdefault("offline_pin_comment", "1")
+            elif norm == "/aweme/v2/comment/list":
+                ctx.query_params.setdefault("ad_pricing_type", "0")
+                ctx.query_params.setdefault("offline_pin_comment", "1")
+                if str(ctx.query_params.get("cursor", "0")) == "0":
+                    ctx.headers.setdefault("check_preload", "true")
+            elif norm == "/aweme/v1/comment/list/reply":
+                ctx.query_params.setdefault("need_translation", "false")
+                ctx.query_params.setdefault("author_relation_type", "-1")
+                ctx.query_params.setdefault("is_non_personalized", "false")
 
         # 8. Collect / Favorite Video (`FavoriteAwemeApi.java:10`, `X/C47132IeN.java:88`)
         elif norm == "/aweme/v1/aweme/collect":
