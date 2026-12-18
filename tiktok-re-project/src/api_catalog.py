@@ -89,7 +89,7 @@ _US_ENCLAVE_REGIONS: Final[frozenset[str]] = frozenset({"us", "as", "vi", "mp", 
 _US_ENCLAVE_IDCS: Final[frozenset[str]] = frozenset({
     "useast5", "useast8", "us-eastred", "useastred", "useast1a", "useast2a", "useast2b", "maliva", "va",
 })
-_US_EAST2_IDCS: Final[frozenset[str]] = frozenset({"useast2a", "useast2b"})
+_US_EAST2_IDCS: Final[frozenset[str]] = frozenset({"useast2a", "useast2b", "us-eastred", "useastred"})
 _EU_IDCS: Final[frozenset[str]] = frozenset({"no1a", "ie", "eu", "alieu"})
 _EU_WEBCAST_MIGRATED_IDCS: Final[frozenset[str]] = frozenset({"useast2b", "useastred", "us-eastred"})
 _APAC_IDCS: Final[frozenset[str]] = frozenset({"alisg", "sg", "my", "my2"})

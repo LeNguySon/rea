@@ -449,8 +449,10 @@ class StoreRegionPassportEnricher:
         ctx.query_params.setdefault("reg_store_region", reg_low)
         ctx.query_params.setdefault("user_selected_region", "1")
 
-        # TTPInterceptor.java:145-148 (`classes15.dex`)
+        # TTPInterceptor.java:145-148 (`classes15.dex`) & FLOW 12931/12932 Passport token sign directives
         ctx.headers.setdefault("x-tt-bypass-dp", "1")
+        ctx.headers.setdefault("passport-sdk-sign", "x-tt-token")
+        ctx.headers.setdefault("passport-sdk-settings", "x-tt-token")
         # TTPInterceptor.java:165-168 (`TTTokenUtils.LIZ(url)` fallback when cookie csrf absent)
         csrf_seed = f"csrf:{ctx.normalized_path}:{did}:{ts}".encode("utf-8")
         ctx.headers.setdefault("x-tt-passport-csrf-token", hashlib.sha256(csrf_seed).hexdigest()[:32])

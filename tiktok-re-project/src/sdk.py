@@ -786,12 +786,21 @@ class TikTokSDK:
                 )
                 srv_obj = json.loads(raw_bytes.decode("utf-8"))
                 tickets = srv_obj.get("tickets") if isinstance(srv_obj, dict) else None
-                if isinstance(tickets, list):
+                candidate_entries: list[dict[str, Any]] = []
+                if isinstance(tickets, list) and tickets:
+                    candidate_entries = [e for e in tickets[:64] if isinstance(e, dict)]
+                elif isinstance(srv_obj, dict) and (srv_obj.get("ts_sign") or srv_obj.get("ts_sign_ree")):
+                    candidate_entries = [srv_obj]
+                if candidate_entries:
                     active_tok = self._x_tt_token
-                    for entry in tickets[:64]:
-                        if not isinstance(entry, dict):
-                            continue
-                        raw_ts = entry.get("ts_sign")
+                    for entry in candidate_entries:
+                        raw_ts_ree = entry.get("ts_sign_ree")
+                        raw_ts_tee = entry.get("ts_sign")
+                        raw_ts = (
+                            raw_ts_ree
+                            if isinstance(raw_ts_ree, str) and raw_ts_ree.strip()
+                            else raw_ts_tee
+                        )
                         raw_tok = entry.get("ticket")
                         if not isinstance(raw_ts, str):
                             continue
@@ -1469,9 +1478,11 @@ class TikTokSDK:
                 else ("D41D8CD98F00B204E9800998ECF8427E" if has_post_body_contract else "")
             )
         )
+        strip_web_session = False
         with self._cookie_lock:
             cookies_dict = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
             if extra_headers and extra_headers.get("x-internal-strip-web-session") == "1":
+                strip_web_session = True
                 extra_headers = {k: v for k, v in extra_headers.items() if k != "x-internal-strip-web-session"}
                 for s_key in ("sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss", "multi_sids", "sid_ucp_v1", "ssid_ucp_v1"):
                     cookies_dict.pop(s_key, None)
@@ -1489,6 +1500,10 @@ class TikTokSDK:
         unidbg_profile = self.build_signing_device_profile(sign_seq=cur_sign_seq)
 
         headers = self.apk_headers(req_ticket_ms=now_ms, has_did=bool(self.device_id and self.install_id))
+        if strip_web_session:
+            headers.pop("x-tt-token", None)
+            headers["x-tt-dm-status"] = "login=0;ct=1;rt=7"
+            headers["x-tt-store-region-src"] = "did"
         if use_cloud_envelope:
             seed_hex = self.ticket_guard._seed.hex()
             tg_arg: dict[str, Any] | None = None
@@ -3492,7 +3507,7 @@ class TikTokSDK:
         while (
             not is_non_idempotent
             and retry_attempt < 2
-            and not (host is None and low_resp_hdrs.get("tt-idc-switch"))
+            and not (host is None and self._is_actionable_idc_switch(low_resp_hdrs.get("tt-idc-switch")))
             and low_resp_hdrs.get("x-tt-passport-ztis", "").strip() != "2"
             and not self.challenge_suite.inspect_response(resp).is_challenge
             and resp.status_code == 200
@@ -3529,7 +3544,11 @@ class TikTokSDK:
             and (
                 resp.status_code in (502, 503, 504)
                 or (spec.host_type == "search" and resp.status_code == 403)
-                or (resp.status_code == 200 and not resp.body and bool(low_resp_hdrs.get("tt-idc-switch")))
+                or (
+                    resp.status_code == 200
+                    and not resp.body
+                    and self._is_actionable_idc_switch(low_resp_hdrs.get("tt-idc-switch"))
+                )
             )
         ):
             parsed_primary = urllib.parse.urlparse(req["url"])

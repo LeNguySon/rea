@@ -2369,6 +2369,8 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         if not ok and not data.get("error_message"):
             if is_empty_200:
                 data["empty_response"] = True
+                if subact == "like" and not like_cid and not ch.is_challenge and not is_zti and tg_res in (None, 0):
+                    data["requires_browser_session_fallback"] = True
                 data["error_message"] = (
                     "Máy chủ từ chối phản hồi nội dung tương tác (phản hồi rỗng) — "
                     "hãy kiểm tra lại vùng proxy hoặc đăng nhập lại phiên điện thoại đồng bộ"

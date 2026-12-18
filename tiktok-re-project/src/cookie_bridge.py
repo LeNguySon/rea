@@ -914,6 +914,7 @@ class TikTokTokenBeatManager:
             extra_cookies=cookies.extra_cookies,
         )
         mobile_dict = eff_cookies.to_mobile_dict(strip_conflicting_tlb=True)
+        mobile_dict.setdefault("tt_ticket_guard_has_set_public_key", "1")
         self.sdk.client.import_cookies(mobile_dict)
         for dom in _MOBILE_COOKIE_DOMAINS:
             self.sdk.cookie_jar.import_dict(mobile_dict, domain=dom)
@@ -931,12 +932,24 @@ class TikTokTokenBeatManager:
         use_v2: bool = True,
         ts: int | None = None,
     ) -> dict[str, Any]:
-        """Prepare signed wire request for `POST /passport/token/beat/v2/` (or v1) with `TicketGuard v3`."""
+        """Prepare signed wire request for `GET /passport/token/beat/v2/` (or v1) with `TicketGuard v3`."""
         self.inject_normalized_cookies_into_sdk(cookies)
         catalog_name = "passport_token_beat_v2" if use_v2 else "passport_token_beat"
         target_host = host or cookies.resolve_target_cluster()
+        beat_params = (
+            {
+                "scene": "wap_login",
+                "first_beat": "true",
+                "multi_login": "1",
+                "account_sdk_source": "app",
+                "use_store_region_cookie": "1",
+            }
+            if use_v2
+            else None
+        )
         return self.sdk.prepare_catalog_request(
             catalog_name,
+            params=beat_params,
             host=target_host,
             ts=ts,
         )
@@ -955,6 +968,13 @@ class TikTokTokenBeatManager:
         target_host = host or cookies.resolve_target_cluster()
         return self.sdk.prepare_catalog_request(
             "passport_account_info_v2",
+            params={
+                "get_info_type": "1",
+                "scene": "wap_login",
+                "multi_login": "1",
+                "account_sdk_source": "app",
+                "use_store_region_cookie": "1",
+            },
             host=target_host,
             ts=ts,
         )

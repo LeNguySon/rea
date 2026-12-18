@@ -614,8 +614,134 @@ class TestSocialInteractionSignatures(unittest.TestCase):
         out = json.loads(buf.getvalue())
         self.assertFalse(out["success"])
         self.assertTrue(out.get("empty_response"))
+        self.assertTrue(out.get("requires_browser_session_fallback"))
         self.assertNotEqual(out.get("error_message"), "status_code=200")
         self.assertIn("phản hồi rỗng", out.get("error_message", ""))
+
+    def test_harvest_security_keys_extracts_ts_sign_ree_and_server_data_v1(self) -> None:
+        sdk = self._make_sdk()
+        srv_v2_ree = base64.b64encode(
+            json.dumps(
+                {
+                    "tickets": [
+                        {
+                            "ticket": "0300rotated_ree_tok_01",
+                            "ts_sign": None,
+                            "ts_sign_ree": "ts.3.ree_only_grant_01",
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+        ).decode("ascii")
+        resp_ree = ApiResponse(
+            status_code=200,
+            headers={
+                "x-tt-token": "0300rotated_ree_tok_01",
+                "tt-ticket-guard-server-data": srv_v2_ree,
+            },
+            body=b'{"message":"success","data":{}}',
+            json_data={"message": "success", "data": {}},
+            url="https://api16-normal-c-useast2a.tiktokv.com/passport/token/beat/v2/",
+        )
+        harvested = sdk._harvest_response_security_keys(resp_ree)
+        self.assertEqual(sdk._ts_sign, "ts.3.ree_only_grant_01")
+        self.assertEqual(harvested.get("ts_sign"), "ts.3.ree_only_grant_01")
+        persisted = self.store.get(self.reg.device_id)
+        assert persisted is not None
+        self.assertEqual(persisted.ts_sign, "ts.3.ree_only_grant_01")
+
+        srv_v1 = base64.b64encode(
+            json.dumps({"ticket": "0300rotated_v1_tok_02", "ts_sign": "ts.1.v1_grant_02"}).encode("utf-8")
+        ).decode("ascii")
+        resp_v1 = ApiResponse(
+            status_code=200,
+            headers={
+                "x-tt-token": "0300rotated_v1_tok_02",
+                "tt-ticket-guard-server-data": srv_v1,
+            },
+            body=b'{"message":"success","data":{}}',
+            json_data={"message": "success", "data": {}},
+            url="https://api16-normal-c-useast2a.tiktokv.com/passport/account/info/v2/",
+        )
+        sdk._harvest_response_security_keys(resp_v1)
+        self.assertEqual(sdk._ts_sign, "ts.1.v1_grant_02")
+
+    def test_passport_elevation_requests_carry_wap_login_and_passport_sdk_sign_headers(self) -> None:
+        sdk = self._make_sdk()
+        norm = sdk.normalize_browser_cookies("sessionid=11223344556677889900aabbccddeeff; store-idc=useast2b")
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_SIGNER_URL": ""}, clear=False):
+            beat_req = sdk.token_beat_manager.prepare_token_beat_v2_request(norm, ts=1735000200)
+            info_req = sdk.token_beat_manager.prepare_account_info_v2_request(norm, ts=1735000201)
+
+        beat_hdrs = {k.lower(): v for k, v in beat_req["headers"].items()}
+        info_hdrs = {k.lower(): v for k, v in info_req["headers"].items()}
+        for hdrs in (beat_hdrs, info_hdrs):
+            self.assertEqual(hdrs.get("passport-sdk-sign"), "x-tt-token")
+            self.assertEqual(hdrs.get("passport-sdk-settings"), "x-tt-token")
+            self.assertIn("tt_ticket_guard_has_set_public_key=1", hdrs.get("cookie", ""))
+
+        beat_qs = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(beat_req["url"]).query))
+        info_qs = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(info_req["url"]).query))
+        self.assertEqual(beat_qs.get("scene"), "wap_login")
+        self.assertEqual(beat_qs.get("multi_login"), "1")
+        self.assertEqual(beat_qs.get("use_store_region_cookie"), "1")
+        self.assertEqual(info_qs.get("scene"), "wap_login")
+        self.assertEqual(info_qs.get("get_info_type"), "1")
+        self.assertEqual(info_qs.get("multi_login"), "1")
+        self.assertEqual(info_qs.get("use_store_region_cookie"), "1")
+
+    def test_us_eastred_routes_to_useast2a_and_tnc_probe_tt_idc_switch_preserves_device_only_retry(self) -> None:
+        from src.api_catalog import HOST_AMER_USEAST2A, HOST_EU_CLOVER_NO1A, resolve_regional_host
+
+        self.assertEqual(
+            resolve_regional_host(region="DE", store_idc="us-eastred", host_type="api"),
+            HOST_AMER_USEAST2A,
+        )
+        self.assertEqual(
+            resolve_regional_host(region="DE", store_idc="useastred", host_type="api"),
+            HOST_AMER_USEAST2A,
+        )
+
+        sdk = self._make_sdk()
+        sdk._store_country = "de"
+        sdk._store_idc = "no1a"
+        self.assertEqual(
+            sdk._resolve_fallback_cluster_host(HOST_EU_CLOVER_NO1A, "api"),
+            HOST_AMER_USEAST2A,
+        )
+        self.assertEqual(
+            sdk._resolve_fallback_cluster_host(HOST_AMER_USEAST2A, "api"),
+            HOST_EU_CLOVER_NO1A,
+        )
+
+        seen_requests: list[dict[str, object]] = []
+
+        def _fake_video_detail_exec(req: dict[str, object]) -> ApiResponse:
+            seen_requests.append(req)
+            low_h = {str(k).lower(): str(v) for k, v in dict(req.get("headers") or {}).items()}
+            if "x-tt-token" in low_h or "sessionid=" in low_h.get("cookie", ""):
+                return ApiResponse(
+                    status_code=200,
+                    headers={"content-length": "0", "tt-idc-switch": "10000@20261217121901", "x-tt-logid": "LOG1"},
+                    body=b"",
+                    json_data=None,
+                    url=str(req["url"]),
+                )
+            return ApiResponse(
+                status_code=200,
+                headers={"tt-idc-switch": "10000@20261217121901"},
+                body=b'{"status_code":0,"aweme_detail":{"aweme_id":"7400000000000000001"}}',
+                json_data={"status_code": 0, "aweme_detail": {"aweme_id": "7400000000000000001"}},
+                url=str(req["url"]),
+            )
+
+        sdk._store_idc = "useast2b"
+        sdk.client.execute = _fake_video_detail_exec
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_SIGNER_URL": ""}, clear=False):
+            vd_resp = sdk.call_catalog("video_detail", params={"aweme_id": "7400000000000000001"})
+        self.assertEqual((vd_resp.json_data or {}).get("status_code"), 0)
+        self.assertEqual(len(seen_requests), 2)
+        self.assertTrue(str(seen_requests[1]["url"]).startswith(HOST_AMER_USEAST2A))
 
 
 if __name__ == "__main__":
