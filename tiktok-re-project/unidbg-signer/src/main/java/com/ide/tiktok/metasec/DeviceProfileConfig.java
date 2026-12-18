@@ -8,9 +8,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 public final class DeviceProfileConfig {
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final Set<Integer> VALID_COLLECT_MODES = Set.of(5, 10, 503, 504, 603);
+
+    public static boolean isValidCollectMode(int mode) {
+        return VALID_COLLECT_MODES.contains(mode);
+    }
 
     public String packageName = "com.zhiliaoapp.musically";
     public String appId = "1233";
@@ -67,6 +73,7 @@ public final class DeviceProfileConfig {
     public long lastUpdateTimeMs = 1792000000000L;
     public String secDeviceToken = "";
     public long signSeq = 0L;
+    public int collectMode = 504;
 
     public DeviceProfileConfig copy() {
         return fromMap(this.toJsonObject());
@@ -244,6 +251,17 @@ public final class DeviceProfileConfig {
         if (obj.has("signSeq") || obj.has("sign_seq")) {
             long rawSeq = longVal(obj, obj.has("signSeq") ? "signSeq" : "sign_seq", this.signSeq);
             this.signSeq = Math.max(0L, rawSeq);
+        }
+        if (obj.has("collectMode") || obj.has("collect_mode")) {
+            String key = obj.has("collectMode") ? "collectMode" : "collect_mode";
+            JsonNode cmNode = obj.get(key);
+            if (cmNode != null && !cmNode.isNull()) {
+                int rawMode = intVal(obj, key, -1);
+                if (!VALID_COLLECT_MODES.contains(rawMode)) {
+                    throw new IllegalArgumentException("Unsupported MetaSec collectMode: " + cmNode.asText());
+                }
+                this.collectMode = rawMode;
+            }
         }
     }
 
@@ -460,6 +478,7 @@ public final class DeviceProfileConfig {
         m.put("lastUpdateTimeMs", this.lastUpdateTimeMs);
         m.put("secDeviceToken", this.secDeviceToken);
         m.put("signSeq", this.signSeq);
+        m.put("collectMode", this.collectMode);
         return m;
     }
 }

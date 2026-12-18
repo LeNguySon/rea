@@ -17,6 +17,8 @@ import json
 import logging
 import random as _random
 import re
+import threading
+import time
 import urllib.parse
 import urllib.request
 from typing import TYPE_CHECKING, Any, Final
@@ -159,6 +161,207 @@ MOBILE_CARRIERS_BY_REGION: Final[dict[str, tuple[CarrierSpec, ...]]] = {
         CarrierSpec("AU", "Optus", "505", "02", "en", "Australia/Sydney", 36000, ("optus", "singtel", "as4804")),
         CarrierSpec("AU", "Vodafone AU", "505", "03", "en", "Australia/Sydney", 36000, ("vodafone", "tpg", "as7545")),
     ),
+    "TW": (
+        CarrierSpec("TW", "Chunghwa Telecom", "466", "92", "zh", "Asia/Taipei", 28800, ("chunghwa", "hinet", "as3462")),
+        CarrierSpec("TW", "Taiwan Mobile", "466", "97", "zh", "Asia/Taipei", 28800, ("taiwan mobile", "tfn", "as9924")),
+        CarrierSpec("TW", "FarEasTone", "466", "01", "zh", "Asia/Taipei", 28800, ("fareastone", "fetnet", "as9674")),
+    ),
+    "HK": (
+        CarrierSpec("HK", "CSL", "454", "00", "zh", "Asia/Hong_Kong", 28800, ("csl", "hkt", "pccw", "as4760")),
+        CarrierSpec("HK", "CMHK", "454", "12", "zh", "Asia/Hong_Kong", 28800, ("china mobile hong kong", "cmhk", "as9231")),
+        CarrierSpec("HK", "SmarTone", "454", "06", "zh", "Asia/Hong_Kong", 28800, ("smartone", "as17924")),
+    ),
+    "IN": (
+        CarrierSpec("IN", "Jio", "405", "874", "en", "Asia/Kolkata", 19800, ("jio", "reliance", "as55836")),
+        CarrierSpec("IN", "Airtel", "404", "45", "en", "Asia/Kolkata", 19800, ("airtel", "bharti", "as24560")),
+        CarrierSpec("IN", "Vi India", "404", "20", "en", "Asia/Kolkata", 19800, ("vodafone idea", "as38266")),
+    ),
+    "PK": (
+        CarrierSpec("PK", "Jazz", "410", "01", "ur", "Asia/Karachi", 18000, ("jazz", "mobilink", "pmcl", "as45669")),
+        CarrierSpec("PK", "Zong", "410", "04", "ur", "Asia/Karachi", 18000, ("zong", "cmpak", "as59257")),
+    ),
+    "BD": (
+        CarrierSpec("BD", "Grameenphone", "470", "01", "bn", "Asia/Dhaka", 21600, ("grameenphone", "as24389")),
+        CarrierSpec("BD", "Robi", "470", "02", "bn", "Asia/Dhaka", 21600, ("robi", "axiata", "as24432")),
+    ),
+    "TR": (
+        CarrierSpec("TR", "Turkcell", "286", "01", "tr", "Europe/Istanbul", 10800, ("turkcell", "superonline", "as16135", "as34984")),
+        CarrierSpec("TR", "Vodafone TR", "286", "02", "tr", "Europe/Istanbul", 10800, ("vodafone net", "as15924")),
+        CarrierSpec("TR", "Turk Telekom", "286", "03", "tr", "Europe/Istanbul", 10800, ("turk telekom", "ttnet", "as9121")),
+    ),
+    "AE": (
+        CarrierSpec("AE", "Etisalat", "424", "02", "ar", "Asia/Dubai", 14400, ("etisalat", "emirates telecom", "as5384")),
+        CarrierSpec("AE", "du", "424", "03", "ar", "Asia/Dubai", 14400, ("emirates integrated", "du", "as15802")),
+    ),
+    "SA": (
+        CarrierSpec("SA", "STC", "420", "01", "ar", "Asia/Riyadh", 10800, ("saudi telecom", "stc", "as25019")),
+        CarrierSpec("SA", "Mobily", "420", "03", "ar", "Asia/Riyadh", 10800, ("mobily", "etihad etisalat", "as35753")),
+        CarrierSpec("SA", "Zain SA", "420", "04", "ar", "Asia/Riyadh", 10800, ("zain", "as43766")),
+    ),
+    "QA": (
+        CarrierSpec("QA", "Ooredoo QA", "427", "01", "ar", "Asia/Qatar", 10800, ("ooredoo", "qtel", "as8781")),
+        CarrierSpec("QA", "Vodafone QA", "427", "02", "ar", "Asia/Qatar", 10800, ("vodafone qatar", "as48728")),
+    ),
+    "KW": (
+        CarrierSpec("KW", "Zain KW", "419", "02", "ar", "Asia/Kuwait", 10800, ("zain kuwait", "as42961")),
+        CarrierSpec("KW", "Ooredoo KW", "419", "03", "ar", "Asia/Kuwait", 10800, ("ooredoo kuwait", "wataniya", "as29357")),
+    ),
+    "IL": (
+        CarrierSpec("IL", "Cellcom", "425", "02", "he", "Asia/Jerusalem", 7200, ("cellcom", "as1680")),
+        CarrierSpec("IL", "Partner", "425", "01", "he", "Asia/Jerusalem", 7200, ("partner", "012 smile", "as12400")),
+    ),
+    "EG": (
+        CarrierSpec("EG", "Vodafone EG", "602", "02", "ar", "Africa/Cairo", 7200, ("vodafone data", "vodafone egypt", "as36992")),
+        CarrierSpec("EG", "WE Telecom", "602", "04", "ar", "Africa/Cairo", 7200, ("telecom egypt", "te data", "as8452")),
+    ),
+    "ZA": (
+        CarrierSpec("ZA", "Vodacom", "655", "01", "en", "Africa/Johannesburg", 7200, ("vodacom", "as29975")),
+        CarrierSpec("ZA", "MTN ZA", "655", "10", "en", "Africa/Johannesburg", 7200, ("mtn", "as16637")),
+    ),
+    "NG": (
+        CarrierSpec("NG", "MTN NG", "621", "30", "en", "Africa/Lagos", 3600, ("mtn nigeria", "as29465")),
+        CarrierSpec("NG", "Airtel NG", "621", "20", "en", "Africa/Lagos", 3600, ("airtel networks", "as36873")),
+    ),
+    "MA": (
+        CarrierSpec("MA", "Maroc Telecom", "604", "01", "fr", "Africa/Casablanca", 3600, ("maroc telecom", "iam", "as6713")),
+        CarrierSpec("MA", "Orange MA", "604", "00", "fr", "Africa/Casablanca", 3600, ("meditel", "orange maroc", "as36925")),
+    ),
+    "KE": (
+        CarrierSpec("KE", "Safaricom", "639", "02", "en", "Africa/Nairobi", 10800, ("safaricom", "as33771")),
+        CarrierSpec("KE", "Airtel KE", "639", "03", "en", "Africa/Nairobi", 10800, ("airtel kenya", "as36914")),
+    ),
+    "AR": (
+        CarrierSpec("AR", "Personal", "722", "34", "es", "America/Argentina/Buenos_Aires", -10800, ("telecom argentina", "personal", "as7303")),
+        CarrierSpec("AR", "Claro AR", "722", "310", "es", "America/Argentina/Buenos_Aires", -10800, ("amx argentina", "claro", "as10481")),
+    ),
+    "CO": (
+        CarrierSpec("CO", "Claro CO", "732", "101", "es", "America/Bogota", -18000, ("comcel", "telmex colombia", "claro", "as10620")),
+        CarrierSpec("CO", "Movistar CO", "732", "123", "es", "America/Bogota", -18000, ("colombia telecomunicaciones", "movistar", "as3816")),
+    ),
+    "CL": (
+        CarrierSpec("CL", "Entel CL", "730", "01", "es", "America/Santiago", -14400, ("entel", "as27651")),
+        CarrierSpec("CL", "Movistar CL", "730", "02", "es", "America/Santiago", -14400, ("telefonica chile", "movistar", "as7418")),
+    ),
+    "PE": (
+        CarrierSpec("PE", "Movistar PE", "716", "06", "es", "America/Lima", -18000, ("telefonica del peru", "as6147")),
+        CarrierSpec("PE", "Claro PE", "716", "10", "es", "America/Lima", -18000, ("america movil peru", "as12252")),
+    ),
+    "EC": (
+        CarrierSpec("EC", "Claro EC", "740", "01", "es", "America/Guayaquil", -18000, ("conecel", "claro", "as27738")),
+        CarrierSpec("EC", "Movistar EC", "740", "00", "es", "America/Guayaquil", -18000, ("otecel", "movistar", "as28006")),
+    ),
+    "RO": (
+        CarrierSpec("RO", "Orange RO", "226", "10", "ro", "Europe/Bucharest", 7200, ("orange romania", "as8953")),
+        CarrierSpec("RO", "Digi RO", "226", "05", "ro", "Europe/Bucharest", 7200, ("rcs & rds", "digi", "as8708")),
+    ),
+    "CZ": (
+        CarrierSpec("CZ", "T-Mobile CZ", "230", "01", "cs", "Europe/Prague", 3600, ("t-mobile czech", "as13036")),
+        CarrierSpec("CZ", "O2 CZ", "230", "02", "cs", "Europe/Prague", 3600, ("o2 czech", "as5610")),
+    ),
+    "HU": (
+        CarrierSpec("HU", "Telekom HU", "216", "30", "hu", "Europe/Budapest", 3600, ("magyar telekom", "as5483")),
+        CarrierSpec("HU", "Yettel HU", "216", "01", "hu", "Europe/Budapest", 3600, ("yettel", "telenor", "as8462")),
+    ),
+    "SE": (
+        CarrierSpec("SE", "Telia SE", "240", "01", "sv", "Europe/Stockholm", 3600, ("telia", "as3301")),
+        CarrierSpec("SE", "Tele2 SE", "240", "07", "sv", "Europe/Stockholm", 3600, ("tele2", "as1257")),
+    ),
+    "NO": (
+        CarrierSpec("NO", "Telenor NO", "242", "01", "no", "Europe/Oslo", 3600, ("telenor", "as2119")),
+        CarrierSpec("NO", "Telia NO", "242", "02", "no", "Europe/Oslo", 3600, ("telia norge", "netcom", "as12929")),
+    ),
+    "DK": (
+        CarrierSpec("DK", "TDC", "238", "01", "da", "Europe/Copenhagen", 3600, ("tdc", "yousee", "as3292")),
+        CarrierSpec("DK", "Telenor DK", "238", "02", "da", "Europe/Copenhagen", 3600, ("telenor a/s", "as43557")),
+    ),
+    "FI": (
+        CarrierSpec("FI", "Elisa", "244", "05", "fi", "Europe/Helsinki", 7200, ("elisa", "as6667")),
+        CarrierSpec("FI", "Telia FI", "244", "91", "fi", "Europe/Helsinki", 7200, ("telia finland", "as1759")),
+    ),
+    "CH": (
+        CarrierSpec("CH", "Swisscom", "228", "01", "de", "Europe/Zurich", 3600, ("swisscom", "as3303")),
+        CarrierSpec("CH", "Sunrise", "228", "02", "de", "Europe/Zurich", 3600, ("sunrise", "upc", "as6730")),
+    ),
+    "AT": (
+        CarrierSpec("AT", "A1 Telekom", "232", "01", "de", "Europe/Vienna", 3600, ("a1 telekom", "as8447")),
+        CarrierSpec("AT", "Magenta AT", "232", "03", "de", "Europe/Vienna", 3600, ("t-mobile austria", "magenta", "as8412")),
+    ),
+    "BE": (
+        CarrierSpec("BE", "Proximus", "206", "01", "nl", "Europe/Brussels", 3600, ("proximus", "belgacom", "as5432")),
+        CarrierSpec("BE", "Telenet", "206", "05", "nl", "Europe/Brussels", 3600, ("telenet", "base", "as6848")),
+    ),
+    "IE": (
+        CarrierSpec("IE", "Vodafone IE", "272", "01", "en", "Europe/Dublin", 0, ("vodafone ireland", "as15502")),
+        CarrierSpec("IE", "Three IE", "272", "05", "en", "Europe/Dublin", 0, ("three ireland", "hutchison", "as31122")),
+    ),
+    "PT": (
+        CarrierSpec("PT", "MEO", "268", "06", "pt", "Europe/Lisbon", 0, ("meo", "pt comunicacoes", "altice", "as3243")),
+        CarrierSpec("PT", "NOS", "268", "03", "pt", "Europe/Lisbon", 0, ("nos comunicacoes", "zon", "as2860")),
+    ),
+    "GR": (
+        CarrierSpec("GR", "Cosmote", "202", "01", "el", "Europe/Athens", 7200, ("ote", "cosmote", "as6799")),
+        CarrierSpec("GR", "Vodafone GR", "202", "05", "el", "Europe/Athens", 7200, ("vodafone-panafon", "as3329")),
+    ),
+    "BG": (
+        CarrierSpec("BG", "A1 BG", "284", "01", "bg", "Europe/Sofia", 7200, ("a1 bulgaria", "mobiltel", "as13124")),
+        CarrierSpec("BG", "Vivacom", "284", "03", "bg", "Europe/Sofia", 7200, ("vivacom", "btc", "as8866")),
+    ),
+    "HR": (
+        CarrierSpec("HR", "Hrvatski Telekom", "219", "01", "hr", "Europe/Zagreb", 3600, ("hrvatski telekom", "t-com", "as5391")),
+        CarrierSpec("HR", "A1 HR", "219", "10", "hr", "Europe/Zagreb", 3600, ("a1 hrvatska", "vipnet", "as13046")),
+    ),
+    "SK": (
+        CarrierSpec("SK", "Slovak Telekom", "231", "02", "sk", "Europe/Bratislava", 3600, ("slovak telekom", "as6855")),
+        CarrierSpec("SK", "Orange SK", "231", "01", "sk", "Europe/Bratislava", 3600, ("orange slovensko", "as15962")),
+    ),
+    "UA": (
+        CarrierSpec("UA", "Kyivstar", "255", "03", "uk", "Europe/Kyiv", 7200, ("kyivstar", "as15895")),
+        CarrierSpec("UA", "Vodafone UA", "255", "01", "uk", "Europe/Kyiv", 7200, ("vodafone ukraine", "mts", "as21497")),
+    ),
+    "KZ": (
+        CarrierSpec("KZ", "Kcell", "401", "02", "ru", "Asia/Almaty", 18000, ("kcell", "kazakhtelecom", "as9198")),
+        CarrierSpec("KZ", "Beeline KZ", "401", "01", "ru", "Asia/Almaty", 18000, ("kar-tel", "beeline", "as41798")),
+    ),
+    "NZ": (
+        CarrierSpec("NZ", "Spark NZ", "530", "05", "en", "Pacific/Auckland", 43200, ("spark", "telecom new zealand", "as4771")),
+        CarrierSpec("NZ", "One NZ", "530", "01", "en", "Pacific/Auckland", 43200, ("vodafone new zealand", "one nz", "as9500")),
+    ),
+    "LT": (
+        CarrierSpec("LT", "Telia LT", "246", "01", "lt", "Europe/Vilnius", 7200, ("telia lietuva", "omnitel", "as8764")),
+    ),
+    "LV": (
+        CarrierSpec("LV", "LMT", "247", "01", "lv", "Europe/Riga", 7200, ("latvijas mobilais", "lmt", "as21178")),
+    ),
+    "EE": (
+        CarrierSpec("EE", "Telia EE", "248", "01", "et", "Europe/Tallinn", 7200, ("telia eesti", "elion", "as3249")),
+    ),
+    "RS": (
+        CarrierSpec("RS", "mts", "220", "03", "sr", "Europe/Belgrade", 3600, ("telekom srbija", "mts", "as8400")),
+    ),
+    "RU": (
+        CarrierSpec("RU", "MTS", "250", "01", "ru", "Europe/Moscow", 10800, ("mobile telesystems", "mts", "as8359")),
+        CarrierSpec("RU", "MegaFon", "250", "02", "ru", "Europe/Moscow", 10800, ("megafon", "as31133")),
+        CarrierSpec("RU", "Beeline", "250", "99", "ru", "Europe/Moscow", 10800, ("vimpelcom", "beeline", "as3216")),
+    ),
+    "KH": (
+        CarrierSpec("KH", "Cellcard", "456", "01", "km", "Asia/Phnom_Penh", 25200, ("cellcard", "camgsm", "as17726")),
+        CarrierSpec("KH", "Smart Axiata", "456", "06", "km", "Asia/Phnom_Penh", 25200, ("smart axiata", "as38623")),
+    ),
+    "LA": (
+        CarrierSpec("LA", "Unitel", "457", "03", "lo", "Asia/Vientiane", 25200, ("unitel", "star telecom", "as131178")),
+    ),
+    "MM": (
+        CarrierSpec("MM", "MPT", "414", "01", "my", "Asia/Yangon", 23400, ("myanma posts", "mpt", "as9988")),
+    ),
+    "NP": (
+        CarrierSpec("NP", "Nepal Telecom", "429", "01", "ne", "Asia/Kathmandu", 20700, ("nepal telecom", "ntc", "as23752")),
+    ),
+    "LK": (
+        CarrierSpec("LK", "Dialog", "413", "02", "si", "Asia/Colombo", 19800, ("dialog axiata", "dialog", "as18001")),
+    ),
+    "UZ": (
+        CarrierSpec("UZ", "Beeline UZ", "434", "04", "uz", "Asia/Tashkent", 18000, ("unitel llc", "beeline", "as47331")),
+    ),
 }
 
 
@@ -198,6 +401,99 @@ class MobileCarrierProxySynchronizer:
         r"(?:carrier|isp|operator|telco|sim)[-_=]([a-z0-9_+-]+)",
         re.IGNORECASE,
     )
+    _GEO_CACHE_TTL_SEC: Final[float] = 600.0
+    _GEO_CACHE_MAX_ENTRIES: Final[int] = 2048
+    _GEO_PROBE_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+    _GEO_PROBE_LOCK: threading.Lock = threading.Lock()
+
+    @classmethod
+    def clear_geo_probe_cache(cls) -> None:
+        with cls._GEO_PROBE_LOCK:
+            cls._GEO_PROBE_CACHE.clear()
+
+    @classmethod
+    def _keyword_matches(cls, keyword: str, blob_low: str) -> bool:
+        kw = (keyword or "").strip().lower()
+        if not kw or not blob_low:
+            return False
+        if len(kw) <= 4:
+            return re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", blob_low) is not None
+        return kw in blob_low
+
+    @classmethod
+    def _spec_matches_hint(cls, spec: CarrierSpec, blob_low: str) -> bool:
+        if not blob_low:
+            return False
+        if cls._keyword_matches(spec.carrier_name, blob_low):
+            return True
+        return any(cls._keyword_matches(k, blob_low) for k in spec.asn_keywords)
+
+    @classmethod
+    def _extract_url_carrier_tokens(cls, proxy_url: str | None) -> str:
+        raw = (proxy_url or "").strip()
+        if not raw:
+            return ""
+        if "://" not in raw and raw.count(":") >= 3 and not raw.startswith("["):
+            parts = raw.split(":", 3)
+            safe_for_hint = f"http://{parts[2]}@{parts[0]}:{parts[1]}"
+        elif "://" in raw:
+            scheme, rest = raw.split("://", 1)
+            if "@" in rest:
+                userinfo, hostpart = rest.rsplit("@", 1)
+                username = userinfo.split(":", 1)[0]
+                safe_for_hint = f"{scheme}://{username}@{hostpart}"
+            else:
+                safe_for_hint = raw
+        else:
+            safe_for_hint = raw
+        matches = cls._CARRIER_PARAM_RE.findall(safe_for_hint)
+        return " ".join(m.lower() for m in matches if m)
+
+    @classmethod
+    def _canonical_geo_cache_key(cls, proxy_url: str) -> str:
+        from .transport_pipeline import normalize_proxy_url_for_remote_dns
+
+        raw = (proxy_url or "").strip()
+        try:
+            validated = validate_proxy_url(raw)
+            norm = normalize_proxy_url_for_remote_dns(validated) or validated
+        except Exception:
+            norm = raw
+        return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def is_proxy_geo_verified(cls, proxy_url: str | None) -> bool:
+        raw = (proxy_url or "").strip()
+        if not raw:
+            return False
+        if cls.proxy_url_has_explicit_region_or_carrier_hint(raw):
+            return True
+        cache_key = cls._canonical_geo_cache_key(raw)
+        now_mono = time.monotonic()
+        with cls._GEO_PROBE_LOCK:
+            hit = cls._GEO_PROBE_CACHE.get(cache_key)
+            if hit is not None and (now_mono - hit[0]) < cls._GEO_CACHE_TTL_SEC:
+                cc = hit[1].get("country", "")
+                return len(cc) == 2 and cc.isascii() and cc.isalpha()
+        return False
+
+    @classmethod
+    def proxy_url_has_explicit_region_or_carrier_hint(cls, proxy_url: str | None) -> bool:
+        raw = (proxy_url or "").strip()
+        if not raw:
+            return False
+        from .transport_pipeline import extract_region_from_proxy_url
+
+        sentinel = "__NONE__"
+        if extract_region_from_proxy_url(raw, default_region=sentinel) != sentinel:
+            return True
+        carrier_tokens = cls._extract_url_carrier_tokens(raw)
+        if not carrier_tokens:
+            return False
+        for specs in MOBILE_CARRIERS_BY_REGION.values():
+            if any(cls._spec_matches_hint(s, carrier_tokens) for s in specs):
+                return True
+        return False
 
     @classmethod
     def normalize_radio_mode(cls, mode_or_url: str | None) -> tuple[str, str, str]:
@@ -231,66 +527,105 @@ class MobileCarrierProxySynchronizer:
     ) -> CarrierSpec:
         """Select the matching `CarrierSpec` for `region` using ISP/ASN/URL hints or deterministic fallback."""
         reg = (region or "US").strip().upper()
+        if reg == "UK":
+            reg = "GB"
         candidates = MOBILE_CARRIERS_BY_REGION.get(reg)
         blob = (hint_text or "").lower()
         if blob and candidates:
-            # First search target region's carriers
             for spec in candidates:
-                if spec.carrier_name.lower() in blob or any(k in blob for k in spec.asn_keywords):
+                if cls._spec_matches_hint(spec, blob):
                     return spec
-            # Next check if hint explicitly names a carrier from another known region
             for reg_specs in MOBILE_CARRIERS_BY_REGION.values():
                 for spec in reg_specs:
-                    if any(k in blob for k in spec.asn_keywords) or spec.carrier_name.lower() in blob:
-                        if spec.region == reg:
-                            return spec
+                    if spec.region == reg and cls._spec_matches_hint(spec, blob):
+                        return spec
         if candidates:
             return candidates[0]
-        fallback_base = MOBILE_CARRIERS_BY_REGION["GB"][0] if reg in {"IE", "BE", "SE", "CH", "AT", "PT", "DK", "NO", "FI", "RO", "CZ"} else MOBILE_CARRIERS_BY_REGION["US"][0]
-        return replace(fallback_base, region=reg)
+        digest = hashlib.sha256(f"itu_mcc:{reg}".encode("utf-8")).digest()
+        synth_mcc = str(600 + (int.from_bytes(digest[:2], "big") % 199))
+        return CarrierSpec(reg, f"Carrier-{reg}", synth_mcc, "01", "en", "UTC", 0, ())
 
     @classmethod
     def probe_proxy_geo_live(cls, proxy_url: str, timeout: float = 4.0) -> dict[str, str]:
         """Probe live proxy egress IP, ISO country code, and ASN/ISP organization via `ipinfo.io/json`."""
+        from .transport_pipeline import normalize_proxy_url_for_remote_dns
+
         norm = validate_proxy_url(proxy_url)
+        eff_proxy = normalize_proxy_url_for_remote_dns(norm) or norm
         try:
-            data: dict[str, Any]
-            if norm.lower().startswith("socks5"):
-                from .transport_pipeline import normalize_proxy_url_for_remote_dns
+            status_code = 0
+            data: Any = None
+            try:
+                import primp
 
-                socks_url = normalize_proxy_url_for_remote_dns(norm)
-                try:
-                    import primp
-
-                    client = primp.Client(proxy=socks_url, timeout=timeout, cookie_store=False)
-                    client.headers = {}
-                    resp = client.get("https://ipinfo.io/json", headers={"User-Agent": "curl/8.4.0"})
+                client = primp.Client(
+                    proxy=eff_proxy,
+                    timeout=timeout,
+                    cookie_store=False,
+                    follow_redirects=False,
+                )
+                client.headers = {}
+                resp = client.get(
+                    "https://ipinfo.io/json",
+                    headers={"User-Agent": "curl/8.4.0", "Accept": "application/json"},
+                )
+                status_code = int(getattr(resp, "status_code", 200) or 0)
+                if status_code == 200:
                     data = resp.json()
-                except Exception:
-                    import requests  # type: ignore[import-untyped]
+            except ImportError:
+                import requests  # type: ignore[import-untyped]
 
-                    resp = requests.get(
+                with requests.Session() as sess:
+                    sess.trust_env = False
+                    resp_req = sess.get(
                         "https://ipinfo.io/json",
-                        headers={"User-Agent": "curl/8.4.0"},
-                        proxies={"http": socks_url, "https": socks_url},
+                        headers={"User-Agent": "curl/8.4.0", "Accept": "application/json"},
+                        proxies={"http": eff_proxy, "https": eff_proxy},
                         timeout=timeout,
+                        allow_redirects=False,
                     )
-                    data = resp.json()
-            else:
-                handler = urllib.request.ProxyHandler({"http": norm, "https": norm})
-                opener = urllib.request.build_opener(handler)
-                req = urllib.request.Request("https://ipinfo.io/json", headers={"User-Agent": "curl/8.4.0"})
-                with opener.open(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    status_code = int(resp_req.status_code)
+                    if status_code == 200:
+                        data = resp_req.json()
+            if status_code != 200 or not isinstance(data, dict):
+                return {}
+            ip = str(data.get("ip", "")).strip()
+            raw_cc = str(data.get("country", "")).strip().upper()
+            cc = raw_cc if (len(raw_cc) == 2 and raw_cc.isascii() and raw_cc.isalpha()) else ""
+            if cc == "UK":
+                cc = "GB"
+            org = str(data.get("org", "")).strip()
+            tz = str(data.get("timezone", "")).strip()
+            if not ip and not cc:
+                return {}
             return {
-                "ip": str(data.get("ip", "")).strip(),
-                "country": str(data.get("country", "")).strip().upper(),
-                "org": str(data.get("org", "")).strip(),
-                "timezone": str(data.get("timezone", "")).strip(),
+                "ip": ip,
+                "country": cc,
+                "org": org,
+                "timezone": tz,
             }
         except Exception as exc:
-            logger.debug("Live proxy GeoIP/ASN probe skipped/failed for %s: %s", norm, exc)
+            logger.debug(
+                "Live proxy GeoIP/ASN probe skipped/failed for %s: %s",
+                redact_proxy_url(norm),
+                redact_proxy_url(str(exc)),
+            )
             return {}
+
+    @staticmethod
+    def _resolve_iana_tz_offset(live_tz: str, fallback_tz: str, fallback_offset: int) -> tuple[str, int]:
+        if not live_tz or "/" not in live_tz:
+            return fallback_tz, fallback_offset
+        try:
+            from datetime import datetime, timezone
+            from zoneinfo import ZoneInfo
+
+            off_td = datetime.now(timezone.utc).astimezone(ZoneInfo(live_tz)).utcoffset()
+            if off_td is not None:
+                return live_tz, int(off_td.total_seconds())
+        except (KeyError, ValueError) as exc:
+            logger.debug("Ignoring unrecognized IANA timezone %r from geo probe: %s", live_tz, exc)
+        return fallback_tz, fallback_offset
 
     @classmethod
     def resolve_proxy_network_profile(
@@ -309,22 +644,49 @@ class MobileCarrierProxySynchronizer:
         reg = extract_region_from_proxy_url(proxy_url, default_region=default_region)
         egress_ip = ""
         asn_org = ""
+        live_tz = ""
         url_blob = (proxy_url or "").strip()
 
-        if probe_live and url_blob:
-            live = cls.probe_proxy_geo_live(url_blob, timeout=timeout)
-            if live.get("country") and len(live["country"]) == 2:
-                reg = live["country"]
+        if url_blob:
+            now_mono = time.monotonic()
+            cache_key = cls._canonical_geo_cache_key(url_blob)
+            cached_live: dict[str, str] | None = None
+            with cls._GEO_PROBE_LOCK:
+                hit = cls._GEO_PROBE_CACHE.get(cache_key)
+                if hit is not None and (now_mono - hit[0]) < cls._GEO_CACHE_TTL_SEC:
+                    cached_live = dict(hit[1])
+            live: dict[str, str] = {}
+            if cached_live is not None:
+                live = cached_live
+            elif probe_live:
+                probed = cls.probe_proxy_geo_live(url_blob, timeout=timeout)
+                if probed and (probed.get("ip") or probed.get("country")):
+                    with cls._GEO_PROBE_LOCK:
+                        if len(cls._GEO_PROBE_CACHE) >= cls._GEO_CACHE_MAX_ENTRIES:
+                            expired_keys = [
+                                k for k, v in cls._GEO_PROBE_CACHE.items()
+                                if (now_mono - v[0]) >= cls._GEO_CACHE_TTL_SEC
+                            ]
+                            for k in expired_keys:
+                                cls._GEO_PROBE_CACHE.pop(k, None)
+                            if len(cls._GEO_PROBE_CACHE) >= cls._GEO_CACHE_MAX_ENTRIES:
+                                oldest_key = next(iter(cls._GEO_PROBE_CACHE))
+                                cls._GEO_PROBE_CACHE.pop(oldest_key, None)
+                        cls._GEO_PROBE_CACHE[cache_key] = (now_mono, dict(probed))
+                live = probed
+            cc_live = live.get("country", "")
+            if len(cc_live) == 2 and cc_live.isascii() and cc_live.isalpha():
+                reg = cc_live.upper()
             egress_ip = live.get("ip", "")
             asn_org = live.get("org", "")
+            live_tz = live.get("timezone", "")
 
-        combined_hint = " ".join(filter(None, [carrier_hint or "", asn_org, url_blob]))
-        # If carrier hint in URL explicitly identifies a Vietnamese/US/etc. carrier while default_region was generic,
-        # also allow carrier token in URL to refine region when URL had no country tag
-        if proxy_url and reg == (default_region or "US").upper():
+        url_carrier_tokens = cls._extract_url_carrier_tokens(url_blob)
+        combined_hint = " ".join(filter(None, [carrier_hint or "", asn_org, url_carrier_tokens]))
+        if proxy_url and reg == (default_region or "US").upper() and combined_hint:
             low_hint = combined_hint.lower()
             for cand_reg, specs in MOBILE_CARRIERS_BY_REGION.items():
-                if any(any(k in low_hint for k in s.asn_keywords) for s in specs):
+                if any(cls._spec_matches_hint(s, low_hint) for s in specs):
                     reg = cand_reg
                     break
 
@@ -338,6 +700,8 @@ class MobileCarrierProxySynchronizer:
             if net_mode == "wifi" and (cls._CARRIER_PARAM_RE.search(url_blob) or "mobile" in asn_org.lower()):
                 net_mode, access, ac2 = ("cellular_4g", "4g", "lte")
 
+        tz_name, tz_offset = cls._resolve_iana_tz_offset(live_tz, spec.tz_name, spec.tz_offset)
+
         return ProxyNetworkProfile(
             region=spec.region,
             carrier=spec.carrier_name,
@@ -345,8 +709,8 @@ class MobileCarrierProxySynchronizer:
             mnc=spec.mnc,
             mcc_mnc=spec.mcc_mnc,
             language=spec.language,
-            tz_name=spec.tz_name,
-            tz_offset=spec.tz_offset,
+            tz_name=tz_name,
+            tz_offset=tz_offset,
             network_mode=net_mode,
             access=access,
             ac2=ac2,
@@ -428,7 +792,17 @@ class ProxyRecord:
 def redact_proxy_url(proxy_url: str | None) -> str:
     if not proxy_url:
         return ""
-    return re.sub(r"://[^/@]+@", "://***:***@", str(proxy_url))
+    text = str(proxy_url)
+    redacted = re.sub(
+        r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s'\"]+@(?=[A-Za-z0-9.\[\]-]+(?::\d+)?)",
+        r"\1***:***@",
+        text,
+    )
+    stripped = redacted.strip()
+    if "://" not in stripped and re.fullmatch(r"[A-Za-z0-9.-]+:\d+:[^:\s]+:.+", stripped):
+        parts = stripped.split(":", 3)
+        return f"{parts[0]}:{parts[1]}:***:***"
+    return redacted
 
 
 def validate_proxy_url(proxy_url: str) -> str:
@@ -439,14 +813,27 @@ def validate_proxy_url(proxy_url: str) -> str:
     if not clean:
         raise ValueError("Proxy URL cannot be empty")
     raw = (normalize_proxy_url_for_remote_dns(clean) or "") if "://" not in clean else clean
+    if "://" in raw:
+        scheme, rest = raw.split("://", 1)
+        if "@" in rest:
+            userinfo, hostpart = rest.rsplit("@", 1)
+            if ":" in userinfo and re.match(r"^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):\d+", hostpart):
+                user_raw, pass_raw = userinfo.split(":", 1)
+                user_enc = urllib.parse.quote(urllib.parse.unquote(user_raw), safe="")
+                pass_enc = urllib.parse.quote(urllib.parse.unquote(pass_raw), safe="")
+                raw = f"{scheme}://{user_enc}:{pass_enc}@{hostpart}"
     parsed = urllib.parse.urlparse(raw)
     if parsed.scheme.lower() not in _ALLOWED_PROXY_SCHEMES:
         raise ValueError(
-            f"Unsupported proxy scheme {parsed.scheme!r} in {redact_proxy_url(raw)!r}; "
+            f"Unsupported proxy scheme {parsed.scheme!r} in {redact_proxy_url(clean)!r}; "
             f"expected one of {sorted(_ALLOWED_PROXY_SCHEMES)}"
         )
-    if not parsed.hostname or not parsed.port:
-        raise ValueError(f"Proxy URL must include hostname and port: {redact_proxy_url(raw)!r}")
+    try:
+        port_val = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Proxy URL has invalid port: {redact_proxy_url(clean)!r}") from exc
+    if not parsed.hostname or not port_val:
+        raise ValueError(f"Proxy URL must include hostname and port: {redact_proxy_url(clean)!r}")
     return raw
 
 

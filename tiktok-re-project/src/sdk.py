@@ -86,9 +86,10 @@ from .device_register import (
     DeviceProfile,
     DeviceRegistrationResult,
     TikTokDeviceRegistrar,
+    compute_metasec_collect_mode,
     generate_realistic_device,
 )
-from .device_store import DEFAULT_DB_PATH, DeviceStore
+from .device_store import DEFAULT_DB_PATH, DeviceStore, sanitize_real_device_token
 from .device_validator import CoherenceViolation, DeviceCoherenceValidator
 from .exceptions import RegistrationError, SignatureError
 from .feature_suites import (
@@ -456,6 +457,8 @@ class TikTokSDK:
             use_unidbg=use_unidbg,
             sign_server=resolved_sign_server,
             fallback_python=fallback_python,
+            sign_seq_provider=lambda: self.next_sign_seq(persist=True),
+            sec_device_token_provider=lambda: self._sec_device_token,
         )
         self.signer = UnidbgSigner(sign_server=resolved_sign_server, fallback_python=fallback_python) if use_unidbg else PurePythonSigner()
         self.encryptor = UnidbgEncryptor(
@@ -513,9 +516,11 @@ class TikTokSDK:
         self.resilient_runner = ResilientExecutionRunner(waf_breaker=self.waf_breaker)
         self.daemon_supervisor = UnidbgDaemonSupervisor(sign_server_url=self.sign_server)
         self.lifecycle = DeviceSessionLifecycleManager(initial_battery_pct=float(self.sensor.battery_level))
-        self._device_token = (
+        self._device_token = sanitize_real_device_token(
             (persisted_state.device_token if persisted_state else "")
-            or (registration.device_token if registration else "")
+            or (registration.device_token if registration else ""),
+            device_id=did,
+            openudid=self.profile.openudid,
         )
         self._klink_egdi = (
             (persisted_state.klink_egdi if persisted_state else "")
@@ -637,8 +642,18 @@ class TikTokSDK:
 
         target_region = extract_region_from_proxy_url(proxy, default_region=region) if proxy else region
         effective_seed = (seed or "").strip() or ((device_id or "").strip() or None)
+        auto_probe_proxy = bool(
+            auto_register
+            and proxy
+            and not MobileCarrierProxySynchronizer.proxy_url_has_explicit_region_or_carrier_hint(proxy)
+        )
         sdk = cls(
-            profile=generate_realistic_device(region=target_region, proxy_url=proxy, seed=effective_seed),
+            profile=generate_realistic_device(
+                region=target_region,
+                proxy_url=proxy,
+                seed=effective_seed,
+                probe_live=auto_probe_proxy,
+            ),
             store=store,
             proxy=proxy,
             use_unidbg=use_unidbg,
@@ -671,9 +686,11 @@ class TikTokSDK:
         return cur_seq
 
     def build_signing_device_profile(self, *, sign_seq: int | None = None) -> dict[str, Any]:
+        has_sess = self._has_active_user_session()
         prof = self.profile.to_unidbg_device_profile(
             device_id=self.device_id,
             install_id=self.install_id,
+            has_session=has_sess,
         )
         eff_seq = int(sign_seq if sign_seq is not None else max(1, self._sign_seq))
         prof["signSeq"] = max(1, eff_seq)
@@ -725,8 +742,13 @@ class TikTokSDK:
         self.lookup.device_id = res.device_id
         self.lookup.iid = res.install_id
         self.lookup.cdid = self.profile.cdid
-        if res.device_token:
-            self._device_token = res.device_token
+        clean_res_dtok = sanitize_real_device_token(
+            res.device_token,
+            device_id=res.device_id,
+            openudid=self.profile.openudid,
+        )
+        if clean_res_dtok:
+            self._device_token = clean_res_dtok
         if res.klink_egdi:
             self._klink_egdi = res.klink_egdi
         if res.x_tt_token:
@@ -1006,6 +1028,9 @@ class TikTokSDK:
                 cookies=self.client.export_cookies(),
                 proxy=self.proxy,
                 ecdsa_private_key_hex=self._ecdsa_private_key_hex,
+                sec_device_token=self._sec_device_token,
+                sign_seq=self._sign_seq,
+                first_install_ms=self._first_install_ms,
             )
             self.store.update_trust(
                 res.device_id,
@@ -1046,8 +1071,13 @@ class TikTokSDK:
         r_cmpl = self.compliance_settings()
         summary["steps"]["cmpl_settings"] = r_cmpl.status_code
 
-        r_dsign = self.sync_device_guard_dsign()
-        summary["steps"]["dsign_device_guard"] = r_dsign.status_code
+        if sanitize_real_device_token(
+            self._device_token,
+            device_id=self.device_id,
+            openudid=self.profile.openudid,
+        ):
+            r_dsign = self.sync_device_guard_dsign()
+            summary["steps"]["dsign_device_guard"] = r_dsign.status_code
 
         r_stats = self.send_device_sdk_stats()
         summary["steps"]["device_sdk_stats_collect"] = r_stats.status_code
@@ -1149,24 +1179,58 @@ class TikTokSDK:
         idc = self._store_idc or cookies.get("store-idc", "")
         return resolve_regional_host(region=self.profile.region, store_idc=idc, host_type="log")
 
+    @staticmethod
+    def _is_actionable_idc_switch(raw_hdr: str | None) -> bool:
+        val = str(raw_hdr or "").strip()
+        if not val:
+            return False
+        cmd_part = val.split("@", 1)[0].strip()
+        if cmd_part == "10000":
+            return False
+        return True
+
     def _resolve_fallback_cluster_host(self, primary_host: str, host_type: str) -> str | None:
-        """Select region-matched fallback cluster when primary TLB/CDN returns 502/503 or `tt-idc-switch`."""
+        """Select region-matched fallback cluster when primary TLB/CDN returns 502/503 or actionable `tt-idc-switch`."""
         cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
         country = (cookies.get("store-country-code") or self._store_country or self.profile.region or "").strip().lower()
+        target_idc = (cookies.get("tt-target-idc") or "").strip().lower()
+        primary_clean = primary_host.rstrip("/")
+        candidate_idcs: list[str] = []
+        if target_idc:
+            candidate_idcs.append(target_idc)
         if country in _EMEA_COUNTRIES:
-            fb_idc = "no1a"
+            candidate_idcs.extend(["no1a", "useast2a", "alisg"])
         elif country in _APAC_COUNTRIES:
-            fb_idc = "alisg"
+            candidate_idcs.extend(["alisg", "useast2a", "useast1a"])
         else:
-            fb_idc = "useast1a"
-        fb_host = resolve_regional_host(region=country or self.profile.region, store_idc=fb_idc, host_type=host_type)
-        return fb_host if fb_host.rstrip("/") != primary_host.rstrip("/") else None
+            candidate_idcs.extend(["useast2a", "useast1a", "alisg"])
+        for fb_idc in candidate_idcs:
+            fb_host = resolve_regional_host(
+                region=country or self.profile.region,
+                store_idc=fb_idc,
+                host_type=host_type,
+            ).rstrip("/")
+            if fb_host and fb_host != primary_clean:
+                return fb_host
+        return None
 
     def sync_device_guard_dsign(self) -> ApiResponse:
-        """Step 4 (`TikTokDeviceGuardManager.build_dsign_request`): Synchronize pinned ECDSA P-256 public key & device_token via `/service/2/dsign/`."""
+        """Synchronize pinned ECDSA P-256 public key & server-issued device_token via `/service/2/dsign/` when present."""
         import hashlib
 
-        tok = self._device_token or f"dtok_{self.device_id or self.profile.openudid}"
+        tok = sanitize_real_device_token(
+            self._device_token,
+            device_id=self.device_id,
+            openudid=self.profile.openudid,
+        )
+        if not tok:
+            return ApiResponse(
+                status_code=204,
+                url="",
+                headers={},
+                body=b"{}",
+                json_data={"skipped": True, "reason": "no_server_device_token"},
+            )
         dg_hdrs = self.ticket_guard.build_device_guard_headers(
             device_token=tok,
             request_path=Endpoints.DSIGN_DEVICE_GUARD,
@@ -1318,8 +1382,9 @@ class TikTokSDK:
 
     def apk_headers(self, *, req_ticket_ms: int, has_did: bool = True) -> dict[str, str]:
         """Return full MuMu-verified APK baseline HTTP headers + Anti-Akamai / Anti-BDTuring tokens prior to MetaSec signing."""
-        cookies = self.client.export_cookies()
-        is_logged_in = 1 if (cookies.get("sessionid") or self._x_tt_token) else 0
+        with self._cookie_lock:
+            cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+        is_logged_in = 1 if self._has_active_user_session() else 0
         hdrs: dict[str, str] = {
             "accept": "application/json",
             "accept-encoding": "gzip",
@@ -1521,9 +1586,14 @@ class TikTokSDK:
                     "ts_sign": tg_ts_sign,
                 }
             dg_arg: dict[str, Any] | None = None
-            if self._device_token and (eff_cloud_mode != "fast" or ticket_guard_spec is not None):
+            clean_dtok = sanitize_real_device_token(
+                self._device_token,
+                device_id=self.device_id,
+                openudid=self.profile.openudid,
+            )
+            if clean_dtok and (eff_cloud_mode != "fast" or ticket_guard_spec is not None):
                 dg_arg = {
-                    "device_token": self._device_token,
+                    "device_token": clean_dtok,
                     "request_path": norm_path,
                     "timestamp_sec": now_s,
                     "private_key_seed_hex": seed_hex,
@@ -1577,10 +1647,15 @@ class TikTokSDK:
                         ts_sign=tg_ts_sign,
                     )
                 )
-            if self._device_token:
+            clean_dtok = sanitize_real_device_token(
+                self._device_token,
+                device_id=self.device_id,
+                openudid=self.profile.openudid,
+            )
+            if clean_dtok:
                 headers.update(
                     self.ticket_guard.build_device_guard_headers(
-                        device_token=self._device_token,
+                        device_token=clean_dtok,
                         request_path=norm_path,
                         timestamp_sec=now_s,
                     )
@@ -1611,10 +1686,15 @@ class TikTokSDK:
                         ts_sign=tg_ts_sign,
                     )
                 )
-            if self._device_token:
+            clean_dtok = sanitize_real_device_token(
+                self._device_token,
+                device_id=self.device_id,
+                openudid=self.profile.openudid,
+            )
+            if clean_dtok:
                 headers.update(
                     self.ticket_guard.build_device_guard_headers(
-                        device_token=self._device_token,
+                        device_token=clean_dtok,
                         request_path=norm_path,
                         timestamp_sec=now_s,
                     )
@@ -1656,6 +1736,7 @@ class TikTokSDK:
         host: str | None = None,
         extra_headers: dict[str, str] | None = None,
         include_common_params: bool = True,
+        anchor: TemporalAnchor | None = None,
     ) -> ApiResponse:
         """Prepare, sign, and execute ANY TikTok APK endpoint, harvesting response tokens into DeviceStore."""
         req = self.prepare_api_request(
@@ -1669,6 +1750,7 @@ class TikTokSDK:
             host=host,
             extra_headers=extra_headers,
             include_common_params=include_common_params,
+            anchor=anchor,
         )
         resp = self.client.execute(req)
         self._harvest_response_security_keys(resp)
@@ -1930,8 +2012,38 @@ class TikTokSDK:
 
     # --- Built-in APK Core & Lookup Endpoints ---
 
+    def _has_active_user_session(self) -> bool:
+        if self._x_tt_token:
+            return True
+        with self._cookie_lock:
+            cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+        return bool(cookies.get("sessionid") or cookies.get("sessionid_ss") or cookies.get("sid_tt"))
+
     def activate(self) -> dict[str, Any]:
         return self.registrar.activate_device(self.profile, self.device_id, self.install_id)
+
+    def send_app_alert_check(self) -> ApiResponse:
+        anchor = TemporalAnchor.now()
+        act_url = self.registrar.build_activate_device_url(
+            self.profile,
+            self.device_id,
+            self.install_id,
+            now_s=anchor.epoch_sec,
+            now_ms=anchor.epoch_ms,
+            host=self.effective_log_host,
+        )
+        outer_pairs = urllib.parse.parse_qsl(
+            urllib.parse.urlsplit(act_url).query,
+            keep_blank_values=True,
+        )
+        return self.call(
+            "GET",
+            "/service/2/app_alert_check/",
+            params=outer_pairs,
+            include_common_params=False,
+            host=self.effective_log_host,
+            anchor=anchor,
+        )
 
     def log_settings(self) -> ApiResponse:
         return self.call("GET", "/service/2/log_settings/", host=self.effective_log_host)
@@ -1940,20 +2052,30 @@ class TikTokSDK:
         return self.call("GET", "/tiktok/v1/ultimate/cmpl/settings/")
 
     def send_app_log(self, events: list[dict[str, Any]] | None = None, encrypt: bool = True) -> ApiResponse:
-        now_s = int(time.time())
-        payload = self.registrar.build_register_payload_dict(self.profile)
-        hdr = payload["header"]
-        hdr["device_id"] = self.device_id
-        hdr["install_id"] = self.install_id
-        hdr.setdefault("platform", "Android")
-        hdr.setdefault("sys_region", self.profile.region)
-        hdr.setdefault("carrier_region", self.profile.sim_region or self.profile.region)
-        hdr.setdefault("timezone_name", self.profile.tz_name)
-        hdr.setdefault("timezone_offset", self.profile.tz_offset)
-        hdr.setdefault("sdk_version_name", "3.10.3-tiktok.1")
-        payload["time_sync"] = {"server_time": now_s, "local_time": now_s}
-        payload["event_v3"] = events or []
-        return self.call("POST", "/service/2/app_log/", json_body=payload, encrypt=encrypt, host=self.effective_log_host)
+        payload = self.registrar.build_applog_payload_dict(
+            self.profile,
+            device_id=self.device_id,
+            install_id=self.install_id,
+            events_v3=events or [],
+            has_session=self._has_active_user_session(),
+        )
+        if encrypt:
+            return self.call("POST", "/service/2/app_log/", json_body=payload, encrypt=True, host=self.effective_log_host)
+        raw_json = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        zstd_body = TTRequestCompressManager.zstd_compress(raw_json)
+        return self.call(
+            "POST",
+            "/service/2/app_log/",
+            raw_body=zstd_body,
+            encrypt=False,
+            host=self.effective_log_host,
+            extra_headers={
+                "content-type": "application/octet-stream;tt-data=b",
+                "log-encode-type": "zstd",
+                "log-encode-token": "0",
+                "smbyttnet": "1",
+            },
+        )
 
     def send_browsing_precondition(
         self,
@@ -2013,10 +2135,14 @@ class TikTokSDK:
             sensor_snapshot=self.sensor.to_dict(),
             seed=seed,
         )
-        applog_payload = self.registrar.build_register_payload_dict(self.profile, now_ms=anchor.epoch_ms - 50)
-        applog_payload["header"]["device_id"] = self.device_id
-        applog_payload["header"]["install_id"] = self.install_id
-        applog_payload["event_v3"] = kin_bundle["events_v3"]
+        applog_payload = self.registrar.build_applog_payload_dict(
+            self.profile,
+            device_id=self.device_id,
+            install_id=self.install_id,
+            events_v3=kin_bundle["events_v3"],
+            now_ms=anchor.epoch_ms - 50,
+            has_session=self._has_active_user_session(),
+        )
         applog_req = self.prepare_api_request(
             "POST",
             "/service/2/app_log/",
@@ -3547,7 +3673,7 @@ class TikTokSDK:
                 or (
                     resp.status_code == 200
                     and not resp.body
-                    and self._is_actionable_idc_switch(low_resp_hdrs.get("tt-idc-switch"))
+                    and bool(str(low_resp_hdrs.get("tt-idc-switch") or "").strip())
                 )
             )
         ):
@@ -4683,11 +4809,16 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
     if args.cmd == "register":
         reg_proxy = _require_proxy_if_enforced(resolve_secret_cli_arg(None, getattr(args, "proxy_file", None)), args)
         if args.fresh:
+            probe_fresh_proxy = bool(
+                reg_proxy
+                and not MobileCarrierProxySynchronizer.proxy_url_has_explicit_region_or_carrier_hint(reg_proxy)
+            )
             sdk = TikTokSDK(
                 profile=generate_realistic_device(
                     region=args.region,
                     proxy_url=reg_proxy,
                     seed=getattr(args, "seed", None),
+                    probe_live=probe_fresh_proxy,
                 ),
                 store=DeviceStore(args.db),
                 proxy=reg_proxy,

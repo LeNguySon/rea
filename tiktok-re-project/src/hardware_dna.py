@@ -750,6 +750,36 @@ AUTHENTIC_OEM_SPECS: Final[tuple[AuthenticOemSpec, ...]] = (
 )
 
 
+_KNOWN_PANEL_XDPI_YDPI: Final[dict[str, tuple[float, float]]] = {
+    "23049pcd8g": (394.705, 394.563),
+    "marble": (394.705, 394.563),
+}
+
+
+def resolve_physical_screen_metrics(profile: Any) -> tuple[float, float]:
+    """Return deterministic physical panel `(xdpi, ydpi)` distinct from logical `densityDpi` (`C33713DKi.java:106-119`)."""
+    explicit_x = float(getattr(profile, "xdpi", 0.0) or 0.0)
+    explicit_y = float(getattr(profile, "ydpi", 0.0) or 0.0)
+    if explicit_x > 0.0 and explicit_y > 0.0:
+        return explicit_x, explicit_y
+    model_low = str(getattr(profile, "device_model", "") or "").strip().lower()
+    code_low = str(getattr(profile, "device_code", "") or "").strip().lower()
+    for key in (model_low, code_low):
+        if key and key in _KNOWN_PANEL_XDPI_YDPI:
+            return _KNOWN_PANEL_XDPI_YDPI[key]
+    for spec in (*AUTHENTIC_OEM_SPECS, *_CUSTOM_ANDROID_DUMPS_SPECS):
+        if model_low and (spec.model.lower() == model_low or spec.device.lower() == model_low):
+            return float(spec.xdpi), float(spec.ydpi)
+        if code_low and spec.device.lower() == code_low:
+            return float(spec.xdpi), float(spec.ydpi)
+    dpi_val = max(120.0, float(getattr(profile, "dpi", 440) or 440))
+    digest = hashlib.sha256(f"{model_low}:{code_low}:{int(dpi_val)}".encode("utf-8")).digest()
+    delta = 4.5 + (digest[0] / 255.0) * 38.0
+    xdpi = round(max(96.0, dpi_val - delta), 2)
+    ydpi = round(max(96.0, xdpi + ((digest[1] % 9) - 4) * 0.15), 2)
+    return xdpi, ydpi
+
+
 def select_authentic_oem_spec(template_index: int | None = None, model: str | None = None) -> AuthenticOemSpec:
     """Select an authentic OEM stock ROM specification by model name or deterministic index."""
     if model:

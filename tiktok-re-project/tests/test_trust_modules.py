@@ -768,8 +768,8 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertEqual(stats_payload["seq_id"], 2)
 
         # 8. Deterministic Seeded Profile Synthesis, Legacy DNA Upgrade & Hardware DNA Hash Immutability Guard
-        seeded_a = generate_realistic_device(region="VN", seed="account_slot_001")
-        seeded_b = generate_realistic_device(region="VN", seed="account_slot_001")
+        seeded_a = generate_realistic_device(region="VN", seed="account_slot_001", now_ms=1_797_500_000_000)
+        seeded_b = generate_realistic_device(region="VN", seed="account_slot_001", now_ms=1_797_500_000_000)
         self.assertEqual(seeded_a, seeded_b)
         self.assertEqual(seeded_a.hardware_dna_hash, seeded_b.hardware_dna_hash)
         self.assertEqual(len(seeded_a.hardware_dna_hash), 64)

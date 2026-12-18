@@ -1466,22 +1466,30 @@ class TikTokBrowserToMobileSessionBridge:
         target_cluster = host or norm.resolve_target_cluster()
         base_ts = ts if ts is not None else int(time.time())
 
-        tok = self.sdk._device_token or f"dtok_{self.sdk.device_id or self.sdk.profile.openudid}"
-        dg_hdrs = self.sdk.ticket_guard.build_device_guard_headers(
-            device_token=tok,
-            request_path=Endpoints.DSIGN_DEVICE_GUARD,
-            timestamp_sec=base_ts,
+        from .device_store import sanitize_real_device_token
+
+        tok = sanitize_real_device_token(
+            self.sdk._device_token,
+            device_id=self.sdk.device_id,
+            openudid=self.sdk.profile.openudid,
         )
-        dsign_req = self.sdk.prepare_api_request(
-            "POST",
-            Endpoints.DSIGN_DEVICE_GUARD,
-            params={"token": tok},
-            raw_body=hashlib.sha256(tok.encode("utf-8")).digest(),
-            encrypt=True,
-            host=self.sdk.effective_log_host,
-            extra_headers=dg_hdrs,
-            ts=base_ts,
-        )
+        dsign_req: dict[str, Any] | None = None
+        if tok:
+            dg_hdrs = self.sdk.ticket_guard.build_device_guard_headers(
+                device_token=tok,
+                request_path=Endpoints.DSIGN_DEVICE_GUARD,
+                timestamp_sec=base_ts,
+            )
+            dsign_req = self.sdk.prepare_api_request(
+                "POST",
+                Endpoints.DSIGN_DEVICE_GUARD,
+                params={"token": tok},
+                raw_body=hashlib.sha256(tok.encode("utf-8")).digest(),
+                encrypt=True,
+                host=self.sdk.effective_log_host,
+                extra_headers=dg_hdrs,
+                ts=base_ts,
+            )
         beat_req = self.beat_manager.prepare_token_beat_v2_request(
             norm,
             host=target_cluster,
@@ -1553,7 +1561,7 @@ class TikTokBrowserToMobileSessionBridge:
             cdid=self.sdk.profile.cdid,
             openudid=self.sdk.profile.openudid,
             new_user=False,
-            device_token=self.sdk._device_token or f"dtok_{did_str}",
+            device_token=self.sdk._device_token,
             x_tt_token=self.sdk._x_tt_token,
             store_idc=norm.store_idc,
             store_country=norm.store_country_code,
@@ -1627,7 +1635,7 @@ class TikTokBrowserToMobileSessionBridge:
                 self.sdk.store.update_security_keys(
                     did,
                     ecdsa_private_key_hex=self.sdk._ecdsa_private_key_hex,
-                    device_token=self.sdk._device_token or f"dtok_{did}",
+                    device_token=self.sdk._device_token,
                     x_tt_token=synth_xtt,
                     store_idc=norm.store_idc,
                     store_country=norm.store_country_code,

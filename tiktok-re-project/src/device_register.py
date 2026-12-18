@@ -18,11 +18,12 @@ import secrets
 import sys
 import time
 import uuid
-from typing import Any
+from typing import Any, Callable
 
-from .api_catalog import serialize_canonical_headers
+from .api_catalog import generate_tiktok_trace_id, serialize_canonical_headers
+from .applog_heartbeat import build_applog_payload
 from .signer import DEFAULT_UNIDBG_URL, sign_request
-from .ttencrypt import compute_x_ss_stub, maybe_encrypt_body, tt_decrypt
+from .ttencrypt import compute_x_ss_stub, encode_dd6_tt_info_url, maybe_encrypt_body, tt_decrypt
 from .client import TikTokClient
 from .hardware_dna import (
     AUTHENTIC_OEM_SPECS,
@@ -34,6 +35,7 @@ from .hardware_dna import (
     generate_luhn_imei,
     generate_oem_hardware_serial,
     generate_oem_mac_address,
+    resolve_physical_screen_metrics,
     select_authentic_oem_spec,
 )
 
@@ -49,6 +51,28 @@ _EMEA_LOG_REGIONS = frozenset({
     "TR", "RU", "UA", "CH", "AT", "BE", "CZ", "RO", "IE", "PT", "GR",
     "HU", "DK", "SK", "BG", "HR", "LT", "LV", "EE", "SI", "LU", "CY", "MT", "IS", "LI",
 })
+
+
+_US_EEA_COLLECT_REGIONS = _US_ENCLAVE_REGIONS | frozenset({
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
+    "HU", "IS", "IE", "IT", "LV", "LI", "LT", "LU", "MT", "NL", "NO", "PL",
+    "PT", "RO", "SK", "SI", "ES", "SE", "GB", "UK", "CH",
+})
+
+
+def compute_metasec_collect_mode(
+    region: str,
+    *,
+    has_session: bool = False,
+    kids_mode: bool = False,
+) -> int:
+    if kids_mode:
+        return 10
+    reg = (region or "").strip().upper()
+    is_us_eea = reg in _US_EEA_COLLECT_REGIONS
+    if has_session:
+        return 503 if is_us_eea else 603
+    return 10 if is_us_eea else 504
 
 
 def resolve_log_host(region: str) -> str:
@@ -101,23 +125,20 @@ _REAL_DEVICE_TEMPLATES: tuple[dict[str, Any], ...] = (
     },
 )
 
-# (language, tz_name, tz_offset_s, carrier, mcc_mnc, carrier_mcc)
+from .proxy_manager import MOBILE_CARRIERS_BY_REGION, MobileCarrierProxySynchronizer
+
 _REGION_LOCALE_MAP: dict[str, tuple[str, str, int, str, str, str]] = {
-    "US": ("en", "America/New_York", -18000, "T-Mobile", "310260", "310"),
-    "VN": ("vi", "Asia/Ho_Chi_Minh", 25200, "Viettel", "45204", "452"),
-    "GB": ("en", "Europe/London", 0, "EE", "23430", "234"),
-    "BR": ("pt", "America/Sao_Paulo", -10800, "Claro BR", "72405", "724"),
-    "MX": ("es", "America/Mexico_City", -21600, "Telcel", "334020", "334"),
-    "SG": ("en", "Asia/Singapore", 28800, "Singtel", "52501", "525"),
-    "TH": ("th", "Asia/Bangkok", 25200, "AIS", "52001", "520"),
-    "ID": ("id", "Asia/Jakarta", 25200, "Telkomsel", "51010", "510"),
-    "PH": ("en", "Asia/Manila", 28800, "Globe", "51502", "515"),
-    "MY": ("ms", "Asia/Kuala_Lumpur", 28800, "Maxis", "50212", "502"),
-    "DE": ("de", "Europe/Berlin", 3600, "Deutsche Telekom", "26201", "262"),
-    "FR": ("fr", "Europe/Paris", 3600, "Orange", "20801", "208"),
-    "JP": ("ja", "Asia/Tokyo", 32400, "NTT Docomo", "44010", "440"),
-    "KR": ("ko", "Asia/Seoul", 32400, "SKT", "45005", "450"),
+    cc: (
+        specs[0].language,
+        specs[0].tz_name,
+        specs[0].tz_offset,
+        specs[0].carrier_name,
+        specs[0].mcc_mnc,
+        specs[0].mcc,
+    )
+    for cc, specs in MOBILE_CARRIERS_BY_REGION.items()
 }
+_REGION_LOCALE_MAP["UK"] = _REGION_LOCALE_MAP["GB"]
 
 
 def _legacy_density_bucket(dpi: int) -> str:
@@ -219,6 +240,7 @@ class DeviceProfile:
     apk_last_update_time: int = 0
     user_period: int = 0
     device_age_days: int = 0
+    real_height_px: int = 0
 
     @property
     def effective_apk_last_update_time(self) -> int:
@@ -239,6 +261,12 @@ class DeviceProfile:
         return f"{self.height_px}x{self.width_px}"
 
     @property
+    def resolution_v2_hxw(self) -> str:
+        """WindowManager.getRealMetrics() resolution (DC1.java:65-87)."""
+        eff_h = self.real_height_px if self.real_height_px > 0 else self.height_px
+        return f"{eff_h}x{self.width_px}"
+
+    @property
     def resolution_wxh_star(self) -> str:
         """URL query resolution (W*H with '*', C047M.java & MuMu capture)."""
         return f"{self.width_px}*{self.height_px}"
@@ -257,7 +285,14 @@ class DeviceProfile:
         """Return the 64-char SHA-256 digest of this device's removable SIM & mobile radio state."""
         return compute_sim_dna_hash(self)
 
-    def to_unidbg_device_profile(self, *, device_id: str = "", install_id: str = "") -> dict[str, Any]:
+    def to_unidbg_device_profile(
+        self,
+        *,
+        device_id: str = "",
+        install_id: str = "",
+        has_session: bool = False,
+        sign_seq: int = 0,
+    ) -> dict[str, Any]:
         """Serialize this `DeviceProfile` into the exact JSON schema consumed by Unidbg `DeviceProfileConfig`
         so `libmetasec_ov.so` JNI/VFS/Syscall mocks match HTTP query/headers 1:1 with zero split-brain drift."""
         first_ms = int(self.apk_first_install_time)
@@ -281,7 +316,7 @@ class DeviceProfile:
         else:
             hw_name = "qcom"
             cpu_hw = "Qualcomm Technologies, Inc SM8650"
-        return {
+        out: dict[str, Any] = {
             "brand": self.device_brand,
             "manufacturer": self.device_manufacturer,
             "model": self.device_model,
@@ -309,12 +344,24 @@ class DeviceProfile:
             "densityDpi": int(self.dpi),
             "firstInstallTimeMs": first_ms,
             "lastUpdateTimeMs": update_ms,
+            "collectMode": compute_metasec_collect_mode(
+                self.region,
+                has_session=has_session,
+                kids_mode=bool(self.new_user_mode),
+            ),
         }
+        if sign_seq > 0:
+            out["signSeq"] = int(sign_seq)
+        return out
 
 
 def upgrade_legacy_profile_dna(profile: DeviceProfile) -> DeviceProfile:
     """Deterministically populate any missing 10-group hardware DNA fields on a legacy `DeviceProfile`
     using `profile.openudid` as the cryptographic PRNG seed so the upgraded fields are 100% immutable."""
+    from dataclasses import replace
+
+    exp_dd = _legacy_density_bucket(profile.dpi)
+    exp_dd_v2 = _density_v2_bucket(profile.dpi)
     if (
         profile.imei
         and profile.sim_serial_iccid
@@ -322,10 +369,11 @@ def upgrade_legacy_profile_dna(profile: DeviceProfile) -> DeviceProfile:
         and profile.hardware_serial
         and profile.build_fingerprint
     ):
+        if profile.display_density != exp_dd or profile.display_density_v2 != exp_dd_v2:
+            return replace(profile, display_density=exp_dd, display_density_v2=exp_dd_v2)
         return profile
     import hashlib
     import random as _random
-    from dataclasses import replace
 
     oem = select_authentic_oem_spec(model=profile.device_model)
     seed_bytes = hashlib.sha256((profile.openudid or "seed").encode("utf-8")).digest()
@@ -334,6 +382,8 @@ def upgrade_legacy_profile_dna(profile: DeviceProfile) -> DeviceProfile:
     oui = rng.choice(oem.ieee_oui_prefixes)
     return replace(
         profile,
+        display_density=exp_dd,
+        display_density_v2=exp_dd_v2,
         device_product=profile.device_product or oem.product,
         device_code=profile.device_code or oem.device,
         soc_board=profile.soc_board or oem.soc_board,
@@ -394,13 +444,17 @@ def generate_realistic_device(
     network_mode: str | None = None,
     carrier_hint: str | None = None,
     age_days: int = 0,
+    *,
+    probe_live: bool = False,
+    now_ms: int | None = None,
 ) -> DeviceProfile:
     """Generate a coherent real-world Android device profile with 10-group OEM Hardware DNA.
 
-    - If `seed` is provided (e.g. account_id or device slot name), all hardware identifiers
-      (`openudid`, `cdid`, `clientudid`, `google_aid`, `imei`, `sim_serial_iccid`, `mac_address`,
-      `hardware_serial`, `apk_first_install_time`) are derived deterministically via SHA-256 PRNG
-      so the exact same physical phone is reproduced every time.
+    - If `seed` is provided (e.g. account_id or device slot name), all Tier-1 silicon hardware
+      identifiers (`openudid`, `cdid`, `clientudid`, `google_aid`, `imei`, `sim_serial_iccid`,
+      `mac_address`, `hardware_serial`) are derived deterministically via SHA-256 PRNG so the exact
+      same physical phone is reproduced every time, while `apk_first_install_time` uses live
+      `now_ms - install_jitter_ms` (fully deterministic when `now_ms` is specified).
     - If `proxy_url` contains an embedded ISO country, mobile carrier (`viettel`, `vinaphone`, `verizon`, ...),
       or mobile radio tag (`4g`, `5g`, `lte`, `mobile`), automatically aligns SIM carrier, MCC/MNC,
       timezone, language, Luhn ICCID, and radio access (`ac`/`ac2`/`access`) with the proxy.
@@ -426,18 +480,33 @@ def generate_realistic_device(
     else:
         oem = select_authentic_oem_spec()
 
-    reg = extract_region_from_proxy_url(proxy_url, default_region=region) if proxy_url else region.upper()
-    lang, tz_name, tz_offset, carrier, mcc_mnc, carrier_v2 = _REGION_LOCALE_MAP.get(
-        reg, _REGION_LOCALE_MAP["US"]
+    reg = (
+        extract_region_from_proxy_url(proxy_url, default_region=region)
+        if proxy_url
+        else (region or "US").strip().upper()
     )
+    if reg == "UK":
+        reg = "GB"
+    if reg in _REGION_LOCALE_MAP:
+        lang, tz_name, tz_offset, carrier, mcc_mnc, carrier_v2 = _REGION_LOCALE_MAP[reg]
+    else:
+        fallback_spec = MobileCarrierProxySynchronizer.match_carrier_spec(reg)
+        reg = fallback_spec.region
+        lang = fallback_spec.language
+        tz_name = fallback_spec.tz_name
+        tz_offset = fallback_spec.tz_offset
+        carrier = fallback_spec.carrier_name
+        mcc_mnc = fallback_spec.mcc_mnc
+        carrier_v2 = fallback_spec.mcc
     access_val = "wifi"
     ac2_val = "wifi5g"
-    if proxy_url or network_mode or carrier_hint:
+    if proxy_url or network_mode or carrier_hint or probe_live:
         net_prof = MobileCarrierProxySynchronizer.resolve_proxy_network_profile(
             proxy_url,
             default_region=reg,
             network_mode=network_mode,
             carrier_hint=carrier_hint,
+            probe_live=probe_live,
         )
         reg = net_prof.region
         lang = net_prof.language
@@ -458,31 +527,30 @@ def generate_realistic_device(
         if openudid != _EMULATOR_ANDROID_ID:
             break
 
+    base_now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     if det_rng is not None:
         clientudid = str(uuid.UUID(int=det_rng.getrandbits(128), version=4))
         cdid = str(uuid.UUID(int=det_rng.getrandbits(128), version=4))
         google_aid = str(uuid.UUID(int=det_rng.getrandbits(128), version=4))
-        # Deterministic realistic install timestamp anchored in recent past
-        anchor_now_ms = 1_728_000_000_000 + det_rng.randint(60_000, 3_600_000)
+        install_jitter_ms = det_rng.randint(60_000, 3_600_000)
         if age_days > 0:
-            first_install_ms = anchor_now_ms - int(age_days * 86_400_000) - det_rng.randint(3_600_000, 43_200_000)
+            first_install_ms = base_now_ms - int(age_days * 86_400_000) - det_rng.randint(3_600_000, 43_200_000)
             update_days_ago = min(age_days, max(1, det_rng.randint(2, min(14, max(2, age_days)))))
-            last_update_ms = anchor_now_ms - int(update_days_ago * 86_400_000)
+            last_update_ms = base_now_ms - int(update_days_ago * 86_400_000)
         else:
-            first_install_ms = anchor_now_ms
-            last_update_ms = anchor_now_ms
+            first_install_ms = base_now_ms - install_jitter_ms
+            last_update_ms = first_install_ms
     else:
         clientudid = str(uuid.uuid4())
         cdid = str(uuid.uuid4())
         google_aid = str(uuid.uuid4())
-        now_ms = int(time.time() * 1000)
         install_delta_ms = secrets.randbelow(3600_000) + 60_000
         if age_days > 0:
-            first_install_ms = now_ms - int(age_days * 86_400_000) - (secrets.randbelow(43_200_000) + 3_600_000)
+            first_install_ms = base_now_ms - int(age_days * 86_400_000) - (secrets.randbelow(43_200_000) + 3_600_000)
             update_days_ago = min(age_days, max(1, 2 + secrets.randbelow(min(12, max(1, age_days)))))
-            last_update_ms = now_ms - int(update_days_ago * 86_400_000) - secrets.randbelow(3_600_000)
+            last_update_ms = base_now_ms - int(update_days_ago * 86_400_000) - secrets.randbelow(3_600_000)
         else:
-            first_install_ms = now_ms - install_delta_ms
+            first_install_ms = base_now_ms - install_delta_ms
             last_update_ms = first_install_ms
 
     user_period_val = 1 if age_days >= 7 else 0
@@ -559,11 +627,16 @@ class TikTokDeviceRegistrar:
         use_unidbg: bool = True,
         sign_server: str | None = None,
         fallback_python: bool = True,
+        *,
+        sign_seq_provider: Callable[[], int] | None = None,
+        sec_device_token_provider: Callable[[], str] | None = None,
     ) -> None:
         self.log_host = log_host.rstrip("/") if log_host else None
         self.use_unidbg = use_unidbg
         self.sign_server = sign_server
         self.fallback_python = fallback_python
+        self.sign_seq_provider = sign_seq_provider
+        self.sec_device_token_provider = sec_device_token_provider
         self.client = client or TikTokClient(
             use_unidbg=use_unidbg,
             sign_server=sign_server,
@@ -594,7 +667,9 @@ class TikTokDeviceRegistrar:
         scale = profile.dpi / 160.0
         w_dp = round(profile.width_px / scale)
         h_dp = round(profile.height_px / scale)
-        inches = math.hypot(profile.width_px / profile.dpi, profile.height_px / profile.dpi)
+        xdpi, ydpi = resolve_physical_screen_metrics(profile)
+        phys_inches = math.hypot(profile.width_px / xdpi, profile.height_px / ydpi)
+        logical_inches_v2 = math.hypot(profile.width_px / profile.dpi, profile.height_px / profile.dpi)
 
         custom_bundle: dict[str, Any] = {
             "is_foldable": profile.is_foldable,
@@ -603,12 +678,12 @@ class TikTokDeviceRegistrar:
             "user_period": profile.user_period,
             "is_kids_mode": 0,
             "user_mode": -1,
-            "screen_inches": inches,
+            "screen_inches": phys_inches,
             "dark_mode_setting_value": 1,
             "apk_last_update_time": profile.effective_apk_last_update_time,
             "filter_warn": 0,
             "web_ua": profile.web_ua,
-            "screen_inches_v2": inches,
+            "screen_inches_v2": logical_inches_v2,
             "screen_width_dp": w_dp,
         }
 
@@ -676,7 +751,7 @@ class TikTokDeviceRegistrar:
             header.update(
                 {
                     "display_density_v2": profile.display_density_v2,
-                    "resolution_v2": profile.resolution_hxw,
+                    "resolution_v2": profile.resolution_v2_hxw,
                     "ab_version": "36.5.4",
                     "app_name": "musical_ly",
                     "tweaked_channel": "googleplay",
@@ -711,6 +786,30 @@ class TikTokDeviceRegistrar:
             "header": header,
             "_gen_time": ts_ms,
         }
+
+    def build_applog_payload_dict(
+        self,
+        profile: DeviceProfile,
+        *,
+        device_id: str = "",
+        install_id: str = "",
+        events_v3: list[dict[str, Any]] | None = None,
+        now_ms: int | None = None,
+        has_session: bool = False,
+        user_unique_id: str = "",
+        ab_sdk_version: str = "",
+    ) -> dict[str, Any]:
+        return build_applog_payload(
+            profile,
+            aid=self.client.aid,
+            device_id=device_id,
+            install_id=install_id,
+            events_v3=events_v3,
+            now_ms=now_ms,
+            has_session=has_session,
+            user_unique_id=user_unique_id,
+            ab_sdk_version=ab_sdk_version,
+        )
 
     def _build_query_params(
         self,
@@ -889,7 +988,16 @@ class TikTokDeviceRegistrar:
         stub = compute_x_ss_stub(body_bytes)
         url = self.client.build_url(f"{self._host_for(profile)}/service/2/device_register/", params)
         ua = self._format_ua(profile)
-        unidbg_prof = profile.to_unidbg_device_profile(device_id=device_id, install_id=install_id)
+        cur_seq = int(self.sign_seq_provider()) if self.sign_seq_provider is not None else 1
+        sec_tok = (self.sec_device_token_provider() or "").strip() if self.sec_device_token_provider is not None else ""
+        unidbg_prof = profile.to_unidbg_device_profile(
+            device_id=device_id,
+            install_id=install_id,
+            has_session=False,
+            sign_seq=max(1, cur_seq),
+        )
+        if sec_tok:
+            unidbg_prof["secDeviceToken"] = sec_tok
         sig_headers = sign_request(
             url,
             stub=stub,
@@ -903,6 +1011,7 @@ class TikTokDeviceRegistrar:
             data=sign_data,
             user_agent=ua,
             device_profile=unidbg_prof,
+            sec_device_token=sec_tok,
         )
         net_hdrs = format_cronet_network_headers(rtt_ms=38, access=profile.access or "wifi")
         # Verified in C106650drh.java:65 & X/DD6.java:151-156:
@@ -919,6 +1028,7 @@ class TikTokDeviceRegistrar:
             "user-agent": ua,
             "x-metasec-event-source": "native",
             "x-metasec-pns-event-id": str(uuid.uuid4()),
+            "x-ss-dp": str(self.client.aid),
             "x-ss-req-ticket": anchor.rticket_str,
             "x-ss-stub": stub,
             "x-tt-dm-status": "login=0;ct=0;rt=7",
@@ -926,6 +1036,7 @@ class TikTokDeviceRegistrar:
             "x-tt-request-tag": f"t=0;n={req_tag_n}",
             "x-tt-store-region": profile.region.lower(),
             "x-tt-store-region-src": "did",
+            "x-tt-trace-id": generate_tiktok_trace_id(device_id=device_id, aid=self.client.aid),
             "x-vc-bdturing-sdk-version": "2.3.8.i18n",
             **net_hdrs,
             **sig_headers,
@@ -999,44 +1110,122 @@ class TikTokDeviceRegistrar:
             raw_response=data,
         )
 
-    def activate_device(self, profile: DeviceProfile, device_id: str, install_id: str) -> dict[str, Any]:
-        """Step 2 (C106810duH.java:11): GET /service/2/app_alert_check/ to activate device."""
-        anchor = TemporalAnchor.now()
-        now_s = anchor.epoch_sec
-        now_ms = anchor.epoch_ms
-        params = self._build_query_params(
-            profile, now_s, now_ms, req_id=str(uuid.uuid4()), device_id=device_id, iid=install_id
+    def build_activate_device_url(
+        self,
+        profile: DeviceProfile,
+        device_id: str,
+        install_id: str,
+        *,
+        now_s: int,
+        now_ms: int,
+        req_id: str | None = None,
+        host: str | None = None,
+    ) -> str:
+        import urllib.parse
+
+        rid = req_id or str(uuid.uuid4())
+        base_host = (host or self._host_for(profile)).rstrip("/")
+        common_params = self._build_query_params(
+            profile, now_s, now_ms, req_id=rid, device_id=device_id, iid=install_id
         )
-        url = self.client.build_url(f"{self._host_for(profile)}/service/2/app_alert_check/", params)
-        ua = self._format_ua(profile)
-        sig_headers = sign_request(
-            url,
-            device_id=device_id,
-            iid=install_id,
-            aid=self.client.aid,
-            khronos=now_s,
-            use_unidbg=self.use_unidbg,
-            sign_server=self.sign_server,
-            fallback_python=self.fallback_python,
-            user_agent=ua,
-            device_profile=profile.to_unidbg_device_profile(device_id=device_id, install_id=install_id),
+        first_inst_ms = int(profile.apk_first_install_time)
+        if 0 < first_inst_ms < 10_000_000_000:
+            first_inst_ms *= 1000
+        boot_ms = max(1_700_000_000_000, first_inst_ms - 152_176_849)
+        inner_params = [
+            *common_params,
+            ("google_aid", profile.google_aid),
+            ("gaid_limited", str(profile.gaid_limited)),
+            ("timezone", f"{profile.tz_offset / 3600.0:.1f}"),
+            ("carrier", profile.carrier),
+            ("sim_region", (profile.sim_region or profile.region).lower()),
+            ("custom_bt", str(boot_ms)),
+        ]
+        raw_url = self.client.build_url(f"{base_host}/service/2/app_alert_check/", inner_params)
+        packed_url = encode_dd6_tt_info_url(
+            raw_url,
+            use_gzip=False,
+            encrypt=False,
+            android_b64_wrap=True,
         )
-        headers = {
+        parsed = urllib.parse.urlsplit(packed_url)
+        outer_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        existing_keys = {k for k, _ in outer_pairs}
+        for k, v in common_params:
+            if k != "req_id" and k not in existing_keys and v:
+                outer_pairs.append((k, v))
+                existing_keys.add(k)
+        return self.client.build_url(f"{base_host}/service/2/app_alert_check/", outer_pairs)
+
+    def _build_activate_headers(
+        self,
+        profile: DeviceProfile,
+        *,
+        device_id: str,
+        install_id: str,
+        ua: str,
+        rticket_str: str,
+        sig_headers: dict[str, str],
+    ) -> dict[str, str]:
+        req_tag_n = 0 if (device_id and install_id) else 1
+        raw_headers = {
             "accept": "application/json",
             "accept-encoding": "gzip",
-            "x-ss-req-ticket": anchor.rticket_str,
-            "user-agent": self._format_ua(profile),
+            "passport-sdk-version": "6030790",
+            "rpc-persist-pyxis-policy-v-tnc": "1",
+            "sdk-version": "2",
+            "user-agent": ua,
+            "x-metasec-event-source": "native",
+            "x-metasec-pns-event-id": str(uuid.uuid4()),
+            "x-ss-dp": str(self.client.aid),
+            "x-ss-req-ticket": rticket_str,
+            "x-tt-dm-status": "login=0;ct=0;rt=7",
+            "x-tt-pba-enable": "1",
+            "x-tt-request-tag": f"t=0;n={req_tag_n}",
+            "x-tt-store-region": profile.region.lower(),
+            "x-tt-store-region-src": "did",
+            "x-tt-trace-id": generate_tiktok_trace_id(device_id=device_id, aid=self.client.aid),
+            "x-vc-bdturing-sdk-version": "2.3.8.i18n",
             **format_cronet_network_headers(rtt_ms=36, access=profile.access or "wifi"),
             **sig_headers,
         }
-        resp = self.client.execute(
-            {
-                "method": "GET",
-                "url": url,
-                "headers": serialize_canonical_headers(headers),
-                "body": b"",
-            }
+        return serialize_canonical_headers(raw_headers)
+
+    def prepare_activate_request(
+        self,
+        profile: DeviceProfile,
+        device_id: str,
+        install_id: str,
+        *,
+        host: str | None = None,
+        anchor: TemporalAnchor | None = None,
+    ) -> dict[str, Any]:
+        act_anchor = anchor if anchor is not None else TemporalAnchor.now()
+        now_s, now_ms = act_anchor.epoch_sec, act_anchor.epoch_ms
+        url = self.build_activate_device_url(profile, device_id, install_id, now_s=now_s, now_ms=now_ms, host=host)
+        ua = self._format_ua(profile)
+        cur_seq = int(self.sign_seq_provider()) if self.sign_seq_provider is not None else 2
+        sec_tok = (self.sec_device_token_provider() or "").strip() if self.sec_device_token_provider is not None else ""
+        act_prof = profile.to_unidbg_device_profile(
+            device_id=device_id, install_id=install_id, has_session=False, sign_seq=max(1, cur_seq)
         )
+        if sec_tok:
+            act_prof["secDeviceToken"] = sec_tok
+        sig_headers = sign_request(
+            url, device_id=device_id, iid=install_id, aid=self.client.aid, khronos=now_s,
+            use_unidbg=self.use_unidbg, sign_server=self.sign_server, fallback_python=self.fallback_python,
+            user_agent=ua, device_profile=act_prof, sec_device_token=sec_tok,
+        )
+        hdrs = self._build_activate_headers(
+            profile, device_id=device_id, install_id=install_id,
+            ua=ua, rticket_str=act_anchor.rticket_str, sig_headers=sig_headers,
+        )
+        return {"method": "GET", "url": url, "headers": hdrs, "body": b""}
+
+    def activate_device(self, profile: DeviceProfile, device_id: str, install_id: str) -> dict[str, Any]:
+        """Step 2 (C106810duH.java:11): GET /service/2/app_alert_check/ to activate device."""
+        req = self.prepare_activate_request(profile, device_id, install_id)
+        resp = self.client.execute(req)
         return resp.json_data if resp.json_data is not None else {"status_code": resp.status_code, "raw": resp.body.decode("utf-8", errors="replace")}
 
     def register_device(

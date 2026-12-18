@@ -574,7 +574,11 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         } catch (Throwable ignored) {
         }
         try {
-            this.callNative(OP_SET_COLLECT_MODE, DEFAULT_COLLECT_MODE, handle, null, null);
+            int effCollectMode = (this.activeProfile != null
+                    && DeviceProfileConfig.isValidCollectMode(this.activeProfile.collectMode))
+                            ? this.activeProfile.collectMode
+                            : DEFAULT_COLLECT_MODE;
+            this.callNative(OP_SET_COLLECT_MODE, effCollectMode, handle, null, null);
         } catch (Throwable ignored) {
         }
         try {

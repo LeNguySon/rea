@@ -6,6 +6,7 @@ import contextlib
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import sys
@@ -34,6 +35,29 @@ def _resolve_default_db_path() -> Path:
 
 
 DEFAULT_DB_PATH = _resolve_default_db_path()
+
+
+_SYNTHETIC_DTOK_RE = re.compile(r"^dtok_(?:\d{15,22}|[0-9a-fA-F]{16})$")
+
+
+def sanitize_real_device_token(
+    raw_token: str | None,
+    *,
+    device_id: str = "",
+    openudid: str = "",
+) -> str:
+    tok = str(raw_token or "").strip()
+    if not tok or len(tok) > 1024:
+        return ""
+    if not all(0x20 <= ord(c) <= 0x7E for c in tok):
+        return ""
+    if device_id and tok == f"dtok_{device_id}":
+        return ""
+    if openudid and tok == f"dtok_{openudid}":
+        return ""
+    if _SYNTHETIC_DTOK_RE.fullmatch(tok):
+        return ""
+    return tok
 
 
 def _dataclass_kwargs(cls: type, data: dict[str, Any]) -> dict[str, Any]:
@@ -225,6 +249,13 @@ class DeviceStore:
         eff_first_install_ms = int(first_install_ms) if int(first_install_ms or 0) > 0 else (raw_prof_install if raw_prof_install > 0 else int(now * 1000))
         raw_sec_tok = str(sec_device_token or "").strip()
         eff_sec_tok = raw_sec_tok if (len(raw_sec_tok) <= 512 and all(0x20 <= ord(c) <= 0x7E for c in raw_sec_tok)) else ""
+        eff_device_tok = sanitize_real_device_token(
+            result.device_token,
+            device_id=result.device_id,
+            openudid=upgraded_profile.openudid,
+        )
+        if eff_device_tok != result.device_token:
+            result = replace(result, device_token=eff_device_tok)
         eff_sign_seq = max(0, int(sign_seq or 0))
         with self._conn() as conn:
             if strict_immutability:
@@ -341,6 +372,18 @@ class DeviceStore:
             if 0 < prof_install < 10_000_000_000:
                 prof_install *= 1000
             raw_first_ms = prof_install if prof_install > 0 else int(float(row["created_at"]) * 1000)
+        if "device_token" in r_dict:
+            r_dict["device_token"] = sanitize_real_device_token(
+                str(r_dict.get("device_token") or ""),
+                device_id=str(r_dict.get("device_id") or ""),
+                openudid=prof.openudid,
+            )
+        raw_sec_tok = str((row["sec_device_token"] if "sec_device_token" in row_keys else "") or "").strip()
+        clean_sec_tok = (
+            raw_sec_tok
+            if (0 < len(raw_sec_tok) <= 512 and all(0x20 <= ord(c) <= 0x7E for c in raw_sec_tok))
+            else ""
+        )
         persisted_raw = {
             "profile": prof,
             "registration": DeviceRegistrationResult(**_dataclass_kwargs(DeviceRegistrationResult, r_dict)),
@@ -361,7 +404,11 @@ class DeviceStore:
             "first_feed_at": float((row["first_feed_at"] if "first_feed_at" in row_keys else 0) or 0),
             "risk_flags": json.loads((row["risk_flags_json"] if "risk_flags_json" in row_keys else "[]") or "[]"),
             "ecdsa_private_key_hex": ecdsa_hex,
-            "device_token": (row["device_token"] if "device_token" in row_keys else "") or "",
+            "device_token": sanitize_real_device_token(
+                (row["device_token"] if "device_token" in row_keys else "") or "",
+                device_id=str(r_dict.get("device_id") or ""),
+                openudid=prof.openudid,
+            ),
             "klink_egdi": (row["klink_egdi"] if "klink_egdi" in row_keys else "") or "",
             "x_tt_token": (row["x_tt_token"] if "x_tt_token" in row_keys else "") or "",
             "store_idc": (row["store_idc"] if "store_idc" in row_keys else "") or "",
@@ -379,7 +426,7 @@ class DeviceStore:
             "user_period": int((row["user_period"] if "user_period" in row_keys else prof.user_period) or prof.user_period),
             "last_seen_aweme_id": (row["last_seen_aweme_id"] if "last_seen_aweme_id" in row_keys else "") or "",
             "ts_sign": (row["ts_sign"] if "ts_sign" in row_keys else "") or "",
-            "sec_device_token": (row["sec_device_token"] if "sec_device_token" in row_keys else "") or "",
+            "sec_device_token": clean_sec_tok,
             "sign_seq": int((row["sign_seq"] if "sign_seq" in row_keys else 0) or 0),
             "first_install_ms": raw_first_ms,
         }
@@ -540,9 +587,14 @@ class DeviceStore:
         """Persist collected post-registration security tokens, IDC routing tags, ECDSA key seed, and hardware alignment."""
         sets: list[str] = ["last_used_at = ?"]
         params: list[Any] = [time.time()]
+        clean_dtok = (
+            sanitize_real_device_token(device_token, device_id=device_id)
+            if device_token is not None
+            else None
+        )
         mapping: dict[str, Any] = {
             "ecdsa_private_key_hex": ecdsa_private_key_hex,
-            "device_token": device_token,
+            "device_token": clean_dtok,
             "klink_egdi": klink_egdi,
             "x_tt_token": x_tt_token,
             "store_idc": store_idc,
@@ -566,7 +618,7 @@ class DeviceStore:
             ),
         }
         for col, val in mapping.items():
-            if col == "ts_sign" and val is not None:
+            if col in ("ts_sign", "device_token") and val is not None:
                 sets.append(f"{col} = ?")
                 params.append(val)
             elif val is not None and val != "":

@@ -131,20 +131,22 @@ _PROXY_HOST_COUNTRY_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _SUPPORTED_PROXY_COUNTRIES: Final[frozenset[str]] = frozenset({
-    "US", "VN", "GB", "BR", "MX", "SG", "TH", "ID", "PH", "MY", "DE", "FR", "JP", "KR",
-    "CA", "AU", "IN", "PK", "BD", "SA", "EG", "NG", "RU", "TR", "TW",
+    "US", "VN", "GB", "UK", "BR", "MX", "SG", "TH", "ID", "PH", "MY", "DE", "FR", "JP", "KR",
+    "ES", "IT", "NL", "PL", "CA", "AU", "TW", "HK", "IN", "PK", "BD", "TR", "AE", "SA", "QA",
+    "KW", "IL", "EG", "ZA", "NG", "MA", "KE", "AR", "CO", "CL", "PE", "EC", "RO", "CZ", "HU",
+    "SE", "NO", "DK", "FI", "CH", "AT", "BE", "IE", "PT", "GR", "BG", "HR", "SK", "UA", "KZ",
+    "NZ", "LT", "LV", "EE", "RS", "RU", "KH", "LA", "MM", "NP", "LK", "UZ",
 })
 
 
-def extract_region_from_proxy_url(proxy_url: str | None, default_region: str = "US") -> str:
-    """Extract ISO-3166-1 alpha-2 country code from proxy URL query/credentials/hostname (`TikTokCarrierResolver`).
+def _normalize_proxy_country_code(code: str) -> str:
+    up = code.strip().upper()
+    return "GB" if up == "UK" else up
 
-    Examples:
-      - `socks5://user-country-vn:pass@gate.provider.com:1080` -> `"VN"`
-      - `http://1.2.3.4:8080?region=sg` -> `"SG"`
-      - `socks5h://br.residential.proxy.io:9000` -> `"BR"`
-    """
-    fallback = (default_region or "US").strip().upper()
+
+def extract_region_from_proxy_url(proxy_url: str | None, default_region: str = "US") -> str:
+    """Extract ISO-3166-1 alpha-2 country code from proxy URL query/credentials/hostname (`TikTokCarrierResolver`)."""
+    fallback = _normalize_proxy_country_code(default_region or "US") if default_region else "US"
     if not proxy_url:
         return fallback
     parsed = urllib.parse.urlparse(proxy_url.strip())
@@ -153,15 +155,15 @@ def extract_region_from_proxy_url(proxy_url: str | None, default_region: str = "
         if k in qs and qs[k]:
             cand = qs[k][0].strip().upper()
             if cand in _SUPPORTED_PROXY_COUNTRIES:
-                return cand
+                return _normalize_proxy_country_code(cand)
     auth_blob = f"{parsed.username or ''} {parsed.password or ''}"
     m_auth = _PROXY_COUNTRY_TAG_RE.search(auth_blob)
     if m_auth and m_auth.group(1).upper() in _SUPPORTED_PROXY_COUNTRIES:
-        return m_auth.group(1).upper()
+        return _normalize_proxy_country_code(m_auth.group(1))
     host = parsed.hostname or ""
     m_host = _PROXY_HOST_COUNTRY_RE.search(host)
     if m_host and m_host.group(1).upper() in _SUPPORTED_PROXY_COUNTRIES:
-        return m_host.group(1).upper()
+        return _normalize_proxy_country_code(m_host.group(1))
     return fallback
 
 
@@ -1752,10 +1754,13 @@ class TTNetInterceptorPipeline:
         sig_headers = signer_fn(url, stub, cookie_hdr, now_s)
         guard_headers: dict[str, str] = {}
         if ticket_guard is not None:
-            if device_token:
+            from .device_store import sanitize_real_device_token
+
+            clean_dtok = sanitize_real_device_token(device_token)
+            if clean_dtok:
                 guard_headers.update(
                     ticket_guard.build_device_guard_headers(
-                        device_token=device_token,
+                        device_token=clean_dtok,
                         request_path=norm_path,
                         timestamp_sec=now_s,
                     )

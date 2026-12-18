@@ -28,27 +28,27 @@ class CoherenceRule(NamedTuple):
 # Region consistency table
 # Format: region -> (expected_lang, tz_name_prefix, mcc_prefixes, carrier_substrings)
 # ---------------------------------------------------------------------------
-_REGION_RULES: dict[str, tuple[str, str, tuple[str, ...], tuple[str, ...]]] = {
-    "US": ("en", "America/", ("310", "311", "312", "313", "314", "316"), ("T-Mobile", "AT&T", "Verizon", "Cricket", "Boost", "Metro")),
-    "VN": ("vi", "Asia/Ho_Chi_Minh", ("452",), ("Viettel", "Vinaphone", "Mobifone", "Vietnamobile", "Gmobile")),
-    "GB": ("en", "Europe/London", ("234", "235"), ("EE", "O2", "Vodafone", "Three", "BT")),
-    "BR": ("pt", "America/Sao_Paulo", ("724", "725"), ("Claro", "Oi", "TIM", "Vivo", "Nextel")),
-    "MX": ("es", "America/Mexico_City", ("334",), ("Telcel", "AT&T Mexico", "Movistar", "Unefon")),
-    "IN": ("hi", "Asia/Kolkata", ("404", "405"), ("Jio", "Airtel", "BSNL", "Vi", "Vodafone India")),
-    "ID": ("id", "Asia/Jakarta", ("510", "511"),("Telkomsel", "Indosat", "XL", "Smartfren", "Tri")),
-    "TH": ("th", "Asia/Bangkok", ("520",), ("AIS", "DTAC", "True Move", "DTAC TriNet")),
-    "PH": ("en", "Asia/Manila", ("515",), ("Smart", "Globe", "Sun", "DITO")),
-    "JP": ("ja", "Asia/Tokyo", ("440", "441"), ("NTT", "SoftBank", "au", "Rakuten")),
-    "KR": ("ko", "Asia/Seoul", ("450",), ("SKT", "KT", "LG U+")),
-    "DE": ("de", "Europe/Berlin", ("262",), ("Deutsche Telekom", "Vodafone DE", "O2 DE", "E-Plus")),
-    "FR": ("fr", "Europe/Paris", ("208",), ("Orange", "SFR", "Free Mobile", "Bouygues")),
-    "SA": ("ar", "Asia/Riyadh", ("420",), ("STC", "Mobily", "Zain")),
-    "EG": ("ar", "Africa/Cairo", ("602",), ("Mobinil", "Etisalat EG", "Vodafone EG")),
-    "NG": ("en", "Africa/Lagos", ("621",), ("MTN NG", "Airtel NG", "Glo", "9mobile")),
-    "RU": ("ru", "Europe/Moscow", ("250",), ("MTS", "Beeline", "MegaFon", "Tele2 RU")),
-    "TR": ("tr", "Europe/Istanbul", ("286",), ("Turkcell", "Vodafone TR", "Turk Telekomunikasyon")),
-    "PK": ("ur", "Asia/Karachi", ("410", "411"),("Jazz", "Telenor PK", "Zong", "Ufone")),
-    "BD": ("bn", "Asia/Dhaka", ("470",), ("Grameenphone", "Banglalink", "Robi", "Airtel BD")),
+_REGION_RULES: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    "US": (("en",), ("America/", "Pacific/Honolulu", "Pacific/Guam"), ("310", "311", "312", "313", "314", "316"), ("T-Mobile", "AT&T", "Verizon", "Cricket", "Boost", "Metro")),
+    "VN": (("vi",), ("Asia/Ho_Chi_Minh", "Asia/Saigon"), ("452",), ("Viettel", "Vinaphone", "Mobifone", "Vietnamobile", "Gmobile")),
+    "GB": (("en",), ("Europe/London",), ("234", "235"), ("EE", "O2", "Vodafone", "Three", "BT")),
+    "BR": (("pt",), ("America/",), ("724", "725"), ("Claro", "Oi", "TIM", "Vivo", "Nextel")),
+    "MX": (("es",), ("America/",), ("334",), ("Telcel", "AT&T", "Movistar", "Unefon")),
+    "IN": (("hi", "en"), ("Asia/Kolkata", "Asia/Calcutta"), ("404", "405"), ("Jio", "Airtel", "BSNL", "Vi", "Vodafone")),
+    "ID": (("id",), ("Asia/",), ("510", "511"), ("Telkomsel", "Indosat", "XL", "Smartfren", "Tri")),
+    "TH": (("th",), ("Asia/Bangkok",), ("520",), ("AIS", "DTAC", "True", "DTAC TriNet")),
+    "PH": (("en", "tl"), ("Asia/Manila",), ("515",), ("Smart", "Globe", "Sun", "DITO")),
+    "JP": (("ja",), ("Asia/Tokyo",), ("440", "441"), ("NTT", "Docomo", "SoftBank", "au", "Rakuten")),
+    "KR": (("ko",), ("Asia/Seoul",), ("450",), ("SK", "KT", "LG")),
+    "DE": (("de",), ("Europe/Berlin",), ("262",), ("Telekom", "Vodafone", "O2", "E-Plus")),
+    "FR": (("fr",), ("Europe/Paris",), ("208",), ("Orange", "SFR", "Free", "Bouygues")),
+    "SA": (("ar",), ("Asia/Riyadh",), ("420",), ("STC", "Mobily", "Zain")),
+    "EG": (("ar",), ("Africa/Cairo",), ("602",), ("Mobinil", "Orange", "Etisalat", "Vodafone")),
+    "NG": (("en",), ("Africa/Lagos",), ("621",), ("MTN", "Airtel", "Glo", "9mobile")),
+    "RU": (("ru",), ("Europe/", "Asia/"), ("250",), ("MTS", "Beeline", "MegaFon", "Tele2")),
+    "TR": (("tr",), ("Europe/Istanbul",), ("286",), ("Turkcell", "Vodafone", "Turk Telekom")),
+    "PK": (("ur", "en"), ("Asia/Karachi",), ("410", "411"), ("Jazz", "Telenor", "Zong", "Ufone")),
+    "BD": (("bn", "en"), ("Asia/Dhaka",), ("470",), ("Grameenphone", "Banglalink", "Robi", "Airtel")),
 }
 
 # os_api → android version string
@@ -110,20 +110,18 @@ class DeviceCoherenceValidator:
         if rule is None:
             return  # Unknown region — skip (don't block uncommon regions)
 
-        expected_lang, tz_prefix, mcc_prefixes, carrier_substrings = rule
+        expected_langs, tz_prefixes, mcc_prefixes, carrier_substrings = rule
 
-        # Language check
-        if profile.language != expected_lang:
+        if profile.language not in expected_langs:
             out.append(CoherenceViolation(
                 rule="region_language", field="language",
-                actual=profile.language, expected=expected_lang, severity="ERROR",
+                actual=profile.language, expected="/".join(expected_langs), severity="ERROR",
             ))
 
-        # Timezone prefix check
-        if not profile.tz_name.startswith(tz_prefix):
+        if not any(profile.tz_name.startswith(p) for p in tz_prefixes):
             out.append(CoherenceViolation(
                 rule="region_timezone", field="tz_name",
-                actual=profile.tz_name, expected=f"starts with {tz_prefix!r}", severity="ERROR",
+                actual=profile.tz_name, expected=f"starts with one of {tz_prefixes!r}", severity="ERROR",
             ))
 
         # MCC prefix check (carrier_region_v2 is 3-digit MCC)

@@ -51,7 +51,7 @@ class TestPacketPackagingMuMuParity(unittest.TestCase):
         self.assertIn("5d3a57922d5da57e49f3625d79d0d4669632612f6582c496d8487843468bbb85fcbe5f71fde92348b08d9efdd9971c3040dcbab55c2b2843", src)
         self.assertIn("ms_settings_android", src)
         self.assertNotIn(",0,-1,5,[],[]]", src)
-        self.assertIn("\\\"0\\\",\\\"1\\\",\\\"5\\\"", src)
+        self.assertRegex(src, r'"0",\s*"1",\s*"5"')
         self.assertNotIn("callNative(OP_SET_CHANNEL, 0, handle, channel", src)
         self.assertNotIn("callNative(0x2000009, 0, handle", src)
         self.assertIn("-0-1-", src)
