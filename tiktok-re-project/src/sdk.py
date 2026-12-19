@@ -1213,7 +1213,7 @@ class TikTokSDK:
         if not val:
             return False
         cmd_part = val.split("@", 1)[0].strip()
-        if cmd_part == "10000":
+        if not cmd_part or cmd_part == "10000":
             return False
         return True
 
@@ -2483,6 +2483,8 @@ class TikTokSDK:
         low_hdrs = {str(k).lower(): str(v) for k, v in (resp.headers or {}).items()}
         if low_hdrs.get("x-tt-passport-ztis", "").strip() == "2":
             return False
+        if low_hdrs.get("tt_orcas_res", "").strip() == "1":
+            return False
         if resp.status_code == 405:
             return True
         return resp.status_code == 200 and (not resp.body or not isinstance(resp.json_data, dict))
@@ -3668,6 +3670,7 @@ class TikTokSDK:
             not is_non_idempotent
             and retry_attempt < 2
             and not (host is None and self._is_actionable_idc_switch(low_resp_hdrs.get("tt-idc-switch")))
+            and not (spec.requires_auth and low_resp_hdrs.get("tt_orcas_res", "").strip() == "1")
             and low_resp_hdrs.get("x-tt-passport-ztis", "").strip() != "2"
             and not self.challenge_suite.inspect_response(resp).is_challenge
             and resp.status_code == 200
@@ -3701,13 +3704,16 @@ class TikTokSDK:
         if (
             host is None
             and not is_non_idempotent
+            and not self.challenge_suite.inspect_response(resp).is_challenge
+            and str(low_resp_hdrs.get("x-tt-passport-ztis") or "").strip() != "2"
+            and not (spec.requires_auth and str(low_resp_hdrs.get("tt_orcas_res") or "").strip() == "1")
             and (
                 resp.status_code in (502, 503, 504)
                 or (spec.host_type == "search" and resp.status_code == 403)
                 or (
                     resp.status_code == 200
                     and not resp.body
-                    and bool(str(low_resp_hdrs.get("tt-idc-switch") or "").strip())
+                    and self._is_actionable_idc_switch(low_resp_hdrs.get("tt-idc-switch"))
                 )
             )
         ):

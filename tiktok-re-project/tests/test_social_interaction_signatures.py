@@ -617,6 +617,44 @@ class TestSocialInteractionSignatures(unittest.TestCase):
         self.assertTrue(out.get("requires_browser_session_fallback"))
         self.assertNotEqual(out.get("error_message"), "status_code=200")
         self.assertIn("phản hồi rỗng", out.get("error_message", ""))
+        err_msg = out.get("error_message", "")
+        self.assertIn("Tự động (Ưu tiên API Điện Thoại)", err_msg)
+        self.assertIn("Qua Trình Duyệt Hồ Sơ", err_msg)
+        err_low = err_msg.lower()
+        for forbidden in ("orbita", "dom", "cdp", "orcas", "1459", "ticket_guard", "zti", "unidbg"):
+            self.assertNotIn(forbidden, err_low)
+
+    def test_cli_non_video_like_empty_200_keeps_generic_message_without_browser_fallback(self) -> None:
+        sdk = self._make_sdk()
+        sdk.client.execute = lambda req: ApiResponse(
+            status_code=200,
+            headers={"content-length": "0", "tt-ticket-guard-result": "0", "tt_orcas_res": "1"},
+            body=b"",
+            json_data=None,
+            url=str(req["url"]),
+        )
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="cmd", required=True)
+        register_legacy_cli_subparsers(sub)
+        for cli_args in (
+            ["tiktok-interact", "like", "--aweme-id", "7400000000000000001", "--cid", "7400000000000000002", "--no-precondition", "--json"],
+            ["tiktok-interact", "follow", "--user-id", "7400000000000000003", "--sec-user-id", "MS4wLjABAAAA_test", "--json"],
+        ):
+            args = parser.parse_args(cli_args)
+            buf = io.StringIO()
+            with (
+                patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk),
+                patch.dict(os.environ, {"TIKTOK_CLOUD_SIGNER_URL": ""}, clear=False),
+                redirect_stdout(buf),
+            ):
+                rc = dispatch_legacy_cli_command(args)
+
+            self.assertEqual(rc, 1)
+            out = json.loads(buf.getvalue())
+            self.assertFalse(out["success"])
+            self.assertTrue(out.get("empty_response"))
+            self.assertFalse(out.get("requires_browser_session_fallback", False))
+            self.assertIn("kiểm tra lại vùng proxy", out.get("error_message", ""))
 
     def test_harvest_security_keys_extracts_ts_sign_ree_and_server_data_v1(self) -> None:
         sdk = self._make_sdk()
@@ -742,6 +780,168 @@ class TestSocialInteractionSignatures(unittest.TestCase):
         self.assertEqual((vd_resp.json_data or {}).get("status_code"), 0)
         self.assertEqual(len(seen_requests), 2)
         self.assertTrue(str(seen_requests[1]["url"]).startswith(HOST_AMER_USEAST2A))
+
+    def test_like_video_tt_orcas_res_1_skips_redundant_retries_and_post_fallback(self) -> None:
+        sdk = self._make_sdk()
+        sdk._store_idc = "useast2b"
+        seen_calls: list[dict[str, object]] = []
+
+        def _fake_orcas_exec(req: dict[str, object]) -> ApiResponse:
+            seen_calls.append(req)
+            return ApiResponse(
+                status_code=200,
+                headers={
+                    "content-length": "0",
+                    "tt_orcas_res": "1",
+                    "tt-ticket-guard-result": "0",
+                    "tt-idc-switch": "10000@20261218033907",
+                },
+                body=b"",
+                json_data=None,
+                url=str(req["url"]),
+            )
+
+        sdk.client.execute = _fake_orcas_exec
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_SIGNER_URL": ""}, clear=False):
+            resp = sdk.like_video("7720183741099920641")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(seen_calls), 1)
+
+    def test_call_catalog_empty_200_non_actionable_idc_switch_does_not_fallback_cluster(self) -> None:
+        from src.api_catalog import HOST_AMER_USEAST2A, HOST_EU_CLOVER_NO1A
+
+        sdk = self._make_sdk()
+        sdk._store_country = "de"
+        sdk._store_idc = "useast2b"
+        seen_urls: list[str] = []
+
+        def _fake_benign_switch(req: dict[str, object]) -> ApiResponse:
+            seen_urls.append(str(req["url"]))
+            return ApiResponse(
+                status_code=200,
+                headers={"content-length": "0", "tt-idc-switch": "10000@20261218033907"},
+                body=b"",
+                json_data=None,
+                url=str(req["url"]),
+            )
+
+        sdk.client.execute = _fake_benign_switch
+        with (
+            patch.dict(os.environ, {"TIKTOK_CLOUD_SIGNER_URL": ""}, clear=False),
+            patch("src.sdk.time.sleep"),
+        ):
+            sdk.call_catalog("dex_like_video_get", params={"aweme_id": "7720183741099920641"})
+        self.assertTrue(all(u.startswith(HOST_AMER_USEAST2A) for u in seen_urls))
+        self.assertFalse(any(u.startswith(HOST_EU_CLOVER_NO1A) for u in seen_urls))
+
+        actionable_urls: list[str] = []
+
+        def _fake_actionable_switch(req: dict[str, object]) -> ApiResponse:
+            u = str(req["url"])
+            actionable_urls.append(u)
+            if u.startswith(HOST_AMER_USEAST2A):
+                return ApiResponse(
+                    status_code=200,
+                    headers={"content-length": "0", "tt-idc-switch": "20001@20261218033907"},
+                    body=b"",
+                    json_data=None,
+                    url=u,
+                )
+            return ApiResponse(
+                status_code=200,
+                headers={},
+                body=b'{"status_code":0}',
+                json_data={"status_code": 0},
+                url=u,
+            )
+
+        sdk.client.execute = _fake_actionable_switch
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_SIGNER_URL": ""}, clear=False):
+            resp = sdk.call_catalog("dex_like_video_get", params={"aweme_id": "7720183741099920641"})
+        self.assertEqual((resp.json_data or {}).get("status_code"), 0)
+        self.assertEqual(len(actionable_urls), 2)
+        self.assertTrue(actionable_urls[0].startswith(HOST_AMER_USEAST2A))
+        self.assertTrue(actionable_urls[1].startswith(HOST_EU_CLOVER_NO1A))
+
+        self.assertFalse(sdk._is_actionable_idc_switch("@20261218033907"))
+
+        for hdr_set in (
+            {"content-length": "0", "tt-idc-switch": "20001@20261218033907", "tt_orcas_res": "1"},
+            {"content-length": "0", "tt-idc-switch": "20001@20261218033907", "x-tt-passport-ztis": "2"},
+            {"content-length": "0", "tt-idc-switch": "20001@20261218033907", "tt-ticket-guard-result": "1103"},
+            {"content-length": "0", "tt-idc-switch": "20001@20261218033907", "tt-ticket-guard-result": "1101"},
+        ):
+            blocked_urls: list[str] = []
+
+            def _fake_blocked_switch(req: dict[str, object], _h: dict[str, str] = hdr_set, _u: list[str] = blocked_urls) -> ApiResponse:
+                _u.append(str(req["url"]))
+                return ApiResponse(status_code=200, headers=_h, body=b"", json_data=None, url=str(req["url"]))
+
+            sdk.client.execute = _fake_blocked_switch
+            with (
+                patch.dict(os.environ, {"TIKTOK_CLOUD_SIGNER_URL": ""}, clear=False),
+                patch("src.sdk.time.sleep"),
+            ):
+                sdk.call_catalog("dex_like_video_get", params={"aweme_id": "7720183741099920641"})
+            self.assertTrue(all(u.startswith(HOST_AMER_USEAST2A) for u in blocked_urls), hdr_set)
+            self.assertFalse(any(u.startswith(HOST_EU_CLOVER_NO1A) for u in blocked_urls), hdr_set)
+
+    def test_cli_like_video_malformed_tg_header_fails_closed_without_browser_fallback(self) -> None:
+        sdk = self._make_sdk()
+        sdk.client.execute = lambda req: ApiResponse(
+            status_code=200,
+            headers={"content-length": "0", "tt-ticket-guard-result": "1103;retry"},
+            body=b"",
+            json_data=None,
+            url=str(req["url"]),
+        )
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="cmd", required=True)
+        register_legacy_cli_subparsers(sub)
+        args = parser.parse_args(["tiktok-interact", "like", "--aweme-id", "7400000000000000001", "--no-precondition", "--json"])
+        buf = io.StringIO()
+        with (
+            patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk),
+            patch.dict(os.environ, {"TIKTOK_CLOUD_SIGNER_URL": ""}, clear=False),
+            redirect_stdout(buf),
+        ):
+            rc = dispatch_legacy_cli_command(args)
+
+        self.assertEqual(rc, 1)
+        out = json.loads(buf.getvalue())
+        self.assertFalse(out["success"])
+        self.assertTrue(out.get("empty_response"))
+        self.assertFalse(out.get("requires_browser_session_fallback", False))
+
+    def test_call_catalog_public_read_tt_orcas_res_1_preserves_strip_web_session_retry(self) -> None:
+        sdk = self._make_sdk()
+        seen_reqs: list[dict[str, object]] = []
+
+        def _fake_public_orcas(req: dict[str, object]) -> ApiResponse:
+            seen_reqs.append(req)
+            low_h = {str(k).lower(): str(v) for k, v in dict(req.get("headers") or {}).items()}
+            if "x-tt-token" in low_h or "sessionid=" in low_h.get("cookie", ""):
+                return ApiResponse(
+                    status_code=200,
+                    headers={"content-length": "0", "tt_orcas_res": "1"},
+                    body=b"",
+                    json_data=None,
+                    url=str(req["url"]),
+                )
+            return ApiResponse(
+                status_code=200,
+                headers={},
+                body=b'{"status_code":0,"aweme_detail":{"aweme_id":"7400000000000000001"}}',
+                json_data={"status_code": 0, "aweme_detail": {"aweme_id": "7400000000000000001"}},
+                url=str(req["url"]),
+            )
+
+        sdk._store_idc = "useast2b"
+        sdk.client.execute = _fake_public_orcas
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_SIGNER_URL": ""}, clear=False):
+            resp = sdk.call_catalog("video_detail", params={"aweme_id": "7400000000000000001"})
+        self.assertEqual((resp.json_data or {}).get("status_code"), 0)
+        self.assertEqual(len(seen_reqs), 2)
 
 
 if __name__ == "__main__":

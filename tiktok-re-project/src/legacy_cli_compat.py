@@ -2369,12 +2369,18 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         if not ok and not data.get("error_message"):
             if is_empty_200:
                 data["empty_response"] = True
-                if subact == "like" and not like_cid and not ch.is_challenge and not is_zti and tg_res in (None, 0):
+                if subact == "like" and not like_cid and not ch.is_challenge and not is_zti and (not tg_res_raw or tg_res == 0):
                     data["requires_browser_session_fallback"] = True
-                data["error_message"] = (
-                    "Máy chủ từ chối phản hồi nội dung tương tác (phản hồi rỗng) — "
-                    "hãy kiểm tra lại vùng proxy hoặc đăng nhập lại phiên điện thoại đồng bộ"
-                )
+                    data["error_message"] = (
+                        'Máy chủ trả phản hồi rỗng do phiên đồng bộ từ trình duyệt bị TikTok giới hạn '
+                        'thả tim video trực tiếp — hãy chuyển phương thức sang '
+                        '"Tự động (Ưu tiên API Điện Thoại)" hoặc "Qua Trình Duyệt Hồ Sơ"'
+                    )
+                else:
+                    data["error_message"] = (
+                        "Máy chủ từ chối phản hồi nội dung tương tác (phản hồi rỗng) — "
+                        "hãy kiểm tra lại vùng proxy hoặc đăng nhập lại phiên điện thoại đồng bộ"
+                    )
             else:
                 data["error_message"] = str(data.get("status_msg") or data.get("message") or f"status_code={code_num}")
         if not dry_run:

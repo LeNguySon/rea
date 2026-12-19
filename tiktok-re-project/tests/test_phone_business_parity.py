@@ -189,6 +189,49 @@ class PhoneBusinessParityTests(unittest.TestCase):
         self.assertEqual(res2.json_data, {"status_code": 100005})
         self.assertEqual([c[0] for c in calls], ["dex_like_video_get"])
 
+        calls.clear()
+
+        def fake_call_orcas(name: str, **kw):
+            calls.append((name, kw))
+            return ApiResponse(
+                status_code=200,
+                url="https://example.invalid",
+                headers={"tt_orcas_res": "1", "content-length": "0"},
+                body=b"",
+                json_data=None,
+            )
+
+        sdk.call_catalog = fake_call_orcas  # type: ignore[method-assign]
+        res3 = sdk.like_video("7700194484528729345")
+        self.assertEqual(res3.status_code, 200)
+        self.assertEqual([c[0] for c in calls], ["dex_like_video_get"])
+
+        calls.clear()
+
+        def fake_call_plain_empty(name: str, **kw):
+            calls.append((name, kw))
+            if name == "dex_like_video_get":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://example.invalid",
+                    headers={"content-length": "0"},
+                    body=b"",
+                    json_data=None,
+                )
+            return ApiResponse(
+                status_code=200,
+                url="https://example.invalid",
+                headers={},
+                body=b'{"status_code":0}',
+                json_data={"status_code": 0},
+            )
+
+        sdk.call_catalog = fake_call_plain_empty  # type: ignore[method-assign]
+        res4 = sdk.like_video("7700194484528729345")
+        self.assertEqual(res4.json_data, {"status_code": 0})
+        self.assertEqual([c[0] for c in calls], ["dex_like_video_get", "like_video"])
+        self.assertEqual(calls[1][1].get("raw_body"), b"body=null")
+
     def test_like_comment_routes_through_call_catalog_with_post_fallback_and_challenge_fail_closed(self) -> None:
         sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
         calls: list[tuple[str, dict]] = []
@@ -299,7 +342,7 @@ class PhoneBusinessParityTests(unittest.TestCase):
                 return ApiResponse(
                     status_code=200,
                     url=req["url"],
-                    headers={"tt-idc-switch": "10000@20261215"},
+                    headers={"tt-idc-switch": "20001@20261215"},
                     body=b"",
                     json_data=None,
                 )
