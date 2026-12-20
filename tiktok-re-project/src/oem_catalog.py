@@ -5,6 +5,7 @@ from functools import lru_cache
 import json
 from pathlib import Path
 import secrets
+import sys
 import threading
 from typing import Any, Callable, Final
 
@@ -437,18 +438,36 @@ def _load_catalog_cached(
     return tuple(specs), sku_map
 
 
+def resolve_catalog_path(catalog_path: Path | None = None) -> Path:
+    if catalog_path is not None:
+        return catalog_path
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(str(meipass)) / "data" / "oem_device_catalog.json")
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "data" / "oem_device_catalog.json")
+        candidates.append(exe_dir / "_internal" / "data" / "oem_device_catalog.json")
+    candidates.append(DEFAULT_CATALOG_PATH)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
 def load_oem_catalog_specs(
     spec_cls: type[Any],
     catalog_path: Path | None = None,
 ) -> tuple[Any, ...]:
-    path = catalog_path or DEFAULT_CATALOG_PATH
+    path = resolve_catalog_path(catalog_path)
     try:
         mtime_ns = path.stat().st_mtime_ns
     except OSError:
         return ()
     resolved = path.resolve()
     specs, sku_map = _load_catalog_cached(spec_cls, str(resolved), mtime_ns)
-    if resolved == DEFAULT_CATALOG_PATH.resolve():
+    if catalog_path is None or resolved == resolve_catalog_path().resolve():
         with _SKU_LOCK:
             _SKU_VARIANT_CACHE.clear()
             _SKU_VARIANT_CACHE.update(sku_map)

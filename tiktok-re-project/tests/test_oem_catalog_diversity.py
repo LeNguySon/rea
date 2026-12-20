@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
+import io
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -201,6 +206,82 @@ class TestOemCatalogDiversity(unittest.TestCase):
         self.assertNotIn("SECRET_BOOT_999", serialized)
         self.assertNotIn("351111111111111", serialized)
         self.assertNotIn("AA:BB:CC:DD:EE:FF", serialized)
+
+    def test_resolve_catalog_path_frozen_meipass_loads_full_catalog_and_skus(self) -> None:
+        from src import oem_catalog
+
+        clear_oem_catalog_cache()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                meipass = Path(td)
+                target = meipass / "data" / "oem_device_catalog.json"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(DEFAULT_CATALOG_PATH, target)
+                with (
+                    patch.object(sys, "frozen", True, create=True),
+                    patch.object(sys, "_MEIPASS", str(meipass), create=True),
+                ):
+                    resolved = oem_catalog.resolve_catalog_path()
+                    self.assertEqual(resolved.resolve(), target.resolve())
+                    specs = load_oem_catalog_specs(AuthenticOemSpec)
+                    self.assertGreaterEqual(len(specs), 77)
+                    self.assertGreaterEqual(len(get_authentic_oem_pool()), 89)
+                    self.assertTrue(oem_catalog._SKU_VARIANT_CACHE)
+                    first_fp = next(iter(oem_catalog._SKU_VARIANT_CACHE))
+                    sample_spec = next(s for s in specs if s.build_fingerprint == first_fp)
+                    self.assertIn(
+                        oem_catalog.pick_retail_sku(sample_spec),
+                        oem_catalog._SKU_VARIANT_CACHE[first_fp],
+                    )
+        finally:
+            clear_oem_catalog_cache()
+
+    def test_resolve_catalog_path_frozen_executable_fallbacks(self) -> None:
+        from src import oem_catalog
+
+        with tempfile.TemporaryDirectory() as td:
+            exe_dir = Path(td)
+            internal_cat = exe_dir / "_internal" / "data" / "oem_device_catalog.json"
+            direct_cat = exe_dir / "data" / "oem_device_catalog.json"
+            internal_cat.parent.mkdir(parents=True, exist_ok=True)
+            internal_cat.write_text('{"devices": []}', encoding="utf-8")
+            with (
+                patch.object(sys, "frozen", True, create=True),
+                patch.object(sys, "_MEIPASS", str(exe_dir / "nonexistent_meipass"), create=True),
+                patch.object(sys, "executable", str(exe_dir / "tiktok-re-cli.exe")),
+            ):
+                self.assertEqual(oem_catalog.resolve_catalog_path().resolve(), internal_cat.resolve())
+                direct_cat.parent.mkdir(parents=True, exist_ok=True)
+                direct_cat.write_text('{"devices": []}', encoding="utf-8")
+                self.assertEqual(oem_catalog.resolve_catalog_path().resolve(), direct_cat.resolve())
+
+    def test_pyinstaller_specs_bundle_oem_catalog_and_fail_closed(self) -> None:
+        for spec_name in ("tiktok-re-cli-cloud.spec", "tiktok-re-cli-onedir.spec"):
+            spec_text = (ROOT / spec_name).read_text(encoding="utf-8")
+            self.assertIn("oem_device_catalog.json", spec_text, spec_name)
+            self.assertIn("'src.oem_catalog'", spec_text, spec_name)
+            self.assertIn("RuntimeError", spec_text, spec_name)
+            self.assertIn("'data'", spec_text, spec_name)
+
+    def test_audit_hardware_cli_reports_oem_catalog_counts_offline(self) -> None:
+        from src import sdk as sdk_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "probe.db"
+            parser = sdk_mod._build_cli_parser()
+            args = parser.parse_args(
+                ["--db", str(db_path), "--region", "US", "--device-id", "7349182374919901", "audit-hardware"]
+            )
+            buf = io.StringIO()
+            with (
+                patch.dict(os.environ, {"TIKTOK_CLOUD_SIGN_URL": ""}, clear=False),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = sdk_mod._dispatch_cli_args(args)
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertGreaterEqual(int(payload["oem_catalog_count"]), 77)
+            self.assertGreaterEqual(int(payload["oem_pool_total"]), 89)
 
 
 if __name__ == "__main__":

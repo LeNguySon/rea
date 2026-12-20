@@ -243,13 +243,16 @@ from .feature_suites import (
 )
 from .hardware_dna import (
     ArgusHardwareTelemetryFrame,
+    AuthenticOemSpec,
     HardwareAuditEngine,
     HardwareAuditReport,
     TemporalAnchor,
     build_10group_collector_payload,
     build_argus_telemetry_frame,
     format_cronet_network_headers,
+    get_authentic_oem_pool,
 )
+from .oem_catalog import load_oem_catalog_specs
 from .lookup import DEFAULT_BASE_URL, TikTokLookup
 from .protocols import ApiResponse, FeaturePacketEnricherProtocol, PersistedDevice
 from .proxy_manager import (
@@ -5165,7 +5168,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
     if args.cmd == "audit-hardware":
         sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
-        print(json.dumps(sdk.audit_hardware().to_dict(), indent=2, ensure_ascii=False))
+        payload = sdk.audit_hardware().to_dict()
+        payload["oem_catalog_count"] = len(load_oem_catalog_specs(AuthenticOemSpec))
+        payload["oem_pool_total"] = len(get_authentic_oem_pool())
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "audit-sensors":
         sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))

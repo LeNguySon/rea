@@ -15,6 +15,9 @@ if "Cloud-Thin Signer Override" not in _signer_text or "_argus_mix" in _signer_t
     raise RuntimeError("Fail-closed Cloud-Thin build violation: src/signer.py is not the Cloud-Thin override")
 if "Cloud-Thin TTEncrypt" not in _ttencrypt_text:
     raise RuntimeError("Fail-closed Cloud-Thin build violation: src/ttencrypt.py is not the Cloud-Thin override")
+_catalog_path = _spec_root / "data" / "oem_device_catalog.json"
+if not _catalog_path.is_file():
+    raise RuntimeError(f"Fail-closed build violation: missing OEM catalog at {_catalog_path}")
 hotmail_sdk_src = os.environ.get("HOTMAIL_OTP_SDK_PATH", r"D:\otpHotmail\src")
 cli_pathex = ['.']
 if os.path.isdir(hotmail_sdk_src):
@@ -26,7 +29,7 @@ a = Analysis(
     ['cli_entry_cloud.py'],
     pathex=cli_pathex,
     binaries=[],
-    datas=[],
+    datas=[(str(_catalog_path), 'data')],
     hiddenimports=[
         'sqlite3',
         'curl_cffi',
@@ -41,6 +44,7 @@ a = Analysis(
         'src.vod_batch_finish',
         'src.transport_pipeline',
         'src.cookie_bridge',
+        'src.oem_catalog',
         'hotmail_otp_sdk',
         'hotmail_otp_sdk.otp_extractor',
         'hotmail_otp_sdk.reader',
