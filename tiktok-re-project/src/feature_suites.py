@@ -384,16 +384,16 @@ class PassportOperationResult:
     user_id: str = ""
     sec_user_id: str = ""
     username: str = ""
-    session_id: str = ""
-    x_tt_token: str = ""
-    ticket: str = ""
-    passport_ticket_2fa: str = ""
-    verify_ticket_2fa: str = ""
+    session_id: str = field(default="", repr=False)
+    x_tt_token: str = field(default="", repr=False)
+    ticket: str = field(default="", repr=False)
+    passport_ticket_2fa: str = field(default="", repr=False)
+    verify_ticket_2fa: str = field(default="", repr=False)
     challenge: ChallengeInterceptReport | None = None
     diagnostic: PassportDiagnosticVerdict | None = None
     error_code: int = 0
     error_message: str = ""
-    raw_response: dict[str, Any] = field(default_factory=dict)
+    raw_response: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1146,6 +1146,7 @@ class TikTokTwoStepAndPasskeySuite:
         *,
         verify_ticket: str = "",
         passport_ticket: str = "",
+        host: str | None = None,
         ts: int | None = None,
     ) -> dict[str, Any]:
         """Prepare `POST /passport/totp/verify_without_login/` (`TwoStepAuthApi.java`):
@@ -1160,6 +1161,7 @@ class TikTokTwoStepAndPasskeySuite:
         return self.sdk.prepare_catalog_request(
             "passport_totp_verify_without_login",
             payload=payload,
+            host=host,
             ts=ts,
         )
 
@@ -2330,12 +2332,26 @@ def generate_totp_code(
     import base64
     import re
     import struct
+    from urllib.parse import parse_qs, urlparse
 
     raw = (secret_or_code or "").strip()
     if _SIX_DIGIT_CODE_RE.fullmatch(raw):
         return raw
 
-    cleaned = re.sub(r"[\s\-]", "", raw).upper().rstrip("=")
+    candidate = raw
+    if raw.lower().startswith("otpauth://"):
+        parsed_uri = urlparse(raw)
+        if parsed_uri.netloc.lower() != "totp":
+            raise ValueError("Unsupported otpauth URI type")
+        qs = parse_qs(parsed_uri.query, keep_blank_values=False)
+        secret_vals = [v.strip() for k, vals in qs.items() if k.lower() == "secret" for v in vals if v.strip()]
+        if len(secret_vals) != 1:
+            raise ValueError("otpauth URI must contain exactly one secret parameter")
+        candidate = secret_vals[0]
+        if any(ch in candidate for ch in ("\r", "\n", "\t")):
+            raise ValueError("Invalid control character in otpauth secret")
+
+    cleaned = re.sub(r"[ \-]", "", candidate).upper().rstrip("=")
     if not cleaned:
         raise ValueError("Empty TOTP 2FA secret key")
     pad_len = (-len(cleaned)) % 8
@@ -2635,20 +2651,55 @@ def parse_dual_login_credential(
             extra_fields=extras,
         )
 
-    # Otherwise, 3rd field is a TOTP 2FA secret key (or 6-digit TOTP code): user|pass|2fa
-    _ = generate_totp_code(f2, timestamp=1700000000)  # Validate Base32 or 6-digit syntax upfront
+    # Otherwise, 3rd field is a TOTP 2FA secret key (or 6-digit TOTP code): user|pass|2fa[|hotmail...]
+    _ = generate_totp_code(f2, timestamp=1700000000)  # Validate Base32, otpauth URI, or 6-digit syntax upfront
     extras = tuple(parts[3:])
-    rec_mail, emb_cookies, inf_idc, inf_cc = _extract_trailing_credential_metadata(extras)
+    hm_email = ""
+    hm_pass = ""
+    hm_refresh = ""
+    hm_cid = ""
+    rem_extras = extras
+    if extras and _EMAIL_ADDR_RE.fullmatch(extras[0]):
+        def _looks_like_cookie(seg: str) -> bool:
+            s = seg.lower()
+            return ";" in s or any(tok in s for tok in ("sessionid=", "sid_tt=", "tt_csrf_token=", "store-idc="))
+
+        if len(extras) >= 4 and not any(_looks_like_cookie(x) for x in extras[1:4]):
+            hm_email, hm_pass, hm_refresh, hm_cid = extras[0], extras[1], extras[2], extras[3]
+            rem_extras = extras[4:]
+        elif (
+            len(extras) >= 3
+            and not any(_looks_like_cookie(x) for x in extras[1:3])
+            and (
+                extras[1].startswith(("M.", "0.A", "1//", "OA"))
+                or bool(re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", extras[2]))
+            )
+        ):
+            hm_email, hm_pass, hm_refresh, hm_cid = extras[0], f1, extras[1], extras[2]
+            rem_extras = extras[3:]
+        else:
+            reg_hit = registry.get(extras[0].lower())
+            if reg_hit is not None:
+                hm_email = extras[0]
+                hm_pass = reg_hit[0] or f1
+                hm_refresh = reg_hit[1]
+                hm_cid = reg_hit[2]
+                rem_extras = extras[1:]
+    rec_mail, emb_cookies, inf_idc, inf_cc = _extract_trailing_credential_metadata(rem_extras)
     return ParsedLoginCredential(
         login_mode=DualCredentialMode.TOTP_2FA,
         username=f0,
         password=f1,
         totp_secret=f2,
+        hotmail_email=hm_email,
+        hotmail_password=hm_pass,
+        hotmail_refresh_token=hm_refresh,
+        hotmail_client_id=hm_cid,
         recovery_email=rec_mail,
         embedded_cookie_header=emb_cookies,
         inferred_store_idc=inf_idc,
         inferred_country_code=inf_cc,
-        extra_fields=extras,
+        extra_fields=rem_extras,
     )
 
 
@@ -2876,10 +2927,12 @@ class HotmailOtpAutoFetcher:
         try:
             return self._run_with_imap_fallback(cred, proxy_url=proxy_url, action=_poll_loop)
         except Exception as exc:
+            from .remote_mobile_signer import redact_lease_tokens
+
             return HotmailOtpFetchResult(
                 success=False,
                 email=cred.hotmail_email or cred.username,
-                error_message=f"Hotmail OTP reader error: {exc}",
+                error_message=f"Hotmail OTP reader error: {redact_lease_tokens(str(exc))}",
             )
 
 
@@ -2895,25 +2948,25 @@ class DualFormatLoginResult:
     sec_user_id: str = ""
     device_id: str = ""
     install_id: str = ""
-    session_id: str = ""
-    x_tt_token: str = ""
+    session_id: str = field(default="", repr=False)
+    x_tt_token: str = field(default="", repr=False)
     store_idc: str = ""
     store_country: str = ""
-    api_key: str = ""
-    otp_code_used: str = ""
+    api_key: str = field(default="", repr=False)
+    otp_code_used: str = field(default="", repr=False)
     hotmail_email: str = ""
-    rotated_refresh_token: str = ""
+    rotated_refresh_token: str = field(default="", repr=False)
     is_mobile_ready: bool = False
     persisted_in_store: bool = False
     account_banned: bool = False
     challenge: ChallengeInterceptReport | None = None
     error_code: int = 0
     error_message: str = ""
-    mobile_cookies: dict[str, str] = field(default_factory=dict)
-    mobile_cookie_header: str = ""
-    cloud_token: str = ""
-    d_ticket: str = ""
-    oidc_device_secret: str = ""
+    mobile_cookies: dict[str, str] = field(default_factory=dict, repr=False)
+    mobile_cookie_header: str = field(default="", repr=False)
+    cloud_token: str = field(default="", repr=False)
+    d_ticket: str = field(default="", repr=False)
+    oidc_device_secret: str = field(default="", repr=False)
     session_origin: str = ""
     harvested_flags: dict[str, Any] = field(default_factory=dict)
     flow_steps: dict[str, Any] = field(default_factory=dict)
@@ -3282,6 +3335,47 @@ class TikTokCredentialLoginOrchestrator:
             flow_steps=steps,
         )
 
+    @staticmethod
+    def _extract_2sv_checkpoint_meta(res: PassportOperationResult) -> dict[str, Any]:
+        inner = res.raw_response.get("data") if isinstance(res.raw_response.get("data"), dict) else {}
+        raw_ways = inner.get("verify_ways")
+        ways: list[str] = []
+        if isinstance(raw_ways, list):
+            for entry in raw_ways:
+                if isinstance(entry, dict):
+                    w = str(entry.get("verify_way") or "").strip().lower()
+                elif isinstance(entry, str):
+                    w = entry.strip().lower()
+                else:
+                    w = ""
+                if w and w not in ways:
+                    ways.append(w)
+        return {
+            "verify_ticket": (res.verify_ticket_2fa or str(inner.get("verify_ticket") or "")).strip(),
+            "passport_ticket": (res.passport_ticket_2fa or str(inner.get("passport_ticket") or "")).strip(),
+            "not_login_ticket": str(inner.get("not_login_ticket") or "").strip(),
+            "profile_key": str(inner.get("profile_key") or "").strip(),
+            "default_verify_way": str(inner.get("default_verify_way") or "").strip().lower(),
+            "verify_ways": ways,
+        }
+
+    def _call_totp_verify_once(
+        self,
+        code: str,
+        *,
+        verify_ticket: str,
+        passport_ticket: str,
+    ) -> PassportOperationResult:
+        resp = self.sdk.passport_suite._execute_passport_with_failover(
+            lambda h: self.sdk.two_step_suite.prepare_totp_verify_without_login(
+                code,
+                verify_ticket=verify_ticket,
+                passport_ticket=passport_ticket,
+                host=h,
+            )
+        )
+        return self.sdk.passport_suite._parse_auth_resp(resp, "totp_verify_without_login")
+
     def _execute_totp_2fa_flow(
         self,
         cred: ParsedLoginCredential,
@@ -3289,6 +3383,10 @@ class TikTokCredentialLoginOrchestrator:
         bdturing_verify_ticket: str = "",
         elevate_network: bool = True,
         issue_api_key: bool = True,
+        proxy_url: str | None = None,
+        otp_timeout_sec: float = 45.0,
+        otp_poll_interval_sec: float = 2.5,
+        sleep_fn: Callable[[float], None] = time.sleep,
         ts: int | None = None,
     ) -> DualFormatLoginResult:
         steps: dict[str, Any] = {}
@@ -3328,17 +3426,11 @@ class TikTokCredentialLoginOrchestrator:
                 flow_steps=steps,
             )
 
-        totp_code = (
-            generate_totp_code(cred.totp_secret, timestamp=ts)
-            if cred.login_mode == DualCredentialMode.TOTP_2FA
-            else ""
-        )
         if pwd_res.success and pwd_res.session_id and not self._needs_2fa_or_otp_verification(pwd_res):
             return self._finalize_mobile_elevation(
                 pwd_res,
                 login_mode=cred.login_mode,
                 step_completed="password_login_direct",
-                otp_code_used=totp_code,
                 elevate_network=elevate_network,
                 issue_api_key=issue_api_key,
                 flow_steps=steps,
@@ -3360,36 +3452,111 @@ class TikTokCredentialLoginOrchestrator:
                 flow_steps=steps,
             )
 
-        # Extract 2FA tickets from /passport/user/login/ checkpoint response
-        inner = pwd_res.raw_response.get("data") if isinstance(pwd_res.raw_response.get("data"), dict) else {}
-        v_ticket = (
-            pwd_res.verify_ticket_2fa
-            or str(inner.get("verify_ticket") or inner.get("not_login_ticket") or "").strip()
-        )
-        p_ticket = (
-            pwd_res.passport_ticket_2fa
-            or str(inner.get("passport_ticket") or "").strip()
-        )
+        meta = self._extract_2sv_checkpoint_meta(pwd_res)
+        v_ticket = meta["verify_ticket"] or meta["not_login_ticket"]
+        p_ticket = meta["passport_ticket"]
+        nl_ticket = meta["not_login_ticket"]
+        profile_key = meta["profile_key"]
+        verify_ways: list[str] = meta["verify_ways"]
+        default_way: str = meta["default_verify_way"]
+
+        if verify_ways and "totp_verify" not in verify_ways and default_way != "totp_verify":
+            steps["2sv_checkpoint"] = {
+                "default_verify_way": default_way,
+                "verify_ways": verify_ways,
+            }
+            if "email_verify" in verify_ways and cred.has_hotmail_oauth_credentials:
+                return self._execute_hotmail_otp_flow(
+                    cred,
+                    bdturing_verify_ticket=bdturing_verify_ticket,
+                    otp_timeout_sec=otp_timeout_sec,
+                    otp_poll_interval_sec=otp_poll_interval_sec,
+                    elevate_network=elevate_network,
+                    issue_api_key=issue_api_key,
+                    proxy_url=proxy_url,
+                    sleep_fn=sleep_fn,
+                    initial_pwd_res=pwd_res,
+                )
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed="totp_not_bound_on_account",
+                error_code=pwd_res.error_code or 2046,
+                error_message=f"totp_not_bound_on_account: available_verify_ways={','.join(verify_ways)}",
+                flow_steps=steps,
+            )
 
         if not (v_ticket or p_ticket or self._needs_2fa_or_otp_verification(pwd_res)):
             return DualFormatLoginResult(
                 success=False,
                 login_mode=cred.login_mode.value,
                 step_completed="password_login_failed",
-                otp_code_used=totp_code,
                 error_code=pwd_res.error_code,
                 error_message=pwd_res.error_message or "Password login failed without 2FA checkpoint",
                 flow_steps=steps,
             )
 
-        # Step 2A: Verify 6-digit TOTP code via /passport/totp/verify_without_login/
-        totp_req = self.sdk.two_step_suite.prepare_totp_verify_without_login(
+        is_static_code = bool(_SIX_DIGIT_CODE_RE.fullmatch(cred.totp_secret.strip()))
+        if ts is None and not is_static_code:
+            rem = 30 - (int(time.time()) % 30)
+            if rem <= 3:
+                sleep_fn(float(rem) + 0.5)
+        totp_code = generate_totp_code(cred.totp_secret, timestamp=ts)
+
+        prev_csrf = self.sdk.native_auth._current_csrf_cookie()
+        totp_res = self._call_totp_verify_once(
             totp_code,
             verify_ticket=v_ticket,
             passport_ticket=p_ticket,
         )
-        totp_resp = self.sdk.client.execute(totp_req)
-        totp_res = self.sdk.passport_suite._parse_auth_resp(totp_resp, "totp_verify_without_login")
+        if (
+            not totp_res.success
+            and totp_res.step != "account_banned"
+            and not (totp_res.challenge and totp_res.challenge.is_challenge)
+            and totp_res.error_code == 2035
+            and self.sdk.native_auth._has_rotated_csrf_cookie({}, prev_csrf)
+        ):
+            steps["2a_totp_csrf_retried"] = True
+            totp_res = self._call_totp_verify_once(
+                totp_code,
+                verify_ticket=v_ticket,
+                passport_ticket=p_ticket,
+            )
+
+        skew_hint = totp_res.error_code in (1016, 1202, 2015, 2021, 2047, 2050) or any(
+            w in (totp_res.error_message or "").lower()
+            for w in (
+                "incorrect",
+                "invalid code",
+                "wrong code",
+                "code expired",
+                "expired verification",
+                "totp",
+            )
+        )
+        if (
+            not totp_res.success
+            and totp_res.step != "account_banned"
+            and not (totp_res.challenge and totp_res.challenge.is_challenge)
+            and not is_static_code
+            and totp_res.error_code not in (0, 7, 1105, 1109, 2035)
+            and skew_hint
+        ):
+            base_ts = int(ts) if ts is not None else int(time.time())
+            delta = -30 if (base_ts % 30) < 15 else 30
+            alt_code = generate_totp_code(cred.totp_secret, timestamp=base_ts + delta)
+            if alt_code != totp_code:
+                totp_res = self._call_totp_verify_once(
+                    alt_code,
+                    verify_ticket=v_ticket,
+                    passport_ticket=p_ticket,
+                )
+                totp_code = alt_code
+                steps["2a_totp_skew_retry"] = {
+                    "success": totp_res.success,
+                    "error_code": totp_res.error_code,
+                }
+
         steps["2a_totp_verify_without_login"] = {
             "success": totp_res.success,
             "error_code": totp_res.error_code,
@@ -3432,13 +3599,15 @@ class TikTokCredentialLoginOrchestrator:
                 flow_steps=steps,
             )
 
-        # Step 2B: Retry original /passport/user/login/ with verify_ticket=<successTicket> (C76047Tsg)
-        success_ticket = totp_res.verify_ticket_2fa or totp_res.ticket or v_ticket or p_ticket
+        success_ticket = totp_res.ticket or totp_res.verify_ticket_2fa or v_ticket or p_ticket
         cont_res = self.sdk.passport_suite.login_with_password(
             cred.username,
             cred.password,
             bdturing_verify_ticket=bdturing_verify_ticket,
             verify_ticket=success_ticket,
+            not_login_ticket=nl_ticket,
+            profile_key=profile_key,
+            run_pre_login=False,
         )
         steps["2b_retry_login_with_verify_ticket"] = {
             "success": cont_res.success,
@@ -3456,6 +3625,35 @@ class TikTokCredentialLoginOrchestrator:
                 issue_api_key=issue_api_key,
                 flow_steps=steps,
             )
+
+        if (
+            cont_res.step != "account_banned"
+            and not (cont_res.challenge and cont_res.challenge.is_challenge)
+            and self._needs_2fa_or_otp_verification(cont_res)
+        ):
+            meta2 = self._extract_2sv_checkpoint_meta(cont_res)
+            if "email_verify" in meta2["verify_ways"] and cred.has_hotmail_oauth_credentials:
+                return self._execute_hotmail_otp_flow(
+                    cred,
+                    bdturing_verify_ticket=bdturing_verify_ticket,
+                    otp_timeout_sec=otp_timeout_sec,
+                    otp_poll_interval_sec=otp_poll_interval_sec,
+                    elevate_network=elevate_network,
+                    issue_api_key=issue_api_key,
+                    proxy_url=proxy_url,
+                    sleep_fn=sleep_fn,
+                    initial_pwd_res=cont_res,
+                )
+            if meta2["verify_ways"] and "totp_verify" not in meta2["verify_ways"]:
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=cred.login_mode.value,
+                    step_completed="two_step_unsupported_channel",
+                    otp_code_used=totp_code,
+                    error_code=cont_res.error_code or 2046,
+                    error_message=f"two_step_unsupported_channel: {','.join(meta2['verify_ways'])}",
+                    flow_steps=steps,
+                )
 
         totp_banned = cont_res.step == "account_banned" or totp_res.step == "account_banned"
         return DualFormatLoginResult(
@@ -3483,6 +3681,7 @@ class TikTokCredentialLoginOrchestrator:
         issue_api_key: bool = True,
         proxy_url: str | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        initial_pwd_res: PassportOperationResult | None = None,
     ) -> DualFormatLoginResult:
         steps: dict[str, Any] = {}
         target_email = cred.hotmail_email or cred.username
@@ -3498,11 +3697,15 @@ class TikTokCredentialLoginOrchestrator:
         v_ticket = ""
         nl_ticket = ""
         is_true_2sv = False
-        if not prefer_direct_email_code_login:
-            pwd_res = self.sdk.passport_suite.login_with_password(
-                cred.username,
-                cred.password,
-                bdturing_verify_ticket=bdturing_verify_ticket,
+        if initial_pwd_res is not None or not prefer_direct_email_code_login:
+            pwd_res = (
+                initial_pwd_res
+                if initial_pwd_res is not None
+                else self.sdk.passport_suite.login_with_password(
+                    cred.username,
+                    cred.password,
+                    bdturing_verify_ticket=bdturing_verify_ticket,
+                )
             )
             inner = pwd_res.raw_response.get("data") if isinstance(pwd_res.raw_response.get("data"), dict) else {}
             p_ticket = pwd_res.passport_ticket_2fa or str(inner.get("passport_ticket") or "").strip()
@@ -3926,6 +4129,10 @@ class TikTokCredentialLoginOrchestrator:
                 bdturing_verify_ticket=bdturing_verify_ticket,
                 elevate_network=elevate_network,
                 issue_api_key=issue_api_key,
+                proxy_url=proxy_url or getattr(self.sdk.client, "proxy", None),
+                otp_timeout_sec=otp_timeout_sec,
+                otp_poll_interval_sec=otp_poll_interval_sec,
+                sleep_fn=sleep_fn,
                 ts=ts,
             )
         return self._execute_hotmail_otp_flow(

@@ -178,12 +178,23 @@ _TIKTOK_ALLOWED_HOST_SUFFIXES: Final[tuple[str, ...]] = (
 )
 
 
+_STRICT_DNS_HOSTNAME_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+    re.ASCII,
+)
+
+
 def is_allowed_tiktok_hostname(hostname: str, *, allow_loopback: bool = False) -> bool:
-    host = (hostname or "").strip().lower().rstrip(".")
-    if not host:
+    raw = (hostname or "").strip().lower()
+    if not raw or any(ch in raw for ch in ("\\", "?", "#", "@", "/", " ", "\t", "\r", "\n")):
+        return False
+    host = raw.rstrip(".")
+    if not host or host.startswith("."):
         return False
     if allow_loopback and host in ("127.0.0.1", "localhost", "::1"):
         return True
+    if not _STRICT_DNS_HOSTNAME_RE.fullmatch(host):
+        return False
     bare_allowed = {"tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokv.us", "byteoversea.com"}
     return host in bare_allowed or host.endswith(_TIKTOK_ALLOWED_HOST_SUFFIXES)
 
@@ -194,13 +205,23 @@ def validate_tiktok_https_base_url(url: str, *, allow_loopback: bool = False) ->
     raw = (url or "").strip()
     if not raw:
         raise ValueError("Base URL cannot be empty")
+    if any(ch in raw for ch in ("\\", "\r", "\n", "\t")):
+        raise ValueError(f"Unsafe characters in TikTok URL: {raw!r}")
     parsed = urllib.parse.urlparse(raw)
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError(f"Disallowed URL components in TikTok base URL: {raw!r}")
+    if parsed.path not in ("", "/"):
+        raise ValueError(f"Unexpected path in TikTok base URL: {raw!r}")
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").strip().lower()
+    port = parsed.port
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
     if scheme == "https":
         if not is_allowed_tiktok_hostname(host, allow_loopback=allow_loopback):
             raise ValueError(f"Disallowed TikTok host: {host!r}")
-    elif allow_loopback and scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        if port not in (None, 443) and not (allow_loopback and is_loopback):
+            raise ValueError(f"Disallowed port in TikTok base URL: {port!r}")
+    elif allow_loopback and scheme == "http" and is_loopback:
         pass
     else:
         raise ValueError(f"Unsafe URL scheme/host for TikTok transport: {raw!r}")

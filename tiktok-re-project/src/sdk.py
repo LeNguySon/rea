@@ -421,6 +421,8 @@ def _attach_rotated_mobile_session_fields(
     x_tt = str(snap.get("x_tt_token") or "")
     cmpl = str(snap.get("cmpl_token") or "")
     idc = str(snap.get("store_idc") or clean_cookies.get("store-idc") or "")
+    ct = str(getattr(sdk, "_cloud_token", "") or snap.get("cloud_token") or "").strip()
+    dt = str(getattr(sdk, "_d_ticket", "") or snap.get("d_ticket") or "").strip()
     if cookie_header or always_include_keys:
         payload.setdefault("mobile_cookie_header", cookie_header)
     if sid or always_include_keys:
@@ -431,6 +433,10 @@ def _attach_rotated_mobile_session_fields(
         payload.setdefault("cmpl_token", cmpl)
     if idc or always_include_keys:
         payload.setdefault("store_idc", idc)
+    if ct or always_include_keys:
+        payload.setdefault("cloud_token", ct)
+    if dt or always_include_keys:
+        payload.setdefault("d_ticket", dt)
     return payload
 
 
@@ -2010,6 +2016,8 @@ class TikTokSDK:
             "store_idc": self._store_idc or cookies.get("store-idc", ""),
             "store_country": self._store_country or cookies.get("store-country-code", ""),
             "cmpl_token": self._cmpl_token or cookies.get("cmpl_token", ""),
+            "cloud_token": self._cloud_token,
+            "d_ticket": self._d_ticket,
             "passport_csrf_token": (persisted.passport_csrf_token if persisted else "") or cookies.get("passport_csrf_token", ""),
             "bdturing_verify_ticket": self._bdturing_verify_ticket,
             "tt_ticket_guard_public_key": self.ticket_guard.export_public_key_x962_b64(),
@@ -3540,7 +3548,11 @@ class TikTokSDK:
             if (spec.category == "passport" and not is_web_spec and self._ttp_redirect_host)
             else resolve_regional_host(region=self.profile.region, store_idc=store_idc, host_type=spec.host_type)
         )
-        resolved_host = host or self.waf_breaker.select_host(default_host)
+        resolved_host = (
+            validate_tiktok_https_base_url(host, allow_loopback=True)
+            if host
+            else self.waf_breaker.select_host(default_host)
+        )
 
         merged_params: dict[str, str] = dict(spec.default_params)
         norm_spec_path = spec.path.lower().rstrip("/")
@@ -5214,7 +5226,6 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             "is_captcha_required": is_captcha,
         }
         if is_mobile_beat:
-            _attach_rotated_mobile_session_fields(beat_out, sdk)
             if (
                 getattr(args, "enable_cloud_token", False)
                 and not sdk._cloud_token
@@ -5228,6 +5239,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     logging.getLogger(__name__).warning(
                         "Opportunistic cloud_token enable failed: %s", redact_lease_tokens(str(ct_exc))
                     )
+            _attach_rotated_mobile_session_fields(beat_out, sdk)
         print(json.dumps(beat_out, indent=2, ensure_ascii=False))
         return 0 if session_alive else 1
     if args.cmd == "import-browser-cookie":
@@ -5360,6 +5372,14 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             cred_optional_methods = {"cloud-token", "device-one-login", "qr", "passport-ticket", "verify-ticket", "switch", "oauth", "oidc", "passkey"}
             if not cred_line and login_method not in cred_optional_methods:
                 raise ValueError("Provide --credential or --credential-file")
+
+            parsed_cred = None
+            if login_method not in cred_optional_methods and login_method not in ("sms-otp", "voice-otp"):
+                parsed_cred = parse_dual_login_credential(
+                    cred_line,
+                    hotmail_accounts_file=args.hotmail_file,
+                    allow_passwordless_otp=bool(args.direct_email_otp or login_method == "email-otp"),
+                )
 
             sdk = TikTokSDK.from_store(
                 region=args.region,
@@ -5591,11 +5611,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 )
                 return 0
 
-            parsed_cred = parse_dual_login_credential(
-                cred_line,
-                hotmail_accounts_file=args.hotmail_file,
-                allow_passwordless_otp=bool(args.direct_email_otp or login_method in ("email-otp", "sms-otp", "voice-otp")),
-            )
+            assert parsed_cred is not None
             if args.live:
                 if login_proxy:
                     sdk.align_proxy_and_warn_geo(login_proxy)
@@ -5677,7 +5693,33 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     except Exception as ct_exc:
                         ct_status_tag = "error"
                         ct_enable_warning = redact_lease_tokens(str(ct_exc))
+                if login_res.success and login_res.sec_user_id and login_res.session_origin == "mobile_native":
+                    try:
+                        from urllib.parse import urlparse as _urlparse
+                        from .api_catalog import validate_tiktok_https_base_url
+
+                        raw_dom = (sdk._ttp_redirect_host or sdk.client.api_host or "").strip()
+                        if raw_dom:
+                            cand = raw_dom if "://" in raw_dom else f"https://{raw_dom}"
+                            safe_origin = validate_tiktok_https_base_url(cand, allow_loopback=False)
+                            active_domain = (_urlparse(safe_origin).hostname or "").lower()
+                            if active_domain.endswith((".tiktokv.com", ".tiktokv.eu", ".tiktokv.us")) and not active_domain.startswith("."):
+                                bc_req = sdk.native_auth.prepare_auth_broadcast(
+                                    pre_path="/passport/user/login/",
+                                    sec_uid=login_res.sec_user_id,
+                                    screen_name=login_res.username,
+                                    final_domain=active_domain,
+                                    identifier=parsed_cred.username,
+                                )
+                                sdk.client.execute(bc_req)
+                    except Exception as bc_exc:
+                        logging.getLogger(__name__).warning(
+                            "Post-login auth_broadcast skipped: %s",
+                            redact_lease_tokens(str(bc_exc)),
+                        )
                 login_out = login_res.to_dict()
+                otp_used = login_out.pop("otp_code_used", "")
+                login_out["used_totp"] = bool(otp_used) and login_res.step_completed.startswith("totp_2fa")
                 if ct_status_tag:
                     login_out["cloud_token_status"] = ct_status_tag
                 if ct_enable_warning:
@@ -5688,7 +5730,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     login_out.setdefault("d_ticket", sdk._d_ticket)
                 if isinstance(getattr(sdk, "_oidc_device_secret", None), str):
                     login_out.setdefault("oidc_device_secret", sdk._oidc_device_secret)
-                login_out.setdefault("session_origin", "mobile_native" if login_res.success else "")
+                login_out.setdefault("session_origin", "")
                 if not str(login_out.get("message") or "").strip():
                     login_out["message"] = str(login_out.get("error_message") or "")
                 print(json.dumps(login_out, indent=2, ensure_ascii=False))
@@ -5716,7 +5758,9 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         )
         safe_plan: dict[str, Any] = {"login_method": login_method}
         for k, v in plan.items():
-            if isinstance(v, dict) and "url" in v and "headers" in v:
+            if k == "generated_totp_code":
+                safe_plan["has_generated_totp"] = bool(v)
+            elif isinstance(v, dict) and "url" in v and "headers" in v:
                 safe_plan[k] = {
                     "method": v.get("method"),
                     "url": v.get("url"),

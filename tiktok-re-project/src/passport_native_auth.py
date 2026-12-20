@@ -185,16 +185,24 @@ class NativePassportAuthBuilder:
             "has_redirect": False,
         }
         def _record_region_meta(resp_obj: Any) -> None:
+            from urllib.parse import urlparse as _urlparse
+            from .api_catalog import validate_tiktok_https_base_url
+
             r_json = getattr(resp_obj, "json_data", None)
             if not (isinstance(r_json, dict) and isinstance(r_json.get("data"), dict)):
                 return
             r_data = r_json["data"]
             summary["region_data_keys"] = sorted(set(summary["region_data_keys"]) | set(r_data.keys()))
             raw_dom = str(r_data.get("domain") or r_data.get("passport_domain") or "").strip().lower()
-            if raw_dom.startswith(("https://", "http://")):
-                raw_dom = raw_dom.split("://", 1)[1].split("/", 1)[0]
-            if raw_dom.endswith((".tiktokv.com", ".tiktokv.eu", ".tiktokv.us")) and "@" not in raw_dom:
-                summary["region_domain"] = raw_dom
+            if raw_dom:
+                cand_url = raw_dom if "://" in raw_dom else f"https://{raw_dom}"
+                try:
+                    safe_origin = validate_tiktok_https_base_url(cand_url, allow_loopback=False)
+                    safe_host = (_urlparse(safe_origin).hostname or "").lower()
+                    if safe_host.endswith((".tiktokv.com", ".tiktokv.eu", ".tiktokv.us")) and not safe_host.startswith("."):
+                        summary["region_domain"] = safe_host
+                except ValueError:
+                    pass
             cc = str(r_data.get("country_code") or "").strip()[:8]
             if cc and cc != "-":
                 summary["region_country_code"] = cc
@@ -215,7 +223,14 @@ class NativePassportAuthBuilder:
         has_redir_tok = bool(getattr(self.sdk, "_device_redirect_info", ""))
         summary["has_device_redirect_info"] = has_redir_tok
         if not (summary["has_redirect"] and has_redir_tok):
-            alt_host = HOST_APAC_ALISG if "useast5" in primary_url else HOST_AMER_USEAST5
+            from urllib.parse import urlparse as _urlparse
+
+            primary_host = (_urlparse(primary_url).hostname or "").lower()
+            reg_dom = summary["region_domain"]
+            if reg_dom and primary_host != reg_dom:
+                alt_host = f"https://{reg_dom}"
+            else:
+                alt_host = HOST_APAC_ALISG if "useast5" in primary_host else HOST_AMER_USEAST5
             try:
                 alt_req = self.prepare_app_region(identifier, host=alt_host)
                 alt_resp = self.sdk.client.execute(alt_req)

@@ -1489,6 +1489,610 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
         self.assertEqual(parsed2["login_mode"], "cloud-token")
         self.assertIn("/passport/cloud_token/login/", tx2.requests[0]["url"])
 
+    def test_token_beat_enable_cloud_token_attaches_minted_token_and_respects_cooldown(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from src.cookie_bridge import TokenBeatResult
+        from src.sdk import _attach_rotated_mobile_session_fields, main
+
+        sdk = self._sdk()
+        sdk._cloud_token = ""
+        sdk._d_ticket = "dt_beat_1"
+        sdk._cloud_token_retry_after = 0
+        sdk.client.transport = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/shark/safe_verify/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"safe": True, "error_code": 0}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/cloud_token/enable/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"cloud_token": "ct_from_beat_1"}},
+                ),
+            ]
+        )
+        fake_beat = TokenBeatResult(
+            success=True,
+            user_id="123",
+            x_tt_token="xtt_beat_1",
+            cluster_used="https://api16-normal-no1a.tiktokv.eu",
+            store_idc="no1a",
+            store_country="es",
+            raw_data={"message": "success", "_http_status": 200, "data": {"error_code": 0}},
+        )
+        with (
+            patch("src.sdk.TikTokSDK.from_store", return_value=sdk),
+            patch.object(sdk.token_beat_manager, "execute_token_beat", return_value=fake_beat),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(
+                    [
+                        "--db",
+                        str(self.db_path),
+                        "token-beat",
+                        "--enable-cloud-token",
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["cloud_token_status"], "enabled")
+        self.assertEqual(parsed["cloud_token"], "ct_from_beat_1")
+        self.assertEqual(parsed["d_ticket"], "dt_beat_1")
+
+        empty_sdk = self._sdk()
+        empty_sdk._cloud_token = ""
+        empty_sdk._d_ticket = ""
+        out_empty = _attach_rotated_mobile_session_fields({}, empty_sdk)
+        self.assertNotIn("cloud_token", out_empty)
+        self.assertNotIn("d_ticket", out_empty)
+
+    def test_generate_totp_code_supports_otpauth_uri_and_rejects_invalid(self) -> None:
+        from src.feature_suites import generate_totp_code
+
+        expected = generate_totp_code("JBSWY3DPEHPK3PXP", timestamp=1_700_000_005)
+        uri = "otpauth://totp/TikTok:user1?secret=jbsw%20y3dp-ehpk-3pxp%3D%3D&issuer=TikTok"
+        self.assertEqual(generate_totp_code(uri, timestamp=1_700_000_005), expected)
+        self.assertEqual(generate_totp_code("123456", timestamp=1_700_000_005), "123456")
+        with self.assertRaises(ValueError):
+            generate_totp_code("otpauth://totp/TikTok:user1?issuer=TikTok", timestamp=1_700_000_005)
+        with self.assertRaises(ValueError):
+            generate_totp_code("otpauth://totp/TikTok:user1?secret=INVALID!89", timestamp=1_700_000_005)
+
+    def test_parse_dual_login_credential_supports_combined_totp_and_hotmail(self) -> None:
+        from src.feature_suites import DualCredentialMode, parse_dual_login_credential
+
+        line7 = "u1|pw1|JBSWY3DPEHPK3PXP|u1@hotmail.com|mpw|M.C5_rtok|9e5f94bc-e8a4-4e73-b8be-63364c29d753|rec@example.com"
+        parsed = parse_dual_login_credential(line7)
+        self.assertEqual(parsed.login_mode, DualCredentialMode.TOTP_2FA)
+        self.assertEqual(parsed.totp_secret, "JBSWY3DPEHPK3PXP")
+        self.assertEqual(parsed.hotmail_email, "u1@hotmail.com")
+        self.assertEqual(parsed.hotmail_password, "mpw")
+        self.assertEqual(parsed.hotmail_refresh_token, "M.C5_rtok")
+        self.assertEqual(parsed.hotmail_client_id, "9e5f94bc-e8a4-4e73-b8be-63364c29d753")
+        self.assertTrue(parsed.has_hotmail_oauth_credentials)
+        self.assertEqual(parsed.recovery_email, "rec@example.com")
+
+        line6 = "u2|pw2|JBSWY3DPEHPK3PXP|u2@hotmail.com|M.C5_rt2|9e5f94bc-e8a4-4e73-b8be-63364c29d753"
+        parsed6 = parse_dual_login_credential(line6)
+        self.assertEqual(parsed6.login_mode, DualCredentialMode.TOTP_2FA)
+        self.assertTrue(parsed6.has_hotmail_oauth_credentials)
+        self.assertEqual(parsed6.hotmail_password, "pw2")
+
+        line4 = "u3|pw3|JBSWY3DPEHPK3PXP|u3@hotmail.com"
+        parsed4 = parse_dual_login_credential(
+            line4,
+            hotmail_accounts_map={"u3@hotmail.com": "mp3|rt3|cid3"},
+        )
+        self.assertEqual(parsed4.login_mode, DualCredentialMode.TOTP_2FA)
+        self.assertTrue(parsed4.has_hotmail_oauth_credentials)
+        self.assertEqual(parsed4.hotmail_refresh_token, "rt3")
+
+    def test_totp_2fa_failover_csrf_retry_and_forwards_not_login_ticket_and_profile_key(self) -> None:
+        sdk = self._sdk()
+        sdk.client.import_cookies({"passport_csrf_token": "csrf_old"})
+        sdk._ttp_redirect_host = "https://api16-normal-useast5.tiktokv.us"
+        tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {
+                            "error_code": 2046,
+                            "verify_ticket": "vt_2046",
+                            "not_login_ticket": "nlt_2046",
+                            "profile_key": "pk_2046",
+                            "default_verify_way": "totp_verify",
+                            "verify_ways": [{"verify_way": "totp_verify"}, {"verify_way": "email_verify"}],
+                        },
+                    },
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/totp/verify_without_login/",
+                    headers={},
+                    body=b"",
+                    json_data={},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast2a.tiktokv.com/passport/totp/verify_without_login/",
+                    headers={"set-cookie": "passport_csrf_token=csrf_new; Path=/"},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 2035, "description": "csrf expired"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/totp/verify_without_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"ticket": "tkt_from_data"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/user/login/",
+                    headers={"x-tt-token": "xtt_ok", "set-cookie": "sessionid=s_ok; Path=/"},
+                    body=b"{}",
+                    json_data={
+                        "message": "success",
+                        "data": {"user_id_str": "42", "username": "u_2fa", "session_key": "s_ok", "app_id": 1233},
+                    },
+                ),
+            ]
+        )
+        sdk.client.transport = tx
+        res = sdk.credential_login.login_with_credential(
+            "u_2fa|StrongPass1|JBSWY3DPEHPK3PXP",
+            elevate_network=True,
+            issue_api_key=False,
+            ts=1_700_000_010,
+        )
+        self.assertTrue(res.success, res.error_message)
+        self.assertTrue(res.flow_steps.get("2a_totp_csrf_retried"))
+        retry_form = parse_qs(tx.requests[4]["body"].decode("utf-8"))
+        self.assertEqual(retry_form["verify_ticket"][0], "tkt_from_data")
+        self.assertEqual(retry_form["not_login_ticket"][0], "nlt_2046")
+        self.assertEqual(retry_form["profile_key"][0], "pk_2046")
+
+    def test_totp_2fa_boundary_sleep_and_clock_skew_single_retry_no_retry_on_captcha(self) -> None:
+        from unittest.mock import patch
+        from src.feature_suites import generate_totp_code
+
+        sdk = self._sdk()
+        sdk._ttp_redirect_host = "https://api16-normal-useast5.tiktokv.us"
+        sleeps: list[float] = []
+        tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 2046, "verify_ticket": "vt_b"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/totp/verify_without_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 2047, "description": "invalid verification code"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/totp/verify_without_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"ticket": "vt_skew_ok"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/user/login/",
+                    headers={"x-tt-token": "xtt_sk", "set-cookie": "sessionid=s_sk; Path=/"},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"user_id_str": "50", "session_key": "s_sk", "app_id": 1233}},
+                ),
+            ]
+        )
+        sdk.client.transport = tx
+        with patch("src.feature_suites.time.time", return_value=1_700_000_008.0):
+            res = sdk.credential_login.login_with_credential(
+                "u_sk|StrongPass1|JBSWY3DPEHPK3PXP",
+                elevate_network=True,
+                issue_api_key=False,
+                sleep_fn=sleeps.append,
+            )
+        self.assertTrue(res.success, res.error_message)
+        self.assertTrue(any(s >= 2.0 for s in sleeps), f"expected boundary sleep, got {sleeps}")
+        first_code = parse_qs(tx.requests[1]["body"].decode("utf-8"))["code"][0]
+        second_code = parse_qs(tx.requests[2]["body"].decode("utf-8"))["code"][0]
+        self.assertEqual(first_code, generate_totp_code("JBSWY3DPEHPK3PXP", timestamp=1_700_000_008))
+        self.assertEqual(second_code, generate_totp_code("JBSWY3DPEHPK3PXP", timestamp=1_700_000_038))
+        self.assertTrue(res.flow_steps.get("2a_totp_skew_retry", {}).get("success"))
+
+        sdk_cap = self._sdk()
+        sdk_cap._ttp_redirect_host = "https://api16-normal-useast5.tiktokv.us"
+        tx_cap = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 2046, "verify_ticket": "vt_c"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/totp/verify_without_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 1105, "description": "captcha"}},
+                ),
+            ]
+        )
+        sdk_cap.client.transport = tx_cap
+        res_cap = sdk_cap.credential_login.login_with_credential(
+            "u_cap|StrongPass1|JBSWY3DPEHPK3PXP",
+            elevate_network=True,
+            issue_api_key=False,
+            ts=1_700_000_010,
+        )
+        self.assertFalse(res_cap.success)
+        self.assertEqual(len(tx_cap.requests), 2)
+
+    def test_totp_2fa_2046_without_totp_way_returns_not_bound_or_falls_back_to_hotmail(self) -> None:
+        from unittest.mock import patch
+        from src.feature_suites import HotmailOtpFetchResult
+
+        sdk = self._sdk()
+        sdk._ttp_redirect_host = "https://api16-normal-useast5.tiktokv.us"
+        tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {
+                            "error_code": 2046,
+                            "verify_ticket": "vt_nb",
+                            "default_verify_way": "mobile_sms_verify",
+                            "verify_ways": [{"verify_way": "mobile_sms_verify"}],
+                        },
+                    },
+                )
+            ]
+        )
+        sdk.client.transport = tx
+        res = sdk.credential_login.login_with_credential(
+            "u_nb|StrongPass1|JBSWY3DPEHPK3PXP",
+            elevate_network=True,
+            issue_api_key=False,
+            ts=1_700_000_010,
+        )
+        self.assertFalse(res.success)
+        self.assertEqual(res.step_completed, "totp_not_bound_on_account")
+        self.assertIn("mobile_sms_verify", res.error_message)
+        self.assertEqual(len(tx.requests), 1)
+
+        sdk_fb = self._sdk()
+        sdk_fb._ttp_redirect_host = "https://api16-normal-useast5.tiktokv.us"
+        tx_fb = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {
+                            "error_code": 2046,
+                            "verify_ticket": "vt_fb",
+                            "not_login_ticket": "nlt_fb",
+                            "default_verify_way": "email_verify",
+                            "verify_ways": [{"verify_way": "email_verify"}],
+                        },
+                    },
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/email/send_code/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/email/check_code/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"ticket": "tkt_email_fb"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/user/login/",
+                    headers={"x-tt-token": "xtt_fb", "set-cookie": "sessionid=s_fb; Path=/"},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"user_id_str": "61", "session_key": "s_fb", "app_id": 1233}},
+                ),
+            ]
+        )
+        sdk_fb.client.transport = tx_fb
+        fake_otp = HotmailOtpFetchResult(success=True, email="u_fb@hotmail.com", otp_code="654321")
+        with (
+            patch.object(sdk_fb.credential_login.hotmail_fetcher, "snapshot_seen_message_ids", return_value=set()),
+            patch.object(sdk_fb.credential_login.hotmail_fetcher, "poll_tiktok_otp", return_value=fake_otp),
+        ):
+            res_fb = sdk_fb.credential_login.login_with_credential(
+                "u_fb|StrongPass1|JBSWY3DPEHPK3PXP|u_fb@hotmail.com|mpw|M.C5_rt|9e5f94bc-e8a4-4e73-b8be-63364c29d753",
+                elevate_network=True,
+                issue_api_key=False,
+                ts=1_700_000_010,
+            )
+        self.assertTrue(res_fb.success, res_fb.error_message)
+        self.assertEqual(sum(1 for r in tx_fb.requests if "/passport/user/login/" in r["url"]), 2)
+
+    def test_pre_login_follows_returned_region_domain_on_second_probe(self) -> None:
+        sdk = self._sdk()
+        tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-useast1a.tiktokv.com/passport/app/region/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"domain": "api16-normal-no1a.tiktokv.eu"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/app/region/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "success",
+                        "data": {
+                            "domain": "api16-normal-no1a.tiktokv.eu",
+                            "device_redirect_info": "tok_eu_2",
+                        },
+                    },
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/user/login/pre_check/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"login_page": 1}},
+                ),
+            ]
+        )
+        sdk.client.transport = tx
+        summary = sdk.native_auth.run_pre_login_region_and_check("demo_region_user")
+        self.assertEqual(summary["region_probes"], 2)
+        self.assertIn("api16-normal-no1a.tiktokv.eu/passport/app/region/", tx.requests[1]["url"])
+
+    def test_cli_login_account_redacts_otp_code_used_and_sends_auth_broadcast(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from src.feature_suites import DualFormatLoginResult
+        from src.sdk import main
+
+        sdk = self._sdk()
+        tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/app/auth_broadcast/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {}},
+                )
+            ]
+        )
+        sdk.client.transport = tx
+        sdk._ttp_redirect_host = "https://api16-normal-useast5.tiktokv.us"
+        fake_res = DualFormatLoginResult(
+            success=True,
+            login_mode="totp_2fa",
+            step_completed="totp_2fa_retry_login",
+            account_id="99",
+            username="u_cli",
+            sec_user_id="MS4wLjAB_cli",
+            device_id=self.reg.device_id,
+            install_id=self.reg.install_id,
+            session_id="sess_cli",
+            x_tt_token="xtt_cli",
+            otp_code_used="482913",
+            is_mobile_ready=True,
+            persisted_in_store=True,
+            session_origin="mobile_native",
+        )
+        cred_file = Path(self.tmp.name) / "cred.txt"
+        cred_file.write_text("u_cli|StrongPass1|JBSWY3DPEHPK3PXP\n", encoding="utf-8")
+        proxy_file = Path(self.tmp.name) / "proxy.txt"
+        proxy_file.write_text("http://127.0.0.1:8080\n", encoding="utf-8")
+        with (
+            patch("src.sdk.TikTokSDK.from_store", return_value=sdk),
+            patch.object(sdk, "align_proxy_and_warn_geo"),
+            patch.object(sdk, "ensure_veteran_trust_ready"),
+            patch.object(sdk, "login_account_credential", return_value=fake_res),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(
+                    [
+                        "--db",
+                        str(self.db_path),
+                        "login-account",
+                        "--credential-file",
+                        str(cred_file),
+                        "--proxy-file",
+                        str(proxy_file),
+                        "--live",
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        raw_out = buf.getvalue()
+        self.assertNotIn("482913", raw_out)
+        parsed = json.loads(raw_out)
+        self.assertNotIn("otp_code_used", parsed)
+        self.assertTrue(parsed["used_totp"])
+        self.assertEqual(len(tx.requests), 1)
+        self.assertIn("/passport/app/auth_broadcast/", tx.requests[0]["url"])
+        bc_form = parse_qs(tx.requests[0]["body"].decode("utf-8"))
+        self.assertEqual(bc_form["pre_path"][0], "/passport/user/login/")
+        self.assertEqual(bc_form["final_domain"][0], "api16-normal-useast5.tiktokv.us")
+
+    def test_security_review_regressions_ssrf_repr_cookie_collision_dryrun_and_neg_skew(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from src.api_catalog import is_allowed_tiktok_hostname, validate_tiktok_https_base_url
+        from src.feature_suites import DualFormatLoginResult, generate_totp_code, parse_dual_login_credential
+        from src.sdk import main
+
+        for bad_host in (
+            r"evil.com\.tiktokv.com",
+            "169.254.169.254?.tiktokv.com",
+            "127.0.0.1#.tiktokv.com",
+            ".tiktokv.com",
+            "bad host.tiktokv.com",
+        ):
+            self.assertFalse(is_allowed_tiktok_hostname(bad_host), f"must reject {bad_host!r}")
+        for bad_url in (
+            "https://169.254.169.254?.tiktokv.com",
+            "https://127.0.0.1#.tiktokv.com",
+            r"https://evil.com\.tiktokv.com",
+            "https://api16-normal-useast5.tiktokv.us:8443",
+            "https://user:pw@api16-normal-useast5.tiktokv.us",
+            "https://api16-normal-useast5.tiktokv.us/extra",
+        ):
+            with self.assertRaises(ValueError, msg=f"must reject {bad_url!r}"):
+                validate_tiktok_https_base_url(bad_url, allow_loopback=False)
+
+        with self.assertRaises(ValueError):
+            generate_totp_code("otpauth://hotp/TikTok:u?secret=JBSWY3DPEHPK3PXP")
+        with self.assertRaises(ValueError):
+            generate_totp_code("otpauth://totp/TikTok:u?secret=JBSWY3DPEHPK3PXP&secret=KRSXG5CTMVRXEZLU")
+
+        combined = parse_dual_login_credential(
+            "u1|pw1|JBSWY3DPEHPK3PXP|u1@hotmail.com|MailSecret!9|M.C5_refresh_tok_secret|9e5f94bc-e8a4-4e73-b8be-63364c29d753|rec@example.com"
+        )
+        r = repr(combined)
+        self.assertNotIn("MailSecret!9", r)
+        self.assertNotIn("M.C5_refresh_tok_secret", r)
+        self.assertEqual(combined.extra_fields, ("rec@example.com",))
+
+        cookie_trail = parse_dual_login_credential(
+            "u1|pw1|JBSWY3DPEHPK3PXP|rec@example.com|store-idc=useast5; sessionid=abc_very_long_cookie_value|note"
+        )
+        self.assertFalse(cookie_trail.has_hotmail_oauth_credentials)
+        self.assertEqual(cookie_trail.recovery_email, "rec@example.com")
+        self.assertEqual(cookie_trail.inferred_store_idc, "useast5")
+
+        sdk = self._sdk()
+        cred_file = Path(self.tmp.name) / "cred_dry.txt"
+        cred_file.write_text("u_dry|StrongPass1|JBSWY3DPEHPK3PXP\n", encoding="utf-8")
+        with patch("src.sdk.TikTokSDK.from_store", return_value=sdk):
+            buf_dry = io.StringIO()
+            with redirect_stdout(buf_dry):
+                rc_dry = main(["--db", str(self.db_path), "login-account", "--credential-file", str(cred_file)])
+        self.assertEqual(rc_dry, 0)
+        dry_json = json.loads(buf_dry.getvalue())
+        self.assertNotIn("generated_totp_code", dry_json)
+        self.assertTrue(dry_json["has_generated_totp"])
+
+        proxy_file = Path(self.tmp.name) / "proxy_em.txt"
+        proxy_file.write_text("http://127.0.0.1:8080\n", encoding="utf-8")
+        fake_email_res = DualFormatLoginResult(
+            success=True,
+            login_mode="hotmail_otp",
+            step_completed="hotmail_email_code_login",
+            account_id="88",
+            username="u_em",
+            otp_code_used="112233",
+            hotmail_email="u_em@hotmail.com",
+            session_origin="mobile_native",
+        )
+        with (
+            patch("src.sdk.TikTokSDK.from_store", return_value=sdk),
+            patch.object(sdk, "align_proxy_and_warn_geo"),
+            patch.object(sdk, "ensure_veteran_trust_ready"),
+            patch.object(sdk, "login_account_credential", return_value=fake_email_res),
+        ):
+            buf_em = io.StringIO()
+            with redirect_stdout(buf_em):
+                rc_em = main([
+                    "--db", str(self.db_path), "login-account",
+                    "--credential-file", str(cred_file),
+                    "--proxy-file", str(proxy_file), "--live",
+                ])
+        self.assertEqual(rc_em, 0)
+        em_raw = buf_em.getvalue()
+        self.assertNotIn("112233", em_raw)
+        em_json = json.loads(em_raw)
+        self.assertFalse(em_json["used_totp"])
+
+        sdk_neg = self._sdk()
+        sdk_neg._ttp_redirect_host = "https://api16-normal-useast5.tiktokv.us"
+        tx_neg = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 2046, "verify_ticket": "vt_n"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/totp/verify_without_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 2047, "description": "invalid code"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/totp/verify_without_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"ticket": "vt_n_ok"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/user/login/",
+                    headers={"x-tt-token": "xtt_n", "set-cookie": "sessionid=s_n; Path=/"},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"user_id_str": "71", "session_key": "s_n", "app_id": 1233}},
+                ),
+            ]
+        )
+        sdk_neg.client.transport = tx_neg
+        res_neg = sdk_neg.credential_login.login_with_credential(
+            "u_n|StrongPass1|JBSWY3DPEHPK3PXP",
+            elevate_network=True,
+            issue_api_key=False,
+            ts=1_700_000_012,
+        )
+        self.assertTrue(res_neg.success, res_neg.error_message)
+        self.assertEqual(
+            parse_qs(tx_neg.requests[2]["body"].decode("utf-8"))["code"][0],
+            generate_totp_code("JBSWY3DPEHPK3PXP", timestamp=1_700_000_012 - 30),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
