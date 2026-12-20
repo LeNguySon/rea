@@ -21,7 +21,7 @@ Distilled from `D:\\Androiky\\sdk\\python\\androiky_sdk` (`v4.118.0` .. `v4.120.
 from __future__ import annotations
 
 import base64
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
@@ -47,9 +47,18 @@ from .api_catalog import (
 from .device_register import (
     DeviceProfile,
     DeviceRegistrationResult,
+    TikTokDeviceRegistrar,
+    _REGION_LOCALE_MAP,
     generate_realistic_device,
 )
 from .protocols import ApiResponse
+from .sensor_profile import SensorProfile
+from .transport_pipeline import (
+    _WEB_ONLY_BROWSER_COOKIES,
+    _WEB_ONLY_COOKIE_PREFIXES,
+    is_web_only_cookie_name,
+    strip_web_only_cookies,
+)
 
 if TYPE_CHECKING:
     from .sdk import TikTokSDK
@@ -87,26 +96,6 @@ _TLB_ROUTING_COOKIES: Final[frozenset[str]] = frozenset({
     "tt-target-idc-sign",
     "tt_session_tlb_tag",
 })
-_WEB_ONLY_BROWSER_COOKIES: Final[frozenset[str]] = frozenset({
-    "tiktok_webapp_theme",
-    "tiktok_webapp_theme_source",
-    "s_v_web_id",
-    "x-web-secsdk-uid",
-    "perf_feed_cache",
-    "gd_random",
-    "last_visited_page",
-    "delay_guest_mode_vid",
-    "tt_csrf_token",
-    "g_state",
-    "cookie-consent",
-    "last_login_method",
-    "ttwid",
-})
-_WEB_ONLY_COOKIE_PREFIXES: Final[tuple[str, ...]] = (
-    "passport-sotl-auth-token-nonce_",
-)
-
-
 def is_web_tiktok_host(url_or_host: str | None) -> bool:
     raw = str(url_or_host or "").strip()
     if not raw:
@@ -116,16 +105,57 @@ def is_web_tiktok_host(url_or_host: str | None) -> bool:
     return host == "tiktok.com" or host.endswith(".tiktok.com")
 
 
-def _strip_web_only_cookies(cookies: dict[str, str]) -> dict[str, str]:
-    cleaned: dict[str, str] = {}
-    for k, v in cookies.items():
-        if not k or not v:
+_strip_web_only_cookies = strip_web_only_cookies
+
+
+def _purge_web_only_cookies_from_sdk(sdk: Any) -> None:
+    keys_to_drop: set[str] = set(_WEB_ONLY_BROWSER_COOKIES)
+    jar = getattr(sdk, "cookie_jar", None)
+    client = getattr(sdk, "client", None)
+    if jar is not None and hasattr(jar, "export_dict"):
+        for k in jar.export_dict():
+            if is_web_only_cookie_name(k):
+                keys_to_drop.add(k)
+    if client is not None and hasattr(client, "export_cookies"):
+        for k in client.export_cookies():
+            if is_web_only_cookie_name(k):
+                keys_to_drop.add(k)
+    if jar is not None and hasattr(jar, "delete_cookie"):
+        for k in keys_to_drop:
+            jar.delete_cookie(k)
+    if client is not None and hasattr(client, "delete_cookies"):
+        client.delete_cookies(sorted(keys_to_drop))
+
+
+def _parse_passport_app_id(raw_value: Any) -> int:
+    if isinstance(raw_value, bool):
+        return 0
+    if isinstance(raw_value, int):
+        return raw_value if raw_value > 0 else 0
+    s = str(raw_value or "").strip()
+    return int(s) if s.isdigit() else 0
+
+
+def _has_server_issued_d_ticket(headers: dict[str, Any] | None) -> bool:
+    if not headers:
+        return False
+    for hk, hv in headers.items():
+        if str(hk or "").strip().lower() not in ("set-cookie", "x-ss-set-cookie"):
             continue
-        k_low = k.lower()
-        if k_low in _WEB_ONLY_BROWSER_COOKIES or k_low.startswith(_WEB_ONLY_COOKIE_PREFIXES):
-            continue
-        cleaned[k] = v
-    return cleaned
+        values = hv if isinstance(hv, (list, tuple)) else [hv]
+        for entry in values:
+            text = str(entry or "")
+            for part in re.split(r",(?=\s*[A-Za-z0-9_.\-]+\s*=)", text):
+                low_part = part.lower()
+                if "max-age=0" in low_part or "1970" in low_part:
+                    continue
+                first_pair = part.split(";", 1)[0]
+                if "=" not in first_pair:
+                    continue
+                ck_name, ck_val = first_pair.split("=", 1)
+                if ck_name.strip().lower() == "d_ticket" and ck_val.strip():
+                    return True
+    return False
 
 
 def decode_ucp_v1_token(ucp_value: str) -> dict[str, Any]:
@@ -266,8 +296,6 @@ class NormalizedSessionCookies:
             primary["cmpl_token"] = self.cmpl_token
         if self.d_ticket:
             primary["d_ticket"] = self.d_ticket
-        if self.tt_chain_token:
-            primary["tt_chain_token"] = self.tt_chain_token
         if self.ms_token:
             primary["msToken"] = self.ms_token
 
@@ -281,6 +309,7 @@ class NormalizedSessionCookies:
             if strip_conflicting_tlb and self.should_strip_tlb_cookie(k):
                 continue
             merged[k] = v
+        merged.setdefault("tt_ticket_guard_has_set_public_key", "1")
         return merged
 
     def to_dict(self) -> dict[str, str]:
@@ -448,8 +477,9 @@ class TikTokCookieBridgeNormalizer:
             or (secrets.token_hex(16) if session_id else "")
         ).strip()
 
-        sid_ucp_v1 = (raw_map.get("sid_ucp_v1") or "").strip()
-        ssid_ucp_v1 = (raw_map.get("ssid_ucp_v1") or "").strip()
+        raw_map_ci = {str(k).strip().lower(): v for k, v in raw_map.items() if k is not None}
+        sid_ucp_v1 = (raw_map.get("sid_ucp_v1") or raw_map_ci.get("sid_ucp_v1") or "").strip()
+        ssid_ucp_v1 = (raw_map.get("ssid_ucp_v1") or raw_map_ci.get("ssid_ucp_v1") or "").strip()
         ucp_meta = decode_ucp_v1_token(sid_ucp_v1 or ssid_ucp_v1) if (sid_ucp_v1 or ssid_ucp_v1) else {}
 
         raw_idc = (
@@ -511,7 +541,7 @@ class TikTokCookieBridgeNormalizer:
         sotl_nonces = {
             k: v
             for k, v in raw_map.items()
-            if k.startswith("passport-sotl-auth-token-nonce_") and v
+            if str(k).strip().lower().startswith("passport-sotl-auth-token-nonce_") and v
         }
 
         known_keys = {
@@ -842,6 +872,8 @@ class TokenBeatResult:
     cluster_used: str = ""
     harvested_cookies: dict[str, str] = field(default_factory=dict)
     raw_data: dict[str, Any] = field(default_factory=dict)
+    app_id: int = 0
+    server_issued_d_ticket: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -883,6 +915,7 @@ class MobileSessionElevationResult:
     mobile_cookies: dict[str, str] = field(default_factory=dict)
     elevation_steps: dict[str, Any] = field(default_factory=dict)
     raw_profile: dict[str, Any] = field(default_factory=dict)
+    session_origin: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -922,6 +955,7 @@ class TikTokTokenBeatManager:
             install_id=self.sdk.install_id or cookies.install_id,
             extra_cookies=cookies.extra_cookies,
         )
+        _purge_web_only_cookies_from_sdk(self.sdk)
         mobile_dict = eff_cookies.to_mobile_dict(strip_conflicting_tlb=True)
         mobile_dict.setdefault("tt_ticket_guard_has_set_public_key", "1")
         self.sdk.client.import_cookies(mobile_dict)
@@ -1154,6 +1188,10 @@ class TikTokTokenBeatManager:
                 cluster_used=cluster,
                 harvested_cookies=merged_cookies,
                 raw_data=data,
+                app_id=_parse_passport_app_id(inner.get("app_id")),
+                server_issued_d_ticket=(
+                    False if is_web_resp else _has_server_issued_d_ticket(resp.headers)
+                ),
             )
 
         tg_hdrs = self.sdk.ticket_guard.build_ticket_guard_v3_headers(
@@ -1241,12 +1279,18 @@ class TikTokTokenBeatManager:
         cookies: NormalizedSessionCookies,
     ) -> TokenBeatResult:
         """Fallback to `https://www.tiktok.com/passport/web/account/info/` when mobile clusters return 404."""
+        web_only_excluded = ("tt_ticket_guard_has_set_public_key", "install_id", "ttreq")
+        web_cookie_hdr = "; ".join(
+            f"{k}={v}"
+            for k, v in cookies.to_dict().items()
+            if k and v and k.lower() not in web_only_excluded
+        )
         req = {
             "method": "GET",
             "url": f"{HOST_WEB_TIKTOK}{Endpoints.PASSPORT_WEB_ACCOUNT_INFO}",
             "headers": {
                 "accept": "application/json, text/plain, */*",
-                "cookie": cookies.to_cookie_header(mobile_sanitized=True),
+                "cookie": web_cookie_hdr,
                 "user-agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
@@ -1415,11 +1459,19 @@ class TikTokTokenBeatManager:
             )
             if info_res.success:
                 final_xtt = info_res.x_tt_token or harvested_xtt or self.sdk._x_tt_token
-                if final_xtt and final_xtt != info_res.x_tt_token:
+                merged_app_id = info_res.app_id or beat_res.app_id
+                merged_server_dtk = info_res.server_issued_d_ticket or beat_res.server_issued_d_ticket
+                if (
+                    (final_xtt and final_xtt != info_res.x_tt_token)
+                    or merged_app_id != info_res.app_id
+                    or merged_server_dtk != info_res.server_issued_d_ticket
+                ):
                     return TokenBeatResult(
                         **{
                             **info_res.to_dict(),
                             "x_tt_token": final_xtt,
+                            "app_id": merged_app_id,
+                            "server_issued_d_ticket": merged_server_dtk,
                         }
                     )
                 return info_res
@@ -1625,6 +1677,33 @@ class TikTokBrowserToMobileSessionBridge:
 
         if proxy_url:
             self.sdk.sync_proxy_hardware(proxy_url, probe_live=False, persist=False)
+        else:
+            target_cc = (norm.store_country_code or country_code or "").strip().upper()
+            if target_cc == "UK":
+                target_cc = "GB"
+            if target_cc and target_cc != (self.sdk.profile.region or "").upper() and target_cc in _REGION_LOCALE_MAP:
+                lang, tz_name, tz_offset, carrier, mcc_mnc, carrier_v2 = _REGION_LOCALE_MAP[target_cc]
+                self.sdk.profile = replace(
+                    self.sdk.profile,
+                    region=target_cc,
+                    carrier_region=target_cc,
+                    sim_region=target_cc.lower(),
+                    language=lang,
+                    tz_name=tz_name,
+                    tz_offset=tz_offset,
+                    carrier=carrier,
+                    mcc_mnc=mcc_mnc,
+                    carrier_region_v2=carrier_v2,
+                )
+                self.sdk.lookup.region = target_cc
+                self.sdk.lookup.language = lang
+                if hasattr(self.sdk.client, "user_agent"):
+                    self.sdk.client.user_agent = TikTokDeviceRegistrar._format_ua(self.sdk.profile)
+                if hasattr(self.sdk, "sensor"):
+                    self.sdk.sensor = SensorProfile.for_region(
+                        target_cc,
+                        imu_chip_name=getattr(self.sdk.profile, "imu_chip_name", "LSM6DSV16X"),
+                    )
 
         did, iid = self._ensure_device_identity(
             norm,
@@ -1645,6 +1724,24 @@ class TikTokBrowserToMobileSessionBridge:
 
         if not execute_network:
             # Offline / dry-run conversion: synthesize deterministic mobile tokens & persist to DeviceStore
+            _purge_web_only_cookies_from_sdk(self.sdk)
+            offline_cookies = _strip_web_only_cookies(
+                {**self.sdk.cookie_jar.export_dict(), **self.sdk.client.export_cookies()}
+            )
+            offline_cookies["tt_ticket_guard_has_set_public_key"] = "1"
+            for dom in _MOBILE_COOKIE_DOMAINS:
+                self.sdk.cookie_jar.import_dict(offline_cookies, domain=dom)
+            compiled_offline_hdr = self.sdk.cookie_jar.compile_cookie_header(
+                f"{preferred_host or norm.resolve_target_cluster()}{Endpoints.PASSPORT_ACCOUNT_INFO_V2}",
+                inject_ttreq=True,
+            )
+            if "tt_ticket_guard_has_set_public_key=" not in compiled_offline_hdr:
+                compiled_offline_hdr = (
+                    f"{compiled_offline_hdr}; tt_ticket_guard_has_set_public_key=1"
+                    if compiled_offline_hdr
+                    else "tt_ticket_guard_has_set_public_key=1"
+                )
+            offline_sec_dev_tok = str(getattr(self.sdk, "_sec_device_token", "") or "").strip()
             synth_xtt = self.sdk._x_tt_token or hashlib.sha256(
                 f"x_tt_token:{norm.session_id}:{did}:{iid}".encode("utf-8")
             ).hexdigest()
@@ -1663,10 +1760,12 @@ class TikTokBrowserToMobileSessionBridge:
                     session_key=norm.session_id,
                     ttreq_seq_id=self.sdk._ttreq_seq_id,
                     ttreq_prev_url=self.sdk._ttreq_prev_url,
-                    cookies=self.sdk.client.export_cookies(),
+                    cookies=offline_cookies,
                     profile=self.sdk.profile,
                     hardware_dna_hash=self.sdk.profile.hardware_dna_hash,
                     proxy=self.sdk.proxy,
+                    ts_sign=self.sdk._ts_sign,
+                    sec_device_token=offline_sec_dev_tok,
                 )
                 self.sdk.store.update_trust(
                     did,
@@ -1705,12 +1804,10 @@ class TikTokBrowserToMobileSessionBridge:
                 is_mobile_ready=True,
                 persisted_in_store=persisted_flag,
                 message="Browser cookies normalized and bridged to mobile device session (offline mode)",
-                mobile_cookie_header=self.sdk.cookie_jar.compile_cookie_header(
-                    f"{preferred_host or norm.resolve_target_cluster()}{Endpoints.PASSPORT_ACCOUNT_INFO_V2}",
-                    inject_ttreq=True,
-                ),
-                mobile_cookies=self.sdk.client.export_cookies(),
+                mobile_cookie_header=compiled_offline_hdr,
+                mobile_cookies=offline_cookies,
                 elevation_steps=steps,
+                session_origin="unverified_offline",
             )
 
         if send_dsign:
@@ -1822,15 +1919,17 @@ class TikTokBrowserToMobileSessionBridge:
             self.sdk._store_country = final_cc
             self.sdk.client.import_cookies({"store-country-code": final_cc})
 
+        _purge_web_only_cookies_from_sdk(self.sdk)
         fresh_client_cookies = _strip_web_only_cookies(self.sdk.client.export_cookies())
-        if fresh_client_cookies:
-            for dom in _MOBILE_COOKIE_DOMAINS:
-                self.sdk.cookie_jar.import_dict(fresh_client_cookies, domain=dom)
+        fresh_client_cookies["tt_ticket_guard_has_set_public_key"] = "1"
+        for dom in _MOBILE_COOKIE_DOMAINS:
+            self.sdk.cookie_jar.import_dict(fresh_client_cookies, domain=dom)
         target_url = f"{beat_res.cluster_used or norm.resolve_target_cluster()}{Endpoints.PASSPORT_ACCOUNT_INFO_V2}"
         compiled_hdr = self.sdk.cookie_jar.compile_cookie_header(target_url, inject_ttreq=True)
         final_cookies = _strip_web_only_cookies(
             {**self.sdk.cookie_jar.export_dict(), **fresh_client_cookies}
         )
+        final_cookies["tt_ticket_guard_has_set_public_key"] = "1"
         for part in compiled_hdr.split(";"):
             part = part.strip()
             if part.startswith("ttreq="):
@@ -1838,10 +1937,24 @@ class TikTokBrowserToMobileSessionBridge:
                 if ttreq_val:
                     final_cookies["ttreq"] = ttreq_val
                 break
+        if "tt_ticket_guard_has_set_public_key=" not in compiled_hdr:
+            compiled_hdr = f"{compiled_hdr}; tt_ticket_guard_has_set_public_key=1" if compiled_hdr else "tt_ticket_guard_has_set_public_key=1"
+        raw_inner = beat_res.raw_data.get("data") if isinstance(beat_res.raw_data, dict) else {}
+        eff_app_id = beat_res.app_id or _parse_passport_app_id(
+            raw_inner.get("app_id") if isinstance(raw_inner, dict) else 0
+        )
+        session_origin = (
+            "mobile_native"
+            if (eff_app_id == 1233 or (beat_res.server_issued_d_ticket and eff_app_id != 1459))
+            else "web_elevated"
+        )
+        sec_dev_tok = str(getattr(self.sdk, "_sec_device_token", "") or "").strip()
         steps["harvested_live_session"] = {
             "has_x_tt_token": bool(final_xtt),
             "has_ttreq": bool(final_cookies.get("ttreq")),
             "has_d_ticket": bool(final_cookies.get("d_ticket")),
+            "has_sec_device_token": bool(sec_dev_tok),
+            "session_origin": session_origin,
             "cookie_count": len(final_cookies),
         }
 
@@ -1864,6 +1977,7 @@ class TikTokBrowserToMobileSessionBridge:
                 hardware_dna_hash=self.sdk.profile.hardware_dna_hash,
                 proxy=self.sdk.proxy,
                 ts_sign=self.sdk._ts_sign,
+                sec_device_token=sec_dev_tok,
             )
             self.sdk.store.update_trust(
                 did,
@@ -1877,6 +1991,8 @@ class TikTokBrowserToMobileSessionBridge:
                     "store_country": final_cc,
                     "has_x_tt_token": bool(final_xtt),
                     "has_ttreq": bool(final_cookies.get("ttreq")),
+                    "has_sec_device_token": bool(sec_dev_tok),
+                    "session_origin": session_origin,
                 },
                 warmup_stage=3,
                 session_key=final_session_id,
@@ -1915,6 +2031,7 @@ class TikTokBrowserToMobileSessionBridge:
             mobile_cookies=final_cookies,
             elevation_steps=steps,
             raw_profile=beat_res.raw_data,
+            session_origin=session_origin,
         )
 
 

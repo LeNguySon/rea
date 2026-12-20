@@ -365,6 +365,7 @@ from .transport_pipeline import (
     extract_region_from_proxy_url,
     normalize_proxy_url_for_remote_dns,
     resolve_boringssl_impersonate_target,
+    strip_web_only_cookies,
 )
 from .warmup_orchestrator import WarmupOrchestrator
 
@@ -1588,6 +1589,9 @@ class TikTokSDK:
             self._ttreq_prev_url = url
             self.cookie_jar._seq_id = self._ttreq_seq_id
             self.cookie_jar._prev_url = url
+        req_host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if not (req_host == "tiktok.com" or req_host.endswith(".tiktok.com")):
+            cookies_dict = strip_web_only_cookies(cookies_dict)
         cookie_hdr = "; ".join(f"{k}={v}" for k, v in cookies_dict.items())
         cur_sign_seq = self.next_sign_seq()
         unidbg_profile = self.build_signing_device_profile(sign_seq=cur_sign_seq)

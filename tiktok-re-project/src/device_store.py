@@ -23,6 +23,7 @@ from .device_register import (
 from .exceptions import DeviceStoreError
 from .hardware_dna import compute_hardware_dna_hash
 from .protocols import PersistedDevice
+from .transport_pipeline import strip_web_only_cookies
 
 
 def _resolve_default_db_path() -> Path:
@@ -236,7 +237,7 @@ class DeviceStore:
         upgraded_profile = upgrade_legacy_profile_dna(profile)
         dna_hash = compute_hardware_dna_hash(upgraded_profile)
         tnc_data = result.raw_response.get("tnc_data") if isinstance(result.raw_response, dict) else {}
-        ck = cookies or {}
+        ck = strip_web_only_cookies(cookies or {})
         ecdsa_hex = ecdsa_private_key_hex or secrets.token_hex(32)
         ssid_val = result.ssid or ck.get("ssid", "")
         store_idc_val = result.store_idc or ck.get("store-idc", "")
@@ -646,7 +647,7 @@ class DeviceStore:
             params.append(hardware_dna_hash)
         if cookies is not None:
             sets.append("cookies_json = ?")
-            params.append(json.dumps(cookies, separators=(",", ":")))
+            params.append(json.dumps(strip_web_only_cookies(cookies), separators=(",", ":")))
         params.append(device_id)
         with self._conn() as conn:
             conn.execute(f"UPDATE devices SET {', '.join(sets)} WHERE device_id = ?", params)

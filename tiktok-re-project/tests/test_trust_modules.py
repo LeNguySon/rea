@@ -1198,7 +1198,7 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertEqual(len(shop_order_req["headers"]["x-signature"]), 64)
 
         # 15c. Passport TTPInterceptor x-tt-bypass-dp, x-tt-session-sign, x-tt-passport-ticket, x-tt-passport-csrf-token
-        pass_req = sdk.prepare_catalog_request("passport_account_info_v2", ts=1795610000)
+        pass_req = sdk.prepare_catalog_request("passport_user_login", ts=1795610000)
         self.assertIn("store_region", pass_req["applied_enrichers"])
         self.assertEqual(pass_req["headers"]["x-tt-bypass-dp"], "1")
         self.assertEqual(len(pass_req["headers"]["x-tt-session-sign"]), 64)

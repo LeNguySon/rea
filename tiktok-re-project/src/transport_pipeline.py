@@ -139,6 +139,52 @@ _SUPPORTED_PROXY_COUNTRIES: Final[frozenset[str]] = frozenset({
 })
 
 
+_WEB_ONLY_BROWSER_COOKIES: Final[frozenset[str]] = frozenset({
+    "tiktok_webapp_theme",
+    "tiktok_webapp_theme_source",
+    "s_v_web_id",
+    "x-web-secsdk-uid",
+    "perf_feed_cache",
+    "gd_random",
+    "last_visited_page",
+    "delay_guest_mode_vid",
+    "tt_csrf_token",
+    "g_state",
+    "cookie-consent",
+    "last_login_method",
+    "ttwid",
+    "sid_ucp_v1",
+    "ssid_ucp_v1",
+    "tt_chain_token",
+    "passport_fe_beating_status",
+    "explore_redirect_exit",
+})
+_WEB_ONLY_COOKIE_PREFIXES: Final[tuple[str, ...]] = (
+    "passport-sotl-auth-token-nonce_",
+)
+
+
+def is_web_only_cookie_name(name: str) -> bool:
+    k_low = str(name or "").strip().lower()
+    if not k_low:
+        return False
+    return k_low in _WEB_ONLY_BROWSER_COOKIES or k_low.startswith(_WEB_ONLY_COOKIE_PREFIXES)
+
+
+def strip_web_only_cookies(cookies: dict[str, str]) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for k, v in (cookies or {}).items():
+        if k is None or v is None:
+            continue
+        k_clean = str(k).strip()
+        if not k_clean or not v or any(ch in k_clean for ch in ("\r", "\n", ";", "=")):
+            continue
+        if is_web_only_cookie_name(k_clean):
+            continue
+        cleaned[k_clean] = str(v)
+    return cleaned
+
+
 def _normalize_proxy_country_code(code: str) -> str:
     up = code.strip().upper()
     return "GB" if up == "UK" else up
@@ -422,6 +468,13 @@ class SecUidPairEnricher:
                     ctx.form_body[sec_key] = ctx.sec_uid_cache[raw_uid]
 
 
+_PASSPORT_HEARTBEAT_INFO_PATHS: frozenset[str] = frozenset({
+    "/passport/token/beat/v2",
+    "/passport/token/beat",
+    "/passport/account/info/v2",
+})
+
+
 class StoreRegionPassportEnricher:
     """`StoreRegionInterceptor.java:21-85` (`classes6.dex`) + `TTPInterceptor.java:144-169` (`classes15.dex`)
     + `TikTokPassportSigner` (`tiktok_passport_signer.py`):
@@ -447,18 +500,22 @@ class StoreRegionPassportEnricher:
         reg_low = str(getattr(ctx.profile, "region", "US") or "US").lower()
         ts = ctx.anchor.epoch_sec
         did = ctx.device_id or "0"
+        norm_low = ctx.normalized_path.lower().rstrip("/")
+
+        ctx.headers.setdefault("passport-sdk-sign", "x-tt-token")
+        ctx.headers.setdefault("passport-sdk-settings", "x-tt-token")
+        csrf_seed = f"csrf:{ctx.normalized_path}:{did}:{ts}".encode("utf-8")
+        ctx.headers.setdefault("x-tt-passport-csrf-token", hashlib.sha256(csrf_seed).hexdigest()[:32])
+        if ctx.sec_uid_cache:
+            first_sec_uid = next(iter(ctx.sec_uid_cache.values()), "")
+            if first_sec_uid:
+                ctx.headers.setdefault("x-tt-store-sec-uid", first_sec_uid)
+        if norm_low in _PASSPORT_HEARTBEAT_INFO_PATHS:
+            return
 
         ctx.query_params.setdefault("reg_store_region", reg_low)
         ctx.query_params.setdefault("user_selected_region", "1")
-
-        # TTPInterceptor.java:145-148 (`classes15.dex`) & FLOW 12931/12932 Passport token sign directives
         ctx.headers.setdefault("x-tt-bypass-dp", "1")
-        ctx.headers.setdefault("passport-sdk-sign", "x-tt-token")
-        ctx.headers.setdefault("passport-sdk-settings", "x-tt-token")
-        # TTPInterceptor.java:165-168 (`TTTokenUtils.LIZ(url)` fallback when cookie csrf absent)
-        csrf_seed = f"csrf:{ctx.normalized_path}:{did}:{ts}".encode("utf-8")
-        ctx.headers.setdefault("x-tt-passport-csrf-token", hashlib.sha256(csrf_seed).hexdigest()[:32])
-        # TikTokPassportSigner.sign_session (`x-tt-session-sign`) & `x-tt-passport-ticket`
         from .remote_mobile_signer import is_remote_sign_only
 
         if not is_remote_sign_only():
@@ -470,10 +527,6 @@ class StoreRegionPassportEnricher:
                 pass
         tkt_seed = f"ticket:{did}:{ctx.normalized_path}:{ts}".encode("utf-8")
         ctx.headers.setdefault("x-tt-passport-ticket", f"ticket_v2_{hashlib.sha256(tkt_seed).hexdigest()[:32]}")
-        if ctx.sec_uid_cache:
-            first_sec_uid = next(iter(ctx.sec_uid_cache.values()), "")
-            if first_sec_uid:
-                ctx.headers.setdefault("x-tt-store-sec-uid", first_sec_uid)
 
 
 class TabletAndOrientationHardwareEnricher:
@@ -1604,6 +1657,8 @@ class TikTokPersistentCookieJar:
                     merged[k] = v
         if inject_ttreq:
             merged["ttreq"] = self.next_ttreq(url, now_ms=now_ms)
+        if not (host == "tiktok.com" or host.endswith(".tiktok.com")):
+            merged = strip_web_only_cookies(merged)
         return "; ".join(f"{k}={v}" for k, v in merged.items())
 
     def get(self, name: str) -> str:
