@@ -754,6 +754,92 @@ class TikTokSDK:
             prof["secDeviceToken"] = self._sec_device_token
         return prof
 
+    def _persist_valid_sec_device_token(self, raw_tok: Any) -> bool:
+        tok = str(raw_tok or "").strip()
+        if not (0 < len(tok) <= 512 and all(0x20 <= ord(c) <= 0x7E for c in tok)):
+            return False
+        self._sec_device_token = tok
+        if self.store is not None and self.device_id:
+            self.store.update_security_keys(self.device_id, sec_device_token=tok)
+        return True
+
+    def _relay_sdi_http_request(self, req_obj: dict[str, Any], *, timeout: float = 15.0) -> ApiResponse:
+        method = str(req_obj.get("method") or "POST").upper()
+        raw_url = str(req_obj.get("url") or "").strip()
+        request_tag = str(req_obj.get("request_tag") or "").strip()
+        body_b64 = str(req_obj.get("body_b64") or "")
+        parsed = urllib.parse.urlsplit(raw_url)
+        allowed_paths = ("/ms/get_seed", "/sdi/get_token", "/common_config/v1/info", "/ri/report")
+        if (
+            parsed.scheme.lower() != "https"
+            or not is_allowed_tiktok_hostname(parsed.hostname or "", allow_loopback=False)
+            or parsed.path not in allowed_paths
+        ):
+            raise ValueError(f"Refusing unsafe SDI relay request: {raw_url!r}")
+        mssdk_base = validate_tiktok_https_base_url(self.effective_mssdk_host, allow_loopback=False)
+        target_url = f"{mssdk_base}{parsed.path}?{parsed.query}" if parsed.query else f"{mssdk_base}{parsed.path}"
+        headers: dict[str, str] = {
+            "content-type": "application/octet-stream",
+            "accept-encoding": "gzip",
+            "user-agent": self.client.user_agent,
+        }
+        if request_tag:
+            headers["x-tt-request-tag"] = request_tag
+        body_bytes = base64.b64decode(body_b64) if body_b64 else b""
+        return self.client.transport.send(method, target_url, headers, body=body_bytes, timeout=timeout)
+
+    def fetch_sec_device_token(
+        self,
+        *,
+        force: bool = False,
+        include_ri_report: bool = True,
+        timeout: float = 15.0,
+        max_steps: int = 6,
+    ) -> str:
+        if not force and self._sec_device_token:
+            return self._sec_device_token
+        if not self.device_id or not self.install_id:
+            return self._sec_device_token
+        from .remote_mobile_signer import is_cloud_mobile_signing_enabled
+        from .signer import sdi_handshake_continue, sdi_handshake_start
+
+        if not self.client.use_unidbg and not is_cloud_mobile_signing_enabled():
+            return self._sec_device_token
+        res = sdi_handshake_start(
+            device_id=self.device_id,
+            iid=self.install_id,
+            device_profile=self.build_signing_device_profile(),
+            include_ri_report=include_ri_report,
+            sign_server=self.client.sign_server,
+            timeout=timeout,
+        )
+        handshake_token = str(res.get("handshake_token") or res.get("handshake_id") or "").strip()
+        endpoint_url = str(res.get("endpoint_url") or "").strip()
+        for _ in range(max(1, int(max_steps))):
+            self._persist_valid_sec_device_token(res.get("sec_device_token"))
+            if res.get("done"):
+                break
+            req_obj = res.get("request")
+            if not isinstance(req_obj, dict) or not req_obj.get("url") or not handshake_token:
+                break
+            resp = self._relay_sdi_http_request(req_obj, timeout=timeout)
+            status_code = int(resp.status_code or 0)
+            if not (100 <= status_code <= 599):
+                break
+            raw_resp = bytes(resp.body or b"")[:65_536]
+            res = sdi_handshake_continue(
+                handshake_token=handshake_token,
+                status_code=status_code,
+                body_b64=base64.b64encode(raw_resp).decode("ascii"),
+                endpoint_url=endpoint_url,
+                sign_server=self.client.sign_server,
+                timeout=timeout,
+            )
+            handshake_token = str(res.get("handshake_token") or res.get("handshake_id") or handshake_token).strip()
+            endpoint_url = str(res.get("endpoint_url") or endpoint_url).strip()
+        self._persist_valid_sec_device_token(res.get("sec_device_token"))
+        return self._sec_device_token
+
     @property
     def transport(self) -> Any:
         return self.client.transport
@@ -1194,6 +1280,23 @@ class TikTokSDK:
                 redact_lease_tokens(redact_proxy_url(str(exc))),
             )
             summary["steps"]["tnc_get_domains_v5"] = 0
+        from .remote_mobile_signer import is_cloud_mobile_signing_enabled
+
+        if (
+            not self._sec_device_token
+            and self.device_id
+            and self.install_id
+            and (self.client.use_unidbg or is_cloud_mobile_signing_enabled())
+        ):
+            try:
+                tok = self.fetch_sec_device_token()
+                summary["steps"]["sdi_get_token"] = bool(tok)
+            except Exception as exc:
+                logging.getLogger(__name__).debug(
+                    "fetch_sec_device_token skipped during bootstrap: %s",
+                    redact_lease_tokens(redact_proxy_url(str(exc))),
+                )
+                summary["steps"]["sdi_get_token"] = False
         r_set = self.call_catalog("settings_v3", params={"googleServiceEnable": "1"})
         summary["steps"]["settings_v3"] = r_set.status_code
 
@@ -1335,10 +1438,18 @@ class TikTokSDK:
                 for act in actions:
                     if not isinstance(act, dict):
                         continue
+                    sinfo = act.get("strategy_info")
+                    if isinstance(sinfo, dict):
+                        for orig, target in sinfo.items():
+                            _consider(str(orig), target)
                     param = act.get("param")
                     if not isinstance(param, dict):
                         continue
                     svc = str(param.get("service_name") or "")
+                    p_sinfo = param.get("strategy_info")
+                    if isinstance(p_sinfo, dict):
+                        for orig, target in p_sinfo.items():
+                            _consider(f"{svc} {orig}", target)
                     for map_key in ("host_map", "dispatch_map", "host_replace_map"):
                         inner_map = param.get(map_key)
                         if isinstance(inner_map, dict):
@@ -1515,6 +1626,15 @@ class TikTokSDK:
         cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
         idc = self._store_idc or cookies.get("store-idc", "")
         return resolve_regional_host(region=self.profile.region, store_idc=idc, host_type="log")
+
+    @property
+    def effective_mssdk_host(self) -> str:
+        tnc_mssdk = self._tnc_host_map.get("mssdk", "")
+        if tnc_mssdk:
+            return tnc_mssdk
+        cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+        idc = self._store_idc or cookies.get("store-idc", "")
+        return resolve_regional_host(region=self.profile.region, store_idc=idc, host_type="mssdk")
 
     @staticmethod
     def _is_actionable_idc_switch(raw_hdr: str | None) -> bool:
@@ -4652,6 +4772,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--bootstrap", action="store_true", help="Run 4-step post-registration trust bootstrap")
     p_reg.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
     p_reg.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
+    p_reg.add_argument("--preset-index", type=int, default=None, help="Optional OEM catalog preset index (0..88)")
+    p_reg.add_argument("--model", default=None, help="Optional OEM model name from catalog")
+
+    sub.add_parser("oem-catalog", help="List user-safe OEM device catalog (89 specs)")
 
     p_reinstall = sub.add_parser("reinstall", help="Simulate pm clear on saved device and re-register IID")
     p_reinstall.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
@@ -5166,6 +5290,43 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         print(json.dumps(sdk.hardware_dna_matrix(), indent=2, ensure_ascii=False))
         return 0
+    if args.cmd == "oem-catalog":
+        from .oem_catalog import pick_retail_sku
+
+        brand_map = {
+            "samsung": "Samsung",
+            "google": "Google",
+            "motorola": "Motorola",
+        }
+        region_map = {
+            "Samsung": ["US", "EU", "SEA", "LATAM"],
+            "Google": ["US", "EU"],
+            "Motorola": ["US", "LATAM"],
+            "OnePlus": ["US", "EU", "SEA"],
+            "Nothing": ["EU", "US", "SEA"],
+            "Xiaomi": ["SEA", "EU", "LATAM"],
+            "Redmi": ["SEA", "LATAM", "EU"],
+            "POCO": ["SEA", "LATAM", "EU"],
+            "OPPO": ["SEA", "EU"],
+            "realme": ["SEA", "LATAM"],
+        }
+        devices = []
+        for idx, spec in enumerate(get_authentic_oem_pool()):
+            norm_brand = brand_map.get(spec.brand.lower(), spec.brand)
+            ram_kb, storage_b = pick_retail_sku(spec)
+            devices.append(
+                {
+                    "preset_index": idx,
+                    "brand": norm_brand,
+                    "model": spec.model,
+                    "os_version": spec.os_version,
+                    "ram_gb": int(round(ram_kb / 1_000_000)),
+                    "storage_gb": int(storage_b // 1_000_000_000),
+                    "recommended_regions": region_map.get(norm_brand, ["US", "EU", "SEA"]),
+                }
+            )
+        print(json.dumps({"success": True, "count": len(devices), "devices": devices}, ensure_ascii=False))
+        return 0
     if args.cmd == "audit-hardware":
         sdk = TikTokSDK.from_store(region=args.region, db_path=args.db, device_id=args.device_id, auto_register=False, seed=getattr(args, "seed", None))
         payload = sdk.audit_hardware().to_dict()
@@ -5308,6 +5469,13 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
     if args.cmd == "register":
         reg_proxy = _require_proxy_if_enforced(resolve_secret_cli_arg(None, getattr(args, "proxy_file", None)), args)
+        template_index = getattr(args, "preset_index", None)
+        if template_index is None and getattr(args, "model", None):
+            target_model = args.model.strip().lower()
+            for idx, spec in enumerate(get_authentic_oem_pool()):
+                if spec.model.lower() == target_model:
+                    template_index = idx
+                    break
         if args.fresh:
             probe_fresh_proxy = bool(
                 reg_proxy
@@ -5316,6 +5484,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             sdk = TikTokSDK(
                 profile=generate_realistic_device(
                     region=args.region,
+                    template_index=template_index,
                     proxy_url=reg_proxy,
                     seed=getattr(args, "seed", None),
                     probe_live=probe_fresh_proxy,

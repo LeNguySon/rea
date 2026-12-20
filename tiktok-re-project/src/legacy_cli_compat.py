@@ -67,7 +67,7 @@ from .feature_suites import (
     VideoUploadProgress,
     VideoUploadTask,
 )
-from .hardware_dna import AUTHENTIC_OEM_SPECS, select_authentic_oem_spec
+from .hardware_dna import AUTHENTIC_OEM_SPECS, get_authentic_oem_pool, select_authentic_oem_spec
 from .signer import DEFAULT_WEB_UA, TikTokWebSigner
 from .ttencrypt import compute_x_ss_stub, tt_encrypt
 
@@ -79,7 +79,7 @@ if TYPE_CHECKING:
 # ============================================================================
 
 AUTHENTIC_DEVICE_CATALOG: Final[dict[str, dict[str, Any]]] = {
-    spec.model: asdict(spec) for spec in AUTHENTIC_OEM_SPECS
+    spec.model: asdict(spec) for spec in get_authentic_oem_pool()
 }
 
 _KNOWN_CREATOR_SCENES: Final[dict[str, tuple[str, str]]] = {
@@ -231,21 +231,33 @@ def synthesize_device_profile(
     target_soc: str = "",
     model_key: str = "",
     region: str = "US",
+    preset_index: int | None = None,
 ) -> SynthesizedLegacyProfile:
     """Synthesize a deterministic Snapdragon/Exynos device profile compatible with both
     `androiky-cli synthesize` and `D:\\TictokUpload411` (`DeviceDnaService.generate`)."""
-    eff_seed = f"{profile_id}:{seed}:{target_soc or soc}:{model_key}"
-    prof = generate_realistic_device(region=region, seed=eff_seed)
+    pool = get_authentic_oem_pool()
+    template_index = preset_index
+    if template_index is None and model_key:
+        target_m = model_key.strip().lower()
+        for idx, sp in enumerate(pool):
+            if sp.model.lower() == target_m:
+                template_index = idx
+                break
+    eff_seed = f"{profile_id}:{seed}:{target_soc or soc}:{model_key}:{template_index}"
+    prof = generate_realistic_device(region=region, template_index=template_index, seed=eff_seed)
     eff_soc = (target_soc or soc).upper()
-    oem = next(
-        (
-            sp
-            for sp in AUTHENTIC_OEM_SPECS
-            if (model_key and sp.model == model_key)
-            or (not model_key and eff_soc == "SM8650" and sp.model == "SM-S928B")
-        ),
-        AUTHENTIC_OEM_SPECS[0],
-    )
+    if template_index is not None and 0 <= template_index < len(pool):
+        oem = pool[template_index]
+    else:
+        oem = next(
+            (
+                sp
+                for sp in pool
+                if (model_key and sp.model == model_key)
+                or (not model_key and eff_soc == "SM8650" and sp.model == "SM-S928B")
+            ),
+            pool[0],
+        )
     model_str = model_key or oem.model or prof.device_model
     w, h = prof.width_px, prof.height_px
     bt_bytes = [int(x, 16) for x in prof.mac_address.split(":")]
@@ -1422,6 +1434,8 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     syn_p.add_argument("--seed", type=str, default="master-seed-v1.1")
     syn_p.add_argument("--soc", type=str, default="SM8650")
     syn_p.add_argument("--region", type=str, default="US")
+    syn_p.add_argument("--preset-index", type=int, default=None)
+    syn_p.add_argument("--model", type=str, default=None)
 
 
 LEGACY_CLI_COMMANDS: Final[frozenset[str]] = frozenset({
@@ -2812,14 +2826,26 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
 
     if cmd == "synthesize":
         region = getattr(args, "region", "US") or "US"
-        eff_seed = f"{args.profile_id}:{args.seed}:{args.soc}:"
-        full = generate_realistic_device(region=region, seed=eff_seed)
+        pool = get_authentic_oem_pool()
+        template_index = getattr(args, "preset_index", None)
+        model_arg = getattr(args, "model", None)
+        if template_index is None and model_arg:
+            target_m = model_arg.strip().lower()
+            for idx, sp in enumerate(pool):
+                if sp.model.lower() == target_m:
+                    template_index = idx
+                    break
+        eff_seed = f"{args.profile_id}:{args.seed}:{args.soc}:{model_arg or ''}:{template_index}"
+        full = generate_realistic_device(region=region, template_index=template_index, seed=eff_seed)
         did = generate_dynamic_device_id(full.openudid)
         iid = generate_dynamic_install_id(full.openudid)
-        oem = next(
-            (sp for sp in AUTHENTIC_OEM_SPECS if sp.model == full.device_model),
-            AUTHENTIC_OEM_SPECS[0],
-        )
+        if template_index is not None and 0 <= template_index < len(pool):
+            oem = pool[template_index]
+        else:
+            oem = next(
+                (sp for sp in pool if sp.model == full.device_model),
+                pool[0],
+            )
         prof_dict = asdict(full)
         out = {
             "profile_id": args.profile_id,
