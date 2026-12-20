@@ -415,6 +415,404 @@ class TestDeviceRegistrationHardening(unittest.TestCase):
             )
             self.assertIsNone(bundle["1_dsign_device_guard_request"])
 
+    def test_reinstall_preserves_non_default_carrier_timezone_and_warmup_stage_without_geo_cache(self) -> None:
+        MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+        cases = (
+            ("VN", "Vinaphone", "45202", "Asia/Ho_Chi_Minh", "198.51.100.11:8080:u:p", "7493333333333333101", "7493333333333333201"),
+            ("US", "AT&T", "310410", "America/Los_Angeles", "198.51.100.12:8080:u:p", "7493333333333333102", "7493333333333333202"),
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                for cc, carrier, mcc_mnc, tz_name, proxy_raw, did, iid in cases:
+                    db_path = Path(tmp) / f"reinstall_{cc}.sqlite"
+                    store = DeviceStore(db_path)
+                    fake_geo = {
+                        "ip": proxy_raw.split(":", 1)[0],
+                        "country": cc,
+                        "org": f"AS1000 {carrier}",
+                        "timezone": tz_name,
+                    }
+                    with (
+                        patch.object(MobileCarrierProxySynchronizer, "probe_proxy_geo_live", return_value=fake_geo),
+                        patch.object(
+                            TikTokDeviceRegistrar,
+                            "register_device",
+                            return_value=DeviceRegistrationResult(
+                                device_id=did,
+                                install_id=iid,
+                                cdid="11111111-2222-4333-8444-777777777777",
+                                openudid="477e8d0361c88042",
+                                store_idc="alisg" if cc == "VN" else "maliva",
+                                store_country=cc.lower(),
+                                new_user=True,
+                            ),
+                        ),
+                    ):
+                        sdk = TikTokSDK.from_store(
+                            region=cc,
+                            db_path=db_path,
+                            auto_register=True,
+                            proxy=proxy_raw,
+                            use_unidbg=False,
+                            fallback_python=True,
+                            seed=f"reinstall_keep_{cc}",
+                        )
+                        store.update_trust(did, delta=10, event="bootstrapped", warmup_stage=2)
+
+                    MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+                    with patch.object(
+                        TikTokDeviceRegistrar,
+                        "register_device",
+                        return_value=DeviceRegistrationResult(
+                            device_id=did,
+                            install_id=iid,
+                            cdid="22222222-3333-4444-8555-888888888888",
+                            openudid="477e8d0361c88042",
+                            store_idc="alisg" if cc == "VN" else "maliva",
+                            store_country=cc.lower(),
+                            new_user=False,
+                        ),
+                    ):
+                        reloaded = TikTokSDK.from_store(
+                            region=cc,
+                            db_path=db_path,
+                            device_id=did,
+                            auto_register=False,
+                            proxy=proxy_raw,
+                            use_unidbg=False,
+                            fallback_python=True,
+                        )
+                        reloaded.reinstall_clear()
+
+                    stored = store.get(did)
+                    assert stored is not None
+                    self.assertEqual(stored.profile.carrier, carrier)
+                    self.assertEqual(stored.profile.mcc_mnc, mcc_mnc)
+                    self.assertEqual(stored.profile.tz_name, tz_name)
+                    self.assertGreaterEqual(stored.warmup_stage, 2)
+        finally:
+            MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+
+    def test_cli_register_emits_proxy_geo_verified_and_profile_hardware_dna_hash(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from src import sdk as sdk_mod
+
+        MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+        fake_geo = {
+            "ip": "198.51.100.55",
+            "country": "VN",
+            "org": "AS45899 VNPT Vinaphone",
+            "timezone": "Asia/Ho_Chi_Minh",
+        }
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "cli_reg.sqlite"
+                proxy_file = Path(tmp) / "proxy.txt"
+                proxy_file.write_text("http://u:p@198.51.100.55:8080", encoding="utf-8")
+                buf = io.StringIO()
+                with (
+                    patch.object(MobileCarrierProxySynchronizer, "probe_proxy_geo_live", return_value=fake_geo),
+                    patch.object(
+                        TikTokDeviceRegistrar,
+                        "register_device",
+                        return_value=DeviceRegistrationResult(
+                            device_id="7494444444444444111",
+                            install_id="7494444444444444222",
+                            cdid="33333333-4444-4555-8666-999999999999",
+                            openudid="577e8d0361c88043",
+                            store_idc="alisg",
+                            store_country="vn",
+                            new_user=True,
+                        ),
+                    ),
+                    redirect_stdout(buf),
+                ):
+                    rc = sdk_mod.main([
+                        "--db", str(db_path),
+                        "--region", "US",
+                        "register", "--fresh",
+                        "--proxy-file", str(proxy_file),
+                        "--require-proxy",
+                    ])
+                self.assertEqual(rc, 0)
+                out = json.loads(buf.getvalue())
+                self.assertIs(out.get("proxy_geo_verified"), True)
+                self.assertEqual(len(str((out.get("profile") or {}).get("hardware_dna_hash") or "")), 64)
+        finally:
+            MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+
+    def test_proxy_bind_region_mismatch_error_redacts_proxy_credentials(self) -> None:
+        from src.proxy_manager import ProxyBinding
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "proxy_redact.sqlite"
+            store = DeviceStore(db_path)
+            prof = generate_realistic_device(region="VN", seed="vn_redact_bind")
+            reg = DeviceRegistrationResult(
+                device_id="7495555555555555111",
+                install_id="7495555555555555222",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+            )
+            store.save(prof, reg)
+            mgr = ProxyBinding(store)
+            secret_proxy = "http://secretUser42:secretPass99@198.51.100.70:8080"
+            mgr.register_proxy(secret_proxy, region="US")
+            with self.assertRaises(ValueError) as ctx:
+                mgr.bind("7495555555555555111", secret_proxy, expected_region="VN", sync_hardware=False)
+            self.assertNotIn("secretUser42", str(ctx.exception))
+            self.assertNotIn("secretPass99", str(ctx.exception))
+
+    def test_probe_proxy_geo_live_falls_back_to_ipwhois_on_ipinfo_429_via_same_proxy(self) -> None:
+        MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+        requested_urls: list[str] = []
+        seen_proxies: list[str] = []
+
+        class _Resp:
+            def __init__(self, code: int, payload: dict[str, object]) -> None:
+                self.status_code = code
+                self._payload = payload
+
+            def json(self) -> dict[str, object]:
+                return self._payload
+
+        class _FakePrimpClient:
+            def __init__(self, **kwargs: object) -> None:
+                self.headers: dict[str, str] = {}
+                seen_proxies.append(str(kwargs.get("proxy") or ""))
+
+            def get(self, url: str, **kwargs: object) -> _Resp:
+                requested_urls.append(url)
+                if "ipinfo.io" in url:
+                    return _Resp(429, {"error": "rate_limited"})
+                return _Resp(
+                    200,
+                    {
+                        "success": True,
+                        "ip": "198.51.100.9",
+                        "country_code": "VN",
+                        "connection": {"org": "VNPT Vinaphone"},
+                        "timezone": {"id": "Asia/Ho_Chi_Minh"},
+                    },
+                )
+
+        try:
+            with patch("primp.Client", _FakePrimpClient):
+                res = MobileCarrierProxySynchronizer.probe_proxy_geo_live(
+                    "http://u:p@198.51.100.9:8080",
+                    timeout=2.0,
+                )
+            self.assertEqual(res.get("country"), "VN")
+            self.assertEqual(res.get("org"), "VNPT Vinaphone")
+            self.assertEqual(res.get("timezone"), "Asia/Ho_Chi_Minh")
+            self.assertEqual(len(requested_urls), 2)
+            self.assertEqual(seen_proxies, ["http://u:p@198.51.100.9:8080"])
+
+            class _TimeoutFirstClient:
+                def __init__(self, **kwargs: object) -> None:
+                    self.headers: dict[str, str] = {}
+
+                def get(self, url: str, **kwargs: object) -> _Resp:
+                    if "ipinfo.io" in url:
+                        raise TimeoutError("ipinfo timed out via http://u:p@198.51.100.9:8080")
+                    return _Resp(
+                        200,
+                        {
+                            "success": True,
+                            "ip": "198.51.100.10",
+                            "country_code": "DE",
+                            "connection": {"isp": "Deutsche Telekom"},
+                            "timezone": {"id": "Europe/Berlin"},
+                        },
+                    )
+
+            with patch("primp.Client", _TimeoutFirstClient):
+                res_to = MobileCarrierProxySynchronizer.probe_proxy_geo_live(
+                    "http://u:p@198.51.100.10:8080",
+                    timeout=2.0,
+                )
+            self.assertEqual(res_to.get("country"), "DE")
+            self.assertEqual(res_to.get("org"), "Deutsche Telekom")
+            self.assertEqual(res_to.get("timezone"), "Europe/Berlin")
+        finally:
+            MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+
+    def test_register_device_defaults_to_encrypted_body(self) -> None:
+        import inspect
+
+        default_val = inspect.signature(TikTokDeviceRegistrar.register_device).parameters["encrypt_body"].default
+        self.assertIs(default_val, True)
+
+    def test_parse_geo_probe_payload_rejects_null_coercion_bad_ip_and_bounds_lengths(self) -> None:
+        self.assertEqual(MobileCarrierProxySynchronizer._parse_geo_probe_payload({"success": False, "ip": "1.1.1.1"}), {})
+        parsed = MobileCarrierProxySynchronizer._parse_geo_probe_payload(
+            {
+                "ip": "not-an-ip",
+                "country": None,
+                "country_code": None,
+                "org": None,
+                "connection": {"org": "X" * 400},
+                "timezone": {"id": "Asia/" + ("T" * 100)},
+            }
+        )
+        self.assertEqual(parsed, {})
+        valid_partial = MobileCarrierProxySynchronizer._parse_geo_probe_payload(
+            {
+                "ip": "198.51.100.42",
+                "country": None,
+                "org": None,
+                "connection": {"org": "X" * 400},
+                "timezone": {"id": "Asia/" + ("T" * 100)},
+            }
+        )
+        self.assertEqual(valid_partial["ip"], "198.51.100.42")
+        self.assertEqual(valid_partial["country"], "")
+        self.assertEqual(len(valid_partial["org"]), 256)
+        self.assertEqual(len(valid_partial["timezone"]), 64)
+        self.assertNotIn("None", valid_partial.values())
+
+    def test_probe_proxy_geo_live_falls_through_on_countryless_200_and_returns_partial_if_all_lack_country(self) -> None:
+        MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+
+        class _Resp:
+            def __init__(self, code: int, payload: dict[str, object]) -> None:
+                self.status_code = code
+                self._payload = payload
+
+            def json(self) -> dict[str, object]:
+                return self._payload
+
+        seen_fallback: list[str] = []
+
+        class _FallbackClient:
+            def __init__(self, **kwargs: object) -> None:
+                self.headers: dict[str, str] = {}
+                self.closed = False
+
+            def get(self, url: str, **kwargs: object) -> _Resp:
+                seen_fallback.append(url)
+                if "ipinfo.io" in url:
+                    return _Resp(200, {"ip": "198.51.100.20", "country": None})
+                return _Resp(
+                    200,
+                    {
+                        "success": True,
+                        "ip": "198.51.100.20",
+                        "country_code": "JP",
+                        "connection": {"org": "NTT Communications"},
+                        "timezone": {"id": "Asia/Tokyo"},
+                    },
+                )
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _AllCountrylessClient:
+            def __init__(self, **kwargs: object) -> None:
+                self.headers: dict[str, str] = {}
+
+            def get(self, url: str, **kwargs: object) -> _Resp:
+                return _Resp(200, {"ip": "198.51.100.21"})
+
+        try:
+            with patch("primp.Client", _FallbackClient):
+                res = MobileCarrierProxySynchronizer.probe_proxy_geo_live("http://u:p@198.51.100.20:8080", timeout=2.0)
+            self.assertEqual(len(seen_fallback), 2)
+            self.assertEqual(res["country"], "JP")
+            self.assertEqual(res["timezone"], "Asia/Tokyo")
+
+            with patch("primp.Client", _AllCountrylessClient):
+                partial = MobileCarrierProxySynchronizer.probe_proxy_geo_live("http://u:p@198.51.100.21:8080", timeout=2.0)
+            self.assertEqual(partial["ip"], "198.51.100.21")
+            self.assertEqual(partial["country"], "")
+        finally:
+            MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+
+    def test_redact_proxy_url_and_validate_proxy_region_redact_embedded_credentials(self) -> None:
+        import logging
+        from src.proxy_manager import ProxyBinding, redact_proxy_url
+
+        samples = (
+            ("http://u:p word'q@198.51.100.1:8080", ("p word'q",)),
+            ("http://user1:pa/ss@word@127.0.0.1:9", ("user1", "pa/ss", "word")),
+            (
+                "failed http://alice:pwOne@198.51.100.1:8080 and http://bob:pwTwo@198.51.100.2:8080",
+                ("alice", "pwOne", "bob", "pwTwo"),
+            ),
+            ("proxy http://userA:passA@1.2.3.4:8080: connection refused", ("userA", "passA")),
+            ("ConnectError(<http://userB:passB@1.2.3.4:8080>)", ("userB", "passB")),
+            ("proxy http://userC:passC@1.2.3.4:8080] failed", ("userC", "passC")),
+            ("http://myuser:mypass@1.2.3.4:8080:extra", ("myuser", "mypass")),
+            ("proxy err 198.51.100.9:8080:uName:sSecret99 timeout", ("uName", "sSecret99")),
+            ("wrapped <198.51.100.9:8080:uWrap:sWrap99>", ("uWrap", "sWrap99")),
+        )
+        for raw, forbidden in samples:
+            out = redact_proxy_url(raw)
+            for token in forbidden:
+                self.assertNotIn(token, out)
+
+        import time as _time
+
+        for label, payload in (
+            ("50k_a", "http://" + ("a" * 50_000)),
+            ("50k_shorthand", "a." * 25_000),
+            ("30k_ipv6_prefix", "http://" + ("@[a" * 10_000)),
+        ):
+            t0 = _time.perf_counter()
+            out = redact_proxy_url(payload)
+            elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+            self.assertIsInstance(out, str)
+            self.assertLess(elapsed_ms, 50.0, f"{label} took {elapsed_ms:.2f} ms")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeviceStore(Path(tmp) / "geo_redact.sqlite")
+            mgr = ProxyBinding(store)
+            secret_proxy = "http://geoUser7:geoPass88@198.51.100.50:8080"
+            mgr.register_proxy(secret_proxy, region="US")
+            with patch(
+                "urllib.request.build_opener",
+                side_effect=RuntimeError(f"boom via {secret_proxy} and 198.51.100.50:8080:geoUser7:geoPass88"),
+            ):
+                with self.assertLogs("src.proxy_manager", level=logging.WARNING) as cm:
+                    ok = mgr.validate_proxy_region(secret_proxy, "US", probe_online=True, timeout=0.1)
+            self.assertFalse(ok)
+            joined = "\n".join(cm.output)
+            self.assertNotIn("geoUser7", joined)
+            self.assertNotIn("geoPass88", joined)
+
+    def test_is_proxy_geo_verified_require_live_and_monotonic_warmup(self) -> None:
+        MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+        hint_proxy = "http://user-country-vn:pass@198.51.100.60:8080"
+        try:
+            self.assertTrue(MobileCarrierProxySynchronizer.is_proxy_geo_verified(hint_proxy))
+            self.assertFalse(MobileCarrierProxySynchronizer.is_proxy_geo_verified(hint_proxy, require_live=True))
+            with patch.object(
+                MobileCarrierProxySynchronizer,
+                "probe_proxy_geo_live",
+                return_value={"ip": "198.51.100.60", "country": "VN", "org": "VNPT", "timezone": "Asia/Ho_Chi_Minh"},
+            ):
+                MobileCarrierProxySynchronizer.resolve_proxy_network_profile(
+                    hint_proxy,
+                    default_region="US",
+                    probe_live=True,
+                )
+            self.assertTrue(MobileCarrierProxySynchronizer.is_proxy_geo_verified(hint_proxy, require_live=True))
+        finally:
+            MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeviceStore(Path(tmp) / "mono_warmup.sqlite")
+            prof = generate_realistic_device(region="VN", seed="mono_warmup_seed")
+            did = "7496666666666666111"
+            store.save(prof, DeviceRegistrationResult(device_id=did, install_id="7496666666666666222", cdid=prof.cdid, openudid=prof.openudid))
+            store.update_trust(did, delta=10, warmup_stage=3, monotonic_warmup=True)
+            store.update_trust(did, delta=5, warmup_stage=1, monotonic_warmup=True)
+            dev = store.get(did)
+            assert dev is not None
+            self.assertEqual(dev.warmup_stage, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 import hashlib
+import ipaddress
 import json
 import logging
 import random as _random
@@ -462,11 +463,11 @@ class MobileCarrierProxySynchronizer:
         return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
     @classmethod
-    def is_proxy_geo_verified(cls, proxy_url: str | None) -> bool:
+    def is_proxy_geo_verified(cls, proxy_url: str | None, *, require_live: bool = False) -> bool:
         raw = (proxy_url or "").strip()
         if not raw:
             return False
-        if cls.proxy_url_has_explicit_region_or_carrier_hint(raw):
+        if not require_live and cls.proxy_url_has_explicit_region_or_carrier_hint(raw):
             return True
         cache_key = cls._canonical_geo_cache_key(raw)
         now_mono = time.monotonic()
@@ -545,16 +546,64 @@ class MobileCarrierProxySynchronizer:
         synth_mcc = str(600 + (int.from_bytes(digest[:2], "big") % 199))
         return CarrierSpec(reg, f"Carrier-{reg}", synth_mcc, "01", "en", "UTC", 0, ())
 
+    @staticmethod
+    def _clean_ip(raw: Any) -> str:
+        if not isinstance(raw, str):
+            return ""
+        candidate = raw.strip()
+        if not candidate or len(candidate) > 64:
+            return ""
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            return ""
+
+    @classmethod
+    def _parse_geo_probe_payload(cls, data: Any) -> dict[str, str]:
+        if not isinstance(data, dict) or data.get("success") is False:
+            return {}
+        ip = cls._clean_ip(data.get("ip"))
+        raw_country = data.get("country")
+        if not isinstance(raw_country, str) or not raw_country.strip():
+            raw_country = data.get("country_code")
+        raw_cc = raw_country.strip().upper() if isinstance(raw_country, str) else ""
+        cc = raw_cc if (len(raw_cc) == 2 and raw_cc.isascii() and raw_cc.isalpha()) else ""
+        if cc == "UK":
+            cc = "GB"
+        raw_org = data.get("org")
+        org = raw_org.strip() if isinstance(raw_org, str) else ""
+        if not org and isinstance(data.get("connection"), dict):
+            conn = data["connection"]
+            alt_org = conn.get("org")
+            if not isinstance(alt_org, str) or not alt_org.strip():
+                alt_org = conn.get("isp")
+            org = alt_org.strip() if isinstance(alt_org, str) else ""
+        raw_tz = data.get("timezone")
+        if isinstance(raw_tz, dict):
+            tz_val = raw_tz.get("id")
+            tz = tz_val.strip() if isinstance(tz_val, str) else ""
+        else:
+            tz = raw_tz.strip() if isinstance(raw_tz, str) else ""
+        if not ip and not cc:
+            return {}
+        return {
+            "ip": ip,
+            "country": cc,
+            "org": org[:256],
+            "timezone": tz[:64],
+        }
+
     @classmethod
     def probe_proxy_geo_live(cls, proxy_url: str, timeout: float = 4.0) -> dict[str, str]:
-        """Probe live proxy egress IP, ISO country code, and ASN/ISP organization via `ipinfo.io/json`."""
+        """Probe live proxy egress IP, ISO country code, and ASN/ISP organization via `ipinfo.io` / `ipwho.is`."""
         from .transport_pipeline import normalize_proxy_url_for_remote_dns
 
         norm = validate_proxy_url(proxy_url)
         eff_proxy = normalize_proxy_url_for_remote_dns(norm) or norm
+        endpoints = ("https://ipinfo.io/json", "https://ipwho.is/")
+        hdrs = {"User-Agent": "curl/8.4.0", "Accept": "application/json"}
+        partial: dict[str, str] = {}
         try:
-            status_code = 0
-            data: Any = None
             try:
                 import primp
 
@@ -565,52 +614,81 @@ class MobileCarrierProxySynchronizer:
                     follow_redirects=False,
                 )
                 client.headers = {}
-                resp = client.get(
-                    "https://ipinfo.io/json",
-                    headers={"User-Agent": "curl/8.4.0", "Accept": "application/json"},
-                )
-                status_code = int(getattr(resp, "status_code", 200) or 0)
-                if status_code == 200:
-                    data = resp.json()
+                try:
+                    for endpoint in endpoints:
+                        try:
+                            resp = client.get(endpoint, headers=hdrs)
+                            status = int(getattr(resp, "status_code", 0) or 0)
+                            if status == 200:
+                                parsed = cls._parse_geo_probe_payload(resp.json())
+                                if parsed.get("country"):
+                                    return parsed
+                                if parsed and not partial:
+                                    partial = parsed
+                            else:
+                                logger.debug(
+                                    "Live proxy GeoIP/ASN probe %s returned HTTP %s for %s",
+                                    endpoint,
+                                    status,
+                                    redact_proxy_url(norm),
+                                )
+                        except Exception as ep_exc:
+                            logger.debug(
+                                "Live proxy GeoIP/ASN probe %s failed for %s: %s",
+                                endpoint,
+                                redact_proxy_url(norm),
+                                redact_proxy_url(str(ep_exc)),
+                            )
+                finally:
+                    close_fn = getattr(client, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception as close_exc:
+                            logger.debug("Closing GeoIP probe client failed: %s", redact_proxy_url(str(close_exc)))
             except ImportError:
                 import requests  # type: ignore[import-untyped]
 
                 with requests.Session() as sess:
                     sess.trust_env = False
-                    resp_req = sess.get(
-                        "https://ipinfo.io/json",
-                        headers={"User-Agent": "curl/8.4.0", "Accept": "application/json"},
-                        proxies={"http": eff_proxy, "https": eff_proxy},
-                        timeout=timeout,
-                        allow_redirects=False,
-                    )
-                    status_code = int(resp_req.status_code)
-                    if status_code == 200:
-                        data = resp_req.json()
-            if status_code != 200 or not isinstance(data, dict):
-                return {}
-            ip = str(data.get("ip", "")).strip()
-            raw_cc = str(data.get("country", "")).strip().upper()
-            cc = raw_cc if (len(raw_cc) == 2 and raw_cc.isascii() and raw_cc.isalpha()) else ""
-            if cc == "UK":
-                cc = "GB"
-            org = str(data.get("org", "")).strip()
-            tz = str(data.get("timezone", "")).strip()
-            if not ip and not cc:
-                return {}
-            return {
-                "ip": ip,
-                "country": cc,
-                "org": org,
-                "timezone": tz,
-            }
+                    for endpoint in endpoints:
+                        try:
+                            resp_req = sess.get(
+                                endpoint,
+                                headers=hdrs,
+                                proxies={"http": eff_proxy, "https": eff_proxy},
+                                timeout=timeout,
+                                allow_redirects=False,
+                            )
+                            status = int(resp_req.status_code)
+                            if status == 200:
+                                parsed = cls._parse_geo_probe_payload(resp_req.json())
+                                if parsed.get("country"):
+                                    return parsed
+                                if parsed and not partial:
+                                    partial = parsed
+                            else:
+                                logger.debug(
+                                    "Live proxy GeoIP/ASN probe %s returned HTTP %s for %s",
+                                    endpoint,
+                                    status,
+                                    redact_proxy_url(norm),
+                                )
+                        except Exception as ep_exc:
+                            logger.debug(
+                                "Live proxy GeoIP/ASN probe %s failed for %s: %s",
+                                endpoint,
+                                redact_proxy_url(norm),
+                                redact_proxy_url(str(ep_exc)),
+                            )
+            return partial
         except Exception as exc:
             logger.debug(
                 "Live proxy GeoIP/ASN probe skipped/failed for %s: %s",
                 redact_proxy_url(norm),
                 redact_proxy_url(str(exc)),
             )
-            return {}
+            return partial
 
     @staticmethod
     def _resolve_iana_tz_offset(
@@ -770,6 +848,11 @@ def align_profile_with_proxy(
         )
         else generate_luhn_iccid(net_prof.region, net_prof.mcc_mnc, rng=sim_rng)
     )
+    keep_tz = (
+        profile.region.upper() == net_prof.region.upper()
+        and not net_prof.egress_ip
+        and bool(profile.tz_name)
+    )
     aligned = replace(
         profile,
         region=net_prof.region,
@@ -779,8 +862,8 @@ def align_profile_with_proxy(
         mcc_mnc=net_prof.mcc_mnc,
         carrier_region_v2=net_prof.mcc,
         language=net_prof.language,
-        tz_name=net_prof.tz_name,
-        tz_offset=net_prof.tz_offset,
+        tz_name=profile.tz_name if keep_tz else net_prof.tz_name,
+        tz_offset=profile.tz_offset if keep_tz else net_prof.tz_offset,
         sim_serial_iccid=new_iccid,
         access=net_prof.access,
         ac2=net_prof.ac2,
@@ -804,20 +887,33 @@ class ProxyRecord:
     mcc_mnc: str = ""
 
 
+_SCHEME_SPLIT_RE: Final = re.compile(r"((?<![A-Za-z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]{0,15}://)")
+_CHUNK_USERINFO_RE: Final = re.compile(
+    r"^[^\r\n]+@(?=(?:\[[0-9a-fA-F:]{1,45}\]|[A-Za-z0-9.-]+)(?::\d+)?(?![A-Za-z0-9.-]))"
+)
+_STANDALONE_SHORTHAND_RE: Final = re.compile(r"[A-Za-z0-9.-]+:\d+:[^:\s]+:.+")
+_EMBEDDED_SHORTHAND_RE: Final = re.compile(
+    r"(?<![A-Za-z0-9.:/@-])((?:\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,12}):\d{1,5}):[^:\s'\"]+:[^\s'\",;)>\]}]+"
+)
+
+
 def redact_proxy_url(proxy_url: str | None) -> str:
     if not proxy_url:
         return ""
     text = str(proxy_url)
-    redacted = re.sub(
-        r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s'\"]+@(?=[A-Za-z0-9.\[\]-]+(?::\d+)?)",
-        r"\1***:***@",
-        text,
-    )
+    chunks = _SCHEME_SPLIT_RE.split(text)
+    if len(chunks) > 1:
+        for idx in range(2, len(chunks), 2):
+            if "@" in chunks[idx]:
+                chunks[idx] = _CHUNK_USERINFO_RE.sub("***:***@", chunks[idx], count=1)
+        redacted = "".join(chunks)
+    else:
+        redacted = text
     stripped = redacted.strip()
-    if "://" not in stripped and re.fullmatch(r"[A-Za-z0-9.-]+:\d+:[^:\s]+:.+", stripped):
+    if "://" not in stripped and _STANDALONE_SHORTHAND_RE.fullmatch(stripped):
         parts = stripped.split(":", 3)
         return f"{parts[0]}:{parts[1]}:***:***"
-    return redacted
+    return _EMBEDDED_SHORTHAND_RE.sub(r"\1:***:***", redacted)
 
 
 def validate_proxy_url(proxy_url: str) -> str:
@@ -965,7 +1061,7 @@ class ProxyBinding:
             if row is not None:
                 if row["region"].upper() != target_region:
                     raise ValueError(
-                        f"Proxy {norm} is registered for region {row['region']}, "
+                        f"Proxy {redact_proxy_url(norm)} is registered for region {row['region']}, "
                         f"cannot bind to {target_region} device {device_id}"
                     )
                 existing_owner = row["bound_device_id"]
@@ -1117,7 +1213,11 @@ class ProxyBinding:
                 self.record_outcome(norm, ok=ok)
                 return ok
         except Exception as exc:
-            logger.warning("Online proxy geo check failed for %s: %s", redact_proxy_url(norm), exc)
+            logger.warning(
+                "Online proxy geo check failed for %s: %s",
+                redact_proxy_url(norm),
+                redact_proxy_url(str(exc)),
+            )
             self.record_outcome(norm, ok=False)
             return False
 

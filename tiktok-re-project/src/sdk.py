@@ -1151,12 +1151,19 @@ class TikTokSDK:
                     "ecdsa_pub": self.ticket_guard.export_public_key_x962_b64()[:24],
                 },
                 warmup_stage=1,
+                monotonic_warmup=True,
                 ssid=res.ssid or None,
             )
             if self.risk_monitor is not None and res.new_user:
                 self.risk_monitor.record_positive(res.device_id, "registered")
             if self.proxy and self.proxy_manager is not None:
-                self.proxy_manager.bind(res.device_id, self.proxy, expected_region=self.profile.region)
+                self.proxy_manager.bind(
+                    res.device_id,
+                    self.proxy,
+                    expected_region=self.profile.region,
+                    network_mode=self.profile.access or None,
+                    carrier_hint=self.profile.carrier or None,
+                )
         if bootstrap_trust:
             self.bootstrap_initial_trust()
         return res
@@ -1204,6 +1211,7 @@ class TikTokSDK:
                 event="trust_bootstrap_6step_completed",
                 event_data=summary["steps"],
                 warmup_stage=2,
+                monotonic_warmup=True,
                 mark_applog=True,
             )
             summary["trust_score"] = new_score
@@ -5093,13 +5101,19 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             if args.bootstrap:
                 sdk.bootstrap_initial_trust()
             res = sdk.registration
+        profile_payload = asdict(sdk.profile)
+        profile_payload["hardware_dna_hash"] = sdk.profile.hardware_dna_hash
         print(
             json.dumps(
                 {
                     "device_id": sdk.device_id,
                     "install_id": sdk.install_id,
+                    "proxy_geo_verified": bool(
+                        reg_proxy
+                        and MobileCarrierProxySynchronizer.is_proxy_geo_verified(reg_proxy, require_live=True)
+                    ),
                     "collected_keys": sdk.collected_keys_snapshot(),
-                    "profile": asdict(sdk.profile),
+                    "profile": profile_payload,
                     "registration": asdict(res) if res else None,
                 },
                 indent=2,

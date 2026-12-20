@@ -1232,7 +1232,7 @@ class TikTokDeviceRegistrar:
         self,
         profile: DeviceProfile,
         activate: bool = True,
-        encrypt_body: bool = False,
+        encrypt_body: bool = True,
     ) -> DeviceRegistrationResult:
         """Send live /service/2/device_register/ (+ optional /service/2/app_alert_check/) and bind IDs."""
         req = self.prepare_register_request(profile, encrypt_body=encrypt_body)

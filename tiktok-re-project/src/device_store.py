@@ -523,6 +523,7 @@ class DeviceStore:
         clear_risk_flag: str | None = None,
         mark_first_feed: bool = False,
         mark_applog: bool = False,
+        monotonic_warmup: bool = False,
     ) -> int:
         """Update trust score and optional trust fields. Returns new trust_score."""
         now = time.time()
@@ -547,7 +548,7 @@ class DeviceStore:
             sets.append("risk_flags_json = ?")
             params.append(json.dumps(flags))
             if warmup_stage is not None:
-                sets.append("warmup_stage = ?")
+                sets.append("warmup_stage = MAX(warmup_stage, ?)" if monotonic_warmup else "warmup_stage = ?")
                 params.append(warmup_stage)
             if session_key is not None:
                 sets.append("session_key = ?")
