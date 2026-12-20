@@ -613,7 +613,13 @@ class MobileCarrierProxySynchronizer:
             return {}
 
     @staticmethod
-    def _resolve_iana_tz_offset(live_tz: str, fallback_tz: str, fallback_offset: int) -> tuple[str, int]:
+    def _resolve_iana_tz_offset(
+        live_tz: str,
+        fallback_tz: str,
+        fallback_offset: int,
+        *,
+        region: str = "",
+    ) -> tuple[str, int]:
         if not live_tz or "/" not in live_tz:
             return fallback_tz, fallback_offset
         try:
@@ -622,6 +628,13 @@ class MobileCarrierProxySynchronizer:
 
             off_td = datetime.now(timezone.utc).astimezone(ZoneInfo(live_tz)).utcoffset()
             if off_td is not None:
+                region_key = (region or "").upper().strip()
+                if region_key:
+                    from .device_validator import _REGION_RULES
+
+                    rule = _REGION_RULES.get(region_key)
+                    if rule and not any(live_tz.startswith(p) for p in rule[1]):
+                        return fallback_tz, fallback_offset
                 return live_tz, int(off_td.total_seconds())
         except (KeyError, ValueError) as exc:
             logger.debug("Ignoring unrecognized IANA timezone %r from geo probe: %s", live_tz, exc)
@@ -700,7 +713,9 @@ class MobileCarrierProxySynchronizer:
             if net_mode == "wifi" and (cls._CARRIER_PARAM_RE.search(url_blob) or "mobile" in asn_org.lower()):
                 net_mode, access, ac2 = ("cellular_4g", "4g", "lte")
 
-        tz_name, tz_offset = cls._resolve_iana_tz_offset(live_tz, spec.tz_name, spec.tz_offset)
+        tz_name, tz_offset = cls._resolve_iana_tz_offset(
+            live_tz, spec.tz_name, spec.tz_offset, region=spec.region
+        )
 
         return ProxyNetworkProfile(
             region=spec.region,

@@ -299,10 +299,12 @@ class Endpoints:
 
     # --- 2. Passport Authentication, Login, Signup, Recovery, 2FA, TOTP & FIDO2 ---
     PASSPORT_USER_LOGIN = "/passport/user/login/"
+    PASSPORT_USER_LOGIN_PRE_CHECK = "/passport/user/login/pre_check/"
     PASSPORT_USER_LOGOUT = "/passport/user/logout/"
     PASSPORT_LOGIN_BY_PASSPORT_TICKET = "/passport/user/login_by_passport_ticket/"
     PASSPORT_LOGIN_BY_VERIFY_TICKET = "/passport/user/login_by_verify_ticket/"
-    PASSPORT_LOGIN_CONTINUE_2FA = "/passport/user/login_continue/"
+    PASSPORT_USER_GET_DATA_BY_TICKET = "/passport/user/get_data_by_ticket/"
+    PASSPORT_USER_CONFIRM_NOTIFICATION = "/passport/user/confirm_notification/"
     PASSPORT_USER_INFO = "/passport/user/info/"
     PASSPORT_ACCOUNT_INFO_V2 = "/passport/account/info/v2/"
     PASSPORT_ACCOUNT_SWITCH_V2 = "/passport/account/switch/v2/"
@@ -318,6 +320,12 @@ class Endpoints:
     PASSPORT_MOBILE_SMS_LOGIN = "/passport/mobile/sms_login/"
     PASSPORT_MOBILE_SMS_LOGIN_ONLY = "/passport/mobile/sms_login_only/"
     PASSPORT_MOBILE_SMS_LOGIN_CONTINUE = "/passport/mobile/sms_login_continue/"
+    PASSPORT_MOBILE_REUSED_LOGIN = "/passport/mobile/mobile_reused_login/"
+    PASSPORT_ORIGIN_MOBILE_LOGIN = "/passport/mobile/origin_mobile_login/"
+    PASSPORT_MOBILE_GET_QRCODE = "/passport/mobile/get_qrcode/"
+    PASSPORT_MOBILE_CHECK_QRCONNECT = "/passport/mobile/check_qrconnect/"
+    PASSPORT_OPEN_SCAN_QRCODE = "/passport/open/scan_qrcode/"
+    PASSPORT_OPEN_CONFIRM_QRCODE = "/passport/open/confirm_qrcode/"
     PASSPORT_MOBILE_LOGIN = "/passport/mobile/login/"
     PASSPORT_MOBILE_REGISTER = "/passport/mobile/register/"
     PASSPORT_MOBILE_BIND_V1 = "/passport/mobile/bind/v1/"
@@ -337,6 +345,7 @@ class Endpoints:
     PASSPORT_PASSWORD_RESET_BY_EMAIL_TICKET = "/passport/password/reset_by_email_ticket/"
     PASSPORT_PASSWORD_RESET_BY_TICKET = "/passport/password/reset_by_ticket/"
     PASSPORT_PASSWORD_FORCED_RESET_BY_EMAIL_TICKET = "/passport/password/forced_reset_by_email_ticket/"
+    PASSPORT_PASSWORD_FORCED_RESET_BY_TICKET = "/passport/password/forced_reset_by_ticket/"
     PASSPORT_PASSWORD_SET = "/passport/password/set/"
     PASSPORT_PASSWORD_CHANGE = "/passport/password/change/"
     PASSPORT_PASSWORD_CHECK = "/passport/password/check/"
@@ -345,9 +354,22 @@ class Endpoints:
     PASSPORT_LOGIN_NAME_REGISTER = "/passport/login_name/register/"
     PASSPORT_LOGIN_NAME_UPDATE = "/passport/login_name/update/"
     PASSPORT_APP_REGION = "/passport/app/region/"
+    PASSPORT_APP_REGION_ALERT = "/passport/app/region_alert/"
+    PASSPORT_APP_AUTH_BROADCAST = "/passport/app/auth_broadcast/"
     PASSPORT_APP_STORE_REGION = "/passport/app/store_region/"
+    PASSPORT_CLOUD_TOKEN_ENABLE = "/passport/cloud_token/enable/"
+    PASSPORT_CLOUD_TOKEN_LOGIN = "/passport/cloud_token/login/"
+    PASSPORT_DEVICE_ONE_LOGIN = "/passport/device/one_login/"
+    PASSPORT_DEVICE_RECORD_STATUS_GET = "/passport/user/device_record_status/get/"
+    PASSPORT_DEVICE_RECORD_STATUS_SET = "/passport/user/device_record_status/set/"
+    PASSPORT_DEVICE_TRUST_USERS = "/passport/device/trust_users/"
     PASSPORT_AUTH_GET_NONCE = "/passport/auth/get_nonce/"
+    PASSPORT_AUTH_LOGIN = "/passport/auth/login/"
+    PASSPORT_AUTH_LOGIN_ONLY = "/passport/auth/login_only/"
+    PASSPORT_AUTH_VERIFY = "/passport/auth/verify/"
     PASSPORT_AUTH_ONE_LOGIN = "/passport/auth/one_login/"
+    PASSPORT_OIDC_PREPARE = "/passport/oidc/prepare/"
+    PASSPORT_OIDC_LOGIN = "/passport/oidc/login/"
     PASSPORT_SHARK_SAFE_VERIFY = "/passport/shark/safe_verify/"
     PASSPORT_SHARK_SAFE_VERIFY_V2 = "/passport/shark/safe_verify/v2/"
     PASSPORT_SHARK_SAFE_VERIFY_MANAGE = "/passport/shark/safe_verify/verification_manage/"
@@ -370,7 +392,7 @@ class Endpoints:
     PASSPORT_FIDO2_BEGIN_REGISTRATION = "/passport/fido2/begin_user_registration/"
     PASSPORT_FIDO2_FINISH_REGISTRATION = "/passport/fido2/finish_user_registration/"
     PASSPORT_FIDO2_BEGIN_LOGIN = "/passport/fido2/begin_discoverable_user_login/"
-    PASSPORT_FIDO2_FINISH_LOGIN = "/passport/fido2/finish_discoverable_user_login/"
+    PASSPORT_FIDO2_FINISH_LOGIN = "/passport/fido2/finish_discoverable_user_login"
     PASSPORT_WEB_VERIFY_STATUS = "/passport/web/verify/status/"
     PASSPORT_WEB_ACCOUNT_INFO = "/passport/web/account/info/"
 
@@ -606,18 +628,20 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("httpdns_resolve", "device", "GET", Endpoints.HTTPDNS_RESOLVE, "httpdns", None, False, False, False, 0, description="Resolve TikTok domains via ByteDance HTTPDNS"),
 
         # --- 2. Passport & Auth (Full DEX classes15.dex + classes6.dex coverage) ---
-        ApiEndpointSpec("passport_user_login", "passport", "POST", Endpoints.PASSPORT_USER_LOGIN, "api", _FORM_CT, False, False, True, 3, default_payload={"mix_mode": "1", "passport-sdk-version": "31", "account_sdk_source": "app", "multi_login": "1"}, dex_sources=("classes15.dex",), description="4-layer RSA PKCS#1 v1.5 password login"),
+        ApiEndpointSpec("passport_user_login", "passport", "POST", Endpoints.PASSPORT_USER_LOGIN, "api", _FORM_CT, False, False, True, 3, default_payload={"mix_mode": "1", "account_sdk_source": "app", "multi_login": "1"}, dex_sources=("classes15.dex",), description="Passport password login (XOR-5 single identifier)"),
+        ApiEndpointSpec("passport_user_login_pre_check", "passport", "POST", Endpoints.PASSPORT_USER_LOGIN_PRE_CHECK, "passport", _FORM_CT, False, False, True, 2, default_payload={"mix_mode": "1", "account_sdk_source": "app", "multi_login": "1"}, dex_sources=("classes15.dex",), description="Pre-check identifier routing before password login"),
         ApiEndpointSpec("passport_user_logout", "passport", "POST", Endpoints.PASSPORT_USER_LOGOUT, "passport", _FORM_CT, False, True, True, 1, dex_sources=("classes12.dex", "classes15.dex"), description="Logout authenticated Passport session"),
         ApiEndpointSpec("passport_login_by_passport_ticket", "passport", "POST", Endpoints.PASSPORT_LOGIN_BY_PASSPORT_TICKET, "passport", _FORM_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="Login using a pre-validated passport_ticket"),
         ApiEndpointSpec("passport_login_by_verify_ticket", "passport", "POST", Endpoints.PASSPORT_LOGIN_BY_VERIFY_TICKET, "passport", _FORM_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="Login using a safe_verify ticket"),
-        ApiEndpointSpec("passport_login_continue_2fa", "passport", "POST", Endpoints.PASSPORT_LOGIN_CONTINUE_2FA, "api", _FORM_CT, False, False, True, 3, default_payload={"account_sdk_source": "app", "passport-sdk-version": "31"}, description="Complete 2FA login checkpoint"),
+        ApiEndpointSpec("passport_user_get_data_by_ticket", "passport", "POST", Endpoints.PASSPORT_USER_GET_DATA_BY_TICKET, "passport", _FORM_CT, False, False, False, 2, dex_sources=("classes15.dex",), description="Poll cross-device login approval data by ticket"),
+        ApiEndpointSpec("passport_user_confirm_notification", "passport", "POST", Endpoints.PASSPORT_USER_CONFIRM_NOTIFICATION, "passport", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Confirm cross-device login approval notification"),
         ApiEndpointSpec("passport_user_info", "passport", "GET", Endpoints.PASSPORT_USER_INFO, "api", None, False, True, True, 1, description="Fetch logged-in passport user info"),
-        ApiEndpointSpec("passport_account_info_v2", "passport", "GET", Endpoints.PASSPORT_ACCOUNT_INFO_V2, "api", None, False, True, True, 1, dex_sources=("classes6.dex", "classes15.dex"), description="Fetch verified account identity, 2sv status & store_idc"),
+        ApiEndpointSpec("passport_account_info_v2", "passport", "GET", Endpoints.PASSPORT_ACCOUNT_INFO_V2, "api", None, False, True, True, 1, default_params={"account_sdk_source": "app", "multi_login": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Fetch verified account identity, 2sv status & store_idc"),
         ApiEndpointSpec("passport_account_switch_v2", "passport", "POST", Endpoints.PASSPORT_ACCOUNT_SWITCH_V2, "passport", _FORM_CT, False, True, True, 2, dex_sources=("classes15.dex",), description="Switch between multi-login accounts"),
         ApiEndpointSpec("passport_account_verify", "passport", "POST", Endpoints.PASSPORT_ACCOUNT_VERIFY, "passport", _FORM_CT, False, True, True, 2, dex_sources=("classes15.dex",), description="Verify account ownership credentials"),
         ApiEndpointSpec("passport_account_lookup_device", "passport", "POST", Endpoints.PASSPORT_ACCOUNT_LOOKUP_DEVICE, "passport", _FORM_CT, False, False, False, 2, dex_sources=("classes.dex",), description="Lookup historical accounts bound to this device"),
-        ApiEndpointSpec("passport_token_beat", "passport", "POST", Endpoints.PASSPORT_TOKEN_BEAT, "api", _FORM_CT, False, True, True, 1, default_payload={"account_sdk_source": "app", "passport-sdk-version": "31", "mix_mode": "1"}, dex_sources=("classes6.dex",), description="Renew X-Tt-Token and validate session heartbeat (v1)"),
-        ApiEndpointSpec("passport_token_beat_v2", "passport", "GET", Endpoints.PASSPORT_TOKEN_BEAT_V2, "api", None, False, True, True, 1, default_params={"account_sdk_source": "app", "passport-sdk-version": "6030790", "mix_mode": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Renew X-Tt-Token and validate session heartbeat (v2)"),
+        ApiEndpointSpec("passport_token_beat", "passport", "POST", Endpoints.PASSPORT_TOKEN_BEAT, "api", _FORM_CT, False, True, True, 1, default_payload={"account_sdk_source": "app", "mix_mode": "1"}, dex_sources=("classes6.dex",), description="Renew X-Tt-Token and validate session heartbeat (v1)"),
+        ApiEndpointSpec("passport_token_beat_v2", "passport", "GET", Endpoints.PASSPORT_TOKEN_BEAT_V2, "api", None, False, True, True, 1, default_params={"account_sdk_source": "app", "multi_login": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Renew X-Tt-Token and validate session heartbeat (v2)"),
         ApiEndpointSpec("passport_token_change", "passport", "POST", Endpoints.PASSPORT_TOKEN_CHANGE, "passport", _FORM_CT, False, True, True, 2, dex_sources=("classes6.dex",), description="Rotate session token"),
         ApiEndpointSpec("passport_mobile_send_code", "passport", "POST", Endpoints.PASSPORT_MOBILE_SEND_CODE, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1", "check_register": "0", "is6Digits": "1", "auto_read": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Send SMS OTP code (XOR-5 obfuscated)"),
         ApiEndpointSpec("passport_mobile_send_voice_code", "passport", "POST", Endpoints.PASSPORT_MOBILE_SEND_VOICE_CODE, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Send voice call OTP code"),
@@ -625,14 +649,20 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("passport_mobile_validate_code_v1", "passport", "POST", Endpoints.PASSPORT_MOBILE_VALIDATE_CODE_V1, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Validate SMS OTP code v1"),
         ApiEndpointSpec("passport_mobile_sms_login", "passport", "POST", Endpoints.PASSPORT_MOBILE_SMS_LOGIN, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Standard SMS OTP login"),
         ApiEndpointSpec("passport_mobile_sms_login_only", "passport", "POST", Endpoints.PASSPORT_MOBILE_SMS_LOGIN_ONLY, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1", "verify_reused_mobile": "true"}, dex_sources=("classes6.dex", "classes15.dex"), description="Login or register with SMS OTP code"),
-        ApiEndpointSpec("passport_mobile_sms_login_continue", "passport", "POST", Endpoints.PASSPORT_MOBILE_SMS_LOGIN_CONTINUE, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Continue SMS login after recycled-number confirmation"),
+        ApiEndpointSpec("passport_mobile_sms_login_continue", "passport", "POST", Endpoints.PASSPORT_MOBILE_SMS_LOGIN_CONTINUE, "passport", _FORM_CT, False, False, True, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Continue SMS login after recycled-number confirmation"),
+        ApiEndpointSpec("passport_mobile_reused_login", "passport", "POST", Endpoints.PASSPORT_MOBILE_REUSED_LOGIN, "passport", _FORM_CT, False, False, True, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Continue login on reused mobile number"),
+        ApiEndpointSpec("passport_origin_mobile_login", "passport", "POST", Endpoints.PASSPORT_ORIGIN_MOBILE_LOGIN, "passport", _FORM_CT, False, False, True, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Origin mobile login continuation"),
+        ApiEndpointSpec("passport_mobile_get_qrcode", "passport", "GET", Endpoints.PASSPORT_MOBILE_GET_QRCODE, "passport", None, False, False, False, 1, dex_sources=("classes15.dex",), description="Fetch QR login token and image payload"),
+        ApiEndpointSpec("passport_mobile_check_qrconnect", "passport", "GET", Endpoints.PASSPORT_MOBILE_CHECK_QRCONNECT, "passport", None, False, False, False, 1, dex_sources=("classes15.dex",), description="Poll QR login confirmation across clusters"),
+        ApiEndpointSpec("passport_open_scan_qrcode", "passport", "POST", Endpoints.PASSPORT_OPEN_SCAN_QRCODE, "passport", _FORM_CT, False, True, True, 2, dex_sources=("classes15.dex",), description="Mark QR login token as scanned from trusted device"),
+        ApiEndpointSpec("passport_open_confirm_qrcode", "passport", "POST", Endpoints.PASSPORT_OPEN_CONFIRM_QRCODE, "passport", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Confirm QR login token from trusted device"),
         ApiEndpointSpec("passport_mobile_login", "passport", "POST", Endpoints.PASSPORT_MOBILE_LOGIN, "passport", _FORM_CT, False, False, True, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes12.dex", "classes15.dex"), description="Mobile phone + password login"),
         ApiEndpointSpec("passport_mobile_register", "passport", "POST", Endpoints.PASSPORT_MOBILE_REGISTER, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Register account via mobile number"),
         ApiEndpointSpec("passport_mobile_bind_v1", "passport", "POST", Endpoints.PASSPORT_MOBILE_BIND_V1, "passport", _FORM_CT, False, True, True, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Bind mobile phone number to existing account"),
         ApiEndpointSpec("passport_mobile_change_v1", "passport", "POST", Endpoints.PASSPORT_MOBILE_CHANGE_V1, "passport", _FORM_CT, False, True, True, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Change bound mobile phone number"),
         ApiEndpointSpec("passport_email_send_code", "passport", "POST", Endpoints.PASSPORT_EMAIL_SEND_CODE, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1", "fixed_mix_mode": "1", "account_sdk_source": "app", "multi_login": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Send Email OTP verification code (scene 22/27/13)"),
         ApiEndpointSpec("passport_email_check_code", "passport", "POST", Endpoints.PASSPORT_EMAIL_CHECK_CODE, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1", "fixed_mix_mode": "1", "rules_version": "v2"}, dex_sources=("classes6.dex", "classes15.dex"), description="Verify email OTP and obtain data.ticket"),
-        ApiEndpointSpec("passport_email_login", "passport", "POST", Endpoints.PASSPORT_EMAIL_LOGIN, "api", _FORM_CT, False, False, True, 3, default_payload={"account_sdk_source": "app", "passport-sdk-version": "31", "multi_login": "1"}, dex_sources=("classes15.dex",), description="Email OTP login"),
+        ApiEndpointSpec("passport_email_login", "passport", "POST", Endpoints.PASSPORT_EMAIL_LOGIN, "api", _FORM_CT, False, False, True, 3, default_payload={"account_sdk_source": "app", "multi_login": "1"}, dex_sources=("classes15.dex",), description="Email OTP login"),
         ApiEndpointSpec("passport_email_register_v2", "passport", "POST", Endpoints.PASSPORT_EMAIL_REGISTER_V2, "passport_va", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1", "fixed_mix_mode": "1", "account_sdk_source": "app"}, dex_sources=("classes12.dex", "classes15.dex"), description="Register new account via email + code + password (LX/Toa;->LIZIZ)"),
         ApiEndpointSpec("passport_email_register_verify", "passport", "POST", Endpoints.PASSPORT_EMAIL_REGISTER_VERIFY, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1", "fixed_mix_mode": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Verify email registration code"),
         ApiEndpointSpec("passport_email_register_verify_login", "passport", "POST", Endpoints.PASSPORT_EMAIL_REGISTER_VERIFY_LOGIN, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1", "fixed_mix_mode": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Complete email registration & auto-login"),
@@ -645,6 +675,7 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("passport_password_reset_by_email_ticket", "passport", "POST", Endpoints.PASSPORT_PASSWORD_RESET_BY_EMAIL_TICKET, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Reset password using check_code email ticket"),
         ApiEndpointSpec("passport_password_reset_by_ticket", "passport", "POST", Endpoints.PASSPORT_PASSWORD_RESET_BY_TICKET, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Reset password using generic SMS/Email recovery ticket"),
         ApiEndpointSpec("passport_password_forced_reset_by_email_ticket", "passport", "POST", Endpoints.PASSPORT_PASSWORD_FORCED_RESET_BY_EMAIL_TICKET, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Complete mandatory password reset via email ticket"),
+        ApiEndpointSpec("passport_password_forced_reset_by_ticket", "passport", "POST", Endpoints.PASSPORT_PASSWORD_FORCED_RESET_BY_TICKET, "passport", _FORM_CT, False, False, False, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Complete mandatory password reset via mobile ticket"),
         ApiEndpointSpec("passport_password_set", "passport", "POST", Endpoints.PASSPORT_PASSWORD_SET, "passport", _FORM_CT, False, True, True, 3, default_payload={"mix_mode": "1", "rules_version": "v2", "account_sdk_source": "app", "multi_login": "1"}, dex_sources=("classes15.dex",), description="Set initial password on newly registered account"),
         ApiEndpointSpec("passport_password_change", "passport", "POST", Endpoints.PASSPORT_PASSWORD_CHANGE, "passport", _FORM_CT, False, True, True, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Change password on authenticated account"),
         ApiEndpointSpec("passport_password_check", "passport", "POST", Endpoints.PASSPORT_PASSWORD_CHECK, "passport", _FORM_CT, False, True, True, 2, default_payload={"mix_mode": "1"}, dex_sources=("classes6.dex", "classes15.dex"), description="Verify current password strength/match"),
@@ -652,10 +683,23 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("passport_login_name_check", "passport", "GET", Endpoints.PASSPORT_LOGIN_NAME_CHECK, "passport", None, False, False, False, 2, dex_sources=("classes15.dex",), description="Check if desired username handle is available"),
         ApiEndpointSpec("passport_login_name_register", "passport", "POST", Endpoints.PASSPORT_LOGIN_NAME_REGISTER, "passport", _FORM_CT, False, True, True, 3, dex_sources=("classes6.dex", "classes15.dex"), description="Register initial login_name handle"),
         ApiEndpointSpec("passport_login_name_update", "passport", "POST", Endpoints.PASSPORT_LOGIN_NAME_UPDATE, "passport", _FORM_CT, False, True, True, 3, default_payload={"is_from_nickname": "true", "account_sdk_source": "app", "multi_login": "1"}, dex_sources=("classes15.dex",), description="Set or update account username handle"),
-        ApiEndpointSpec("passport_app_region", "passport", "GET", Endpoints.PASSPORT_APP_REGION, "passport", None, False, False, False, 1, dex_sources=("classes6.dex", "classes15.dex"), description="Query passport region routing metadata"),
+        ApiEndpointSpec("passport_app_region", "passport", "POST", Endpoints.PASSPORT_APP_REGION, "passport", _FORM_CT, False, False, False, 1, dex_sources=("classes6.dex", "classes15.dex"), description="Query passport region routing metadata and TTP redirect info"),
+        ApiEndpointSpec("passport_app_region_alert", "passport", "POST", Endpoints.PASSPORT_APP_REGION_ALERT, "passport", _FORM_CT, False, False, False, 1, dex_sources=("classes15.dex",), description="Report passport region alert result after region probe"),
+        ApiEndpointSpec("passport_app_auth_broadcast", "passport", "POST", Endpoints.PASSPORT_APP_AUTH_BROADCAST, "passport", _FORM_CT, False, False, False, 1, dex_sources=("classes15.dex",), description="Broadcast successful login cluster metadata across regions"),
         ApiEndpointSpec("passport_app_store_region", "passport", "POST", Endpoints.PASSPORT_APP_STORE_REGION, "passport", _FORM_CT, False, False, False, 1, dex_sources=("classes15.dex",), description="Report client store region to Passport"),
+        ApiEndpointSpec("passport_cloud_token_enable", "passport", "POST", Endpoints.PASSPORT_CLOUD_TOKEN_ENABLE, "passport", _FORM_CT, False, True, True, 2, default_payload={"is_refresh": "0", "source": "1", "account_sdk_source": "app", "multi_login": "1", "aid": "1233"}, dex_sources=("classes15.dex",), description="Enable saved cloud_token one-click login for current session"),
+        ApiEndpointSpec("passport_cloud_token_login", "passport", "POST", Endpoints.PASSPORT_CLOUD_TOKEN_LOGIN, "passport", _FORM_CT, False, False, True, 3, default_payload={"aid": "1233", "scene": "2", "client_rec": "", "account_sdk_source": "app", "multi_login": "1"}, dex_sources=("classes15.dex",), description="Re-authenticate via saved cloud_token without OTP/2FA"),
+        ApiEndpointSpec("passport_device_one_login", "passport", "GET", Endpoints.PASSPORT_DEVICE_ONE_LOGIN, "passport", None, False, False, True, 3, default_params={"encrypted": "1", "mix_mode": "1"}, dex_sources=("classes15.dex",), description="One-tap device login via sec_user_id and XOR-5 d_ticket"),
+        ApiEndpointSpec("passport_device_record_status_get", "passport", "POST", Endpoints.PASSPORT_DEVICE_RECORD_STATUS_GET, "passport", _FORM_CT, False, True, True, 2, dex_sources=("classes15.dex",), description="Query login history device record status"),
+        ApiEndpointSpec("passport_device_record_status_set", "passport", "POST", Endpoints.PASSPORT_DEVICE_RECORD_STATUS_SET, "passport", _FORM_CT, False, True, True, 2, dex_sources=("classes15.dex",), description="Enable or disable login history device record status"),
+        ApiEndpointSpec("passport_device_trust_users", "passport", "POST", Endpoints.PASSPORT_DEVICE_TRUST_USERS, "passport", _FORM_CT, False, False, True, 2, dex_sources=("classes15.dex",), description="Query trusted users bound to device d_ticket"),
         ApiEndpointSpec("passport_auth_get_nonce", "passport", "POST", Endpoints.PASSPORT_AUTH_GET_NONCE, "passport", _FORM_CT, False, True, True, 2, dex_sources=("classes6.dex", "classes15.dex"), description="Acquire server nonce for TOTP / OAuth / 2FA binding"),
+        ApiEndpointSpec("passport_auth_login", "passport", "POST", Endpoints.PASSPORT_AUTH_LOGIN, "passport", _FORM_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="Third-party OAuth login or bind-signup"),
+        ApiEndpointSpec("passport_auth_login_only", "passport", "POST", Endpoints.PASSPORT_AUTH_LOGIN_ONLY, "passport", _FORM_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="Third-party OAuth login without auto-registration"),
+        ApiEndpointSpec("passport_auth_verify", "passport", "POST", Endpoints.PASSPORT_AUTH_VERIFY, "passport", _FORM_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="Verify third-party OAuth ownership during 2SV"),
         ApiEndpointSpec("passport_auth_one_login", "passport", "POST", Endpoints.PASSPORT_AUTH_ONE_LOGIN, "passport", _FORM_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="One-tap device token login"),
+        ApiEndpointSpec("passport_oidc_prepare", "passport", "POST", Endpoints.PASSPORT_OIDC_PREPARE, "passport", _FORM_CT, False, False, True, 2, dex_sources=("classes15.dex",), description="Prepare Google One Tap / OIDC login session"),
+        ApiEndpointSpec("passport_oidc_login", "passport", "POST", Endpoints.PASSPORT_OIDC_LOGIN, "passport", _FORM_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="Complete Google One Tap / OIDC login"),
         ApiEndpointSpec("passport_shark_safe_verify", "passport", "POST", Endpoints.PASSPORT_SHARK_SAFE_VERIFY, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes.dex", "classes15.dex"), description="Shark safe_verify security challenge gate (v1)"),
         ApiEndpointSpec("passport_shark_safe_verify_v2", "passport", "POST", Endpoints.PASSPORT_SHARK_SAFE_VERIFY_V2, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes.dex", "classes15.dex"), description="Shark safe_verify security challenge gate (v2)"),
         ApiEndpointSpec("passport_shark_safe_verify_manage", "passport", "POST", Endpoints.PASSPORT_SHARK_SAFE_VERIFY_MANAGE, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Shark safe_verify gate for 2FA management"),

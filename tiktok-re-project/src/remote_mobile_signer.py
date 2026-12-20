@@ -24,7 +24,7 @@ _TOKEN_REDACT_RE = re.compile(
 )
 _PROXY_CRED_RE = re.compile(r"(https?|socks5h?|socks4)://[^/\s]+@", re.IGNORECASE)
 _SECRET_KV_REDACT_RE = re.compile(
-    r"((?:sessionid|sessionid_ss|sid_tt|uid_tt|x-tt-token|x-tt-sec-device-token|x-ms-token|sec_device_token|secDeviceToken|secret_key)[\"']?\s*[:=]\s*[\"']?)[^\"'\s;,&}]+",
+    r"((?:sessionid|sessionid_ss|sid_tt|uid_tt|multi_sids|x-tt-multi-sids|target-session-key|x-tt-token|x-tt-sec-device-token|x-tt-session-sign|x-bd-lanusk|tt-ticket-guard-server-data|x-ms-token|sec_device_token|secDeviceToken|secret_key|cloud_token|oidc_device_secret|device_secret|id_token|d_ticket|d-ticket|passport_ticket|otp_code|access_token|successful_login_token)[\"']?\s*[:=]\s*[\"']?)[^\"'\s;,&}]+",
     re.IGNORECASE,
 )
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024

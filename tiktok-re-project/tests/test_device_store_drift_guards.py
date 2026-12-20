@@ -82,6 +82,32 @@ class DeviceStorePragmaTests(unittest.TestCase):
             self.assertEqual(busy_timeout, 15000)
             self.assertEqual(journal_mode, "wal")
 
+    def test_cloud_token_retry_after_and_explicit_clear(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            mgr = _mgr(tmp)
+            mgr._insert_device(_device())
+            did = "7431006553201164931"
+            initial = mgr.store.get(did)
+            self.assertIsNotNone(initial)
+            self.assertEqual(initial.cloud_token_retry_after, 0)
+
+            mgr.store.update_security_keys(did, cloud_token="ct_saved_1", cloud_token_retry_after=1900000000)
+            saved = mgr.store.get(did)
+            self.assertIsNotNone(saved)
+            self.assertEqual(saved.cloud_token, "ct_saved_1")
+            self.assertEqual(saved.cloud_token_retry_after, 1900000000)
+
+            mgr.store.update_security_keys(did, cloud_token=None)
+            kept = mgr.store.get(did)
+            self.assertIsNotNone(kept)
+            self.assertEqual(kept.cloud_token, "ct_saved_1")
+
+            mgr.store.update_security_keys(did, cloud_token="", cloud_token_retry_after=0)
+            cleared = mgr.store.get(did)
+            self.assertIsNotNone(cleared)
+            self.assertEqual(cleared.cloud_token, "")
+            self.assertEqual(cleared.cloud_token_retry_after, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

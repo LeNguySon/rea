@@ -474,9 +474,8 @@ class TestCookiePocoF5ParityLaw018(unittest.TestCase):
         for ep in ("passport_token_beat", "passport_token_beat_v2", "passport_account_info_v2"):
             req = sdk.prepare_catalog_request(ep, ts=1795610000)
             hdrs = {k.lower(): v for k, v in req["headers"].items()}
-            self.assertEqual(hdrs.get("passport-sdk-sign"), "x-tt-token")
-            self.assertEqual(hdrs.get("passport-sdk-settings"), "x-tt-token")
-            self.assertIn("x-tt-passport-csrf-token", hdrs)
+            self.assertEqual(hdrs.get("passport-sdk-version"), "-1")
+            self.assertIn("support_webview=1", req["url"])
             for forbidden_hdr in ("x-tt-passport-ticket", "x-tt-bypass-dp", "x-tt-session-sign"):
                 self.assertNotIn(forbidden_hdr, hdrs, f"{ep} must not send {forbidden_hdr}")
             self.assertNotIn("reg_store_region=", req["url"])
@@ -484,9 +483,19 @@ class TestCookiePocoF5ParityLaw018(unittest.TestCase):
 
         login_req = sdk.prepare_catalog_request("passport_user_login", ts=1795610000)
         login_hdrs = {k.lower(): v for k, v in login_req["headers"].items()}
-        self.assertEqual(login_hdrs.get("x-tt-bypass-dp"), "1")
-        self.assertTrue(str(login_hdrs.get("x-tt-passport-ticket") or "").startswith("ticket_v2_"))
-        self.assertIn("reg_store_region=", login_req["url"])
+        self.assertEqual(login_hdrs.get("passport-sdk-version"), "-1")
+        self.assertEqual(login_hdrs.get("passport-sdk-sign"), "x-tt-token")
+        self.assertEqual(login_hdrs.get("passport-sdk-settings"), "x-tt-token")
+        self.assertIn("support_webview=1", login_req["url"])
+        self.assertNotIn("x-tt-passport-ticket", login_hdrs)
+        self.assertNotIn("x-tt-session-sign", login_hdrs)
+        self.assertNotIn("x-tt-bypass-dp", login_hdrs)
+        self.assertNotIn("reg_store_region=", login_req["url"])
+
+        region_req = sdk.prepare_catalog_request("passport_app_region", ts=1795610000)
+        region_hdrs = {k.lower(): v for k, v in region_req["headers"].items()}
+        self.assertEqual(region_hdrs.get("x-tt-bypass-dp"), "1")
+        self.assertIn("reg_store_region=us", region_req["url"])
 
 
 if __name__ == "__main__":

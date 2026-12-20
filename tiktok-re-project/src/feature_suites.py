@@ -17,7 +17,7 @@ Provides 8 Domain Functional Suites:
    PNS risk scoring, `/passport/web/verify/status/` polling, and caller-ticket resumption.
 2. `TikTokPassportAuthSuite`: RSA-1024 password login, XOR-5 SMS & Email OTP send/check/login
    (scenes `27` signup, `22` verify/recover, `13` direct code_login, `24` mobile), email/SMS
-   `register_verify_login`, `reset_by_email_ticket`, `password/set`, `login_name/update`, and 2FA `login_continue`.
+   `register_verify_login`, `reset_by_email_ticket`, `password/set`, `login_name/update`, and 2FA `verify_ticket` retry.
 3. `TikTokTwoStepAndPasskeySuite`: 2FA (`available_ways`, `get_verification_list`, `add_verification`,
    `remove_verification`, `remove_all`, trusted devices), TOTP Authenticator (`register/v2`, `bind_verify`,
    `verify`), and FIDO2/WebAuthn Passkey (`begin/finish` registration & discoverable login).
@@ -99,6 +99,8 @@ if TYPE_CHECKING:
 EMAIL_SCENE_SIGNUP: Final[str] = "27"
 EMAIL_SCENE_VERIFY_RECOVER: Final[str] = "22"
 EMAIL_SCENE_CODE_LOGIN: Final[str] = "13"
+EMAIL_SCENE_2SV_VERIFY: Final[str] = "6"
+EMAIL_SCENE_PASSPORT_TICKET_VERIFY: Final[str] = "23"
 MOBILE_SCENE_REGISTER: Final[str] = "24"
 MOBILE_SCENE_LOGIN: Final[str] = "373"
 
@@ -563,24 +565,34 @@ class TikTokPassportAuthSuite:
         password: str,
         *,
         bdturing_verify_ticket: str = "",
-        password_cipher: str = "rsa",
+        verify_ticket: str = "",
+        not_login_ticket: str = "",
+        captcha: str = "",
+        profile_key: str = "",
+        password_cipher: str = "xor5",
         host: str | None = None,
         ts: int | None = None,
     ) -> dict[str, Any]:
+        from .passport_native_auth import classify_login_identifier
+
         use_xor5 = password_cipher.strip().lower() == "xor5"
         enc_pwd = xor5_hex_encode(password) if use_xor5 else self.sdk.password_encryptor.encrypt(password)
+        field_name, norm_val = classify_login_identifier(username_or_email)
         payload: dict[str, Any] = {
             "mix_mode": "1",
-            "username": xor5_hex_encode(username_or_email),
+            field_name: xor5_hex_encode(norm_val),
             "password": enc_pwd,
-            "passport-sdk-version": "6030790",
             "account_sdk_source": "app",
             "multi_login": "1",
         }
-        if use_xor5:
-            payload["fixed_mix_mode"] = "1"
-            if "@" in username_or_email:
-                payload["email"] = xor5_hex_encode(username_or_email)
+        if verify_ticket:
+            payload["verify_ticket"] = verify_ticket
+        if not_login_ticket:
+            payload["not_login_ticket"] = not_login_ticket
+        if captcha:
+            payload["captcha"] = captcha
+        if profile_key:
+            payload["profile_key"] = profile_key
         return self.sdk.prepare_catalog_request(
             "passport_user_login",
             payload=payload,
@@ -595,13 +607,31 @@ class TikTokPassportAuthSuite:
         password: str,
         *,
         bdturing_verify_ticket: str = "",
+        verify_ticket: str = "",
+        not_login_ticket: str = "",
+        captcha: str = "",
+        profile_key: str = "",
         password_cipher: str = "xor5",
+        run_pre_login: bool = True,
     ) -> PassportOperationResult:
+        if (
+            run_pre_login
+            and not verify_ticket
+            and not not_login_ticket
+            and not captcha
+            and not getattr(self.sdk, "_ttp_redirect_host", "")
+            and hasattr(self.sdk, "native_auth")
+        ):
+            self.sdk.native_auth.run_pre_login_region_and_check(username_or_email)
         resp = self._execute_passport_with_failover(
             lambda h: self.prepare_password_login(
                 username_or_email,
                 password,
                 bdturing_verify_ticket=bdturing_verify_ticket,
+                verify_ticket=verify_ticket,
+                not_login_ticket=not_login_ticket,
+                captcha=captcha,
+                profile_key=profile_key,
                 password_cipher=password_cipher,
                 host=h,
             )
@@ -614,42 +644,74 @@ class TikTokPassportAuthSuite:
         self,
         spec: AccountOnboardingSpec,
         *,
+        verify_ticket: str = "",
+        passport_ticket: str = "",
+        not_login_ticket: str = "",
         host: str | None = None,
         ts: int | None = None,
     ) -> dict[str, Any]:
         if spec.registration_method.lower() == "mobile":
             formatted_mobile = format_mobile_for_bytecode(spec.identifier, spec.country_calling_code)
             scene = spec.scene_code or MOBILE_SCENE_REGISTER
+            mob_payload: dict[str, Any] = {
+                "mobile": xor5_hex_encode(formatted_mobile),
+                "type": xor5_hex_encode(scene),
+                "unbind_exist": xor5_hex_encode("0"),
+                "mix_mode": "1",
+                "check_register": "0",
+                "is6Digits": "1",
+                "auto_read": "1",
+            }
+            if verify_ticket:
+                mob_payload["verify_ticket"] = verify_ticket
+            if passport_ticket:
+                mob_payload["passport_ticket"] = passport_ticket
+            if not_login_ticket:
+                mob_payload["not_login_ticket"] = not_login_ticket
             return self.sdk.prepare_catalog_request(
                 "passport_mobile_send_code",
-                payload={
-                    "mobile": xor5_hex_encode(formatted_mobile),
-                    "type": xor5_hex_encode(scene),
-                    "unbind_exist": xor5_hex_encode("0"),
-                    "mix_mode": "1",
-                    "check_register": "0",
-                    "is6Digits": "1",
-                    "auto_read": "1",
-                },
+                payload=mob_payload,
                 host=host,
                 bdturing_verify_ticket=spec.bdturing_verify_ticket,
                 ts=ts,
             )
 
-        scene = spec.scene_code or EMAIL_SCENE_SIGNUP
+        if spec.scene_code:
+            scene = spec.scene_code
+        elif verify_ticket:
+            scene = EMAIL_SCENE_2SV_VERIFY
+        elif passport_ticket:
+            scene = EMAIL_SCENE_PASSPORT_TICKET_VERIFY
+        else:
+            scene = EMAIL_SCENE_SIGNUP
+        em_theme = (
+            "0"
+            if (verify_ticket and not passport_ticket and scene == EMAIL_SCENE_2SV_VERIFY)
+            else "2"
+        )
+        em_payload: dict[str, Any] = {
+            "type": xor5_hex_encode(scene),
+            "rule_strategies": "2",
+            "email_theme": em_theme,
+            "mix_mode": "1",
+            "fixed_mix_mode": "1",
+            "account_sdk_source": "app",
+            "multi_login": "1",
+        }
+        clean_identifier = spec.identifier.strip()
+        if clean_identifier:
+            em_payload["email"] = xor5_hex_encode(clean_identifier)
+        if not verify_ticket and not passport_ticket:
+            em_payload["use_passport_ticket"] = "1"
+        if verify_ticket:
+            em_payload["verify_ticket"] = verify_ticket
+        if passport_ticket:
+            em_payload["passport_ticket"] = passport_ticket
+        if not_login_ticket:
+            em_payload["not_login_ticket"] = not_login_ticket
         return self.sdk.prepare_catalog_request(
             "passport_email_send_code",
-            payload={
-                "email": xor5_hex_encode(spec.identifier),
-                "type": xor5_hex_encode(scene),
-                "rule_strategies": "2",
-                "email_theme": "2",
-                "use_passport_ticket": "1",
-                "mix_mode": "1",
-                "fixed_mix_mode": "1",
-                "account_sdk_source": "app",
-                "multi_login": "1",
-            },
+            payload=em_payload,
             host=host,
             bdturing_verify_ticket=spec.bdturing_verify_ticket,
             ts=ts,
@@ -659,11 +721,22 @@ class TikTokPassportAuthSuite:
         self,
         spec: AccountOnboardingSpec,
         *,
+        verify_ticket: str = "",
+        passport_ticket: str = "",
+        not_login_ticket: str = "",
         send_applog_warmup: bool = False,
     ) -> PassportOperationResult:
         if send_applog_warmup and self.sdk.device_id:
             self.sdk.send_browsing_precondition()
-        resp = self._execute_passport_with_failover(lambda h: self.prepare_send_otp_code(spec, host=h))
+        resp = self._execute_passport_with_failover(
+            lambda h: self.prepare_send_otp_code(
+                spec,
+                verify_ticket=verify_ticket,
+                passport_ticket=passport_ticket,
+                not_login_ticket=not_login_ticket,
+                host=h,
+            )
+        )
         return self._parse_auth_resp(resp, "code_sent")
 
     # --- Check Email OTP Code -> data.ticket (C1403Toa.LJ + C1287Tmi rules_version=v2) ---
@@ -674,19 +747,31 @@ class TikTokPassportAuthSuite:
         otp_code: str,
         *,
         scene_code: str = EMAIL_SCENE_VERIFY_RECOVER,
+        verify_ticket: str = "",
+        passport_ticket: str = "",
+        not_login_ticket: str = "",
         bdturing_verify_ticket: str = "",
+        host: str | None = None,
         ts: int | None = None,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "email": xor5_hex_encode(email) if email else "",
+            "code": xor5_hex_encode(otp_code),
+            "type": xor5_hex_encode(scene_code),
+            "mix_mode": "1",
+            "fixed_mix_mode": "1",
+            "rules_version": "v2",
+        }
+        if verify_ticket:
+            payload["verify_ticket"] = verify_ticket
+        if passport_ticket:
+            payload["passport_ticket"] = passport_ticket
+        if not_login_ticket:
+            payload["not_login_ticket"] = not_login_ticket
         return self.sdk.prepare_catalog_request(
             "passport_email_check_code",
-            payload={
-                "email": xor5_hex_encode(email),
-                "code": xor5_hex_encode(otp_code),
-                "type": xor5_hex_encode(scene_code),
-                "mix_mode": "1",
-                "fixed_mix_mode": "1",
-                "rules_version": "v2",
-            },
+            payload=payload,
+            host=host,
             bdturing_verify_ticket=bdturing_verify_ticket,
             ts=ts,
         )
@@ -697,15 +782,23 @@ class TikTokPassportAuthSuite:
         otp_code: str,
         *,
         scene_code: str = EMAIL_SCENE_VERIFY_RECOVER,
+        verify_ticket: str = "",
+        passport_ticket: str = "",
+        not_login_ticket: str = "",
         bdturing_verify_ticket: str = "",
     ) -> PassportOperationResult:
-        req = self.prepare_check_email_code(
-            email,
-            otp_code,
-            scene_code=scene_code,
-            bdturing_verify_ticket=bdturing_verify_ticket,
+        resp = self._execute_passport_with_failover(
+            lambda h: self.prepare_check_email_code(
+                email,
+                otp_code,
+                scene_code=scene_code,
+                verify_ticket=verify_ticket,
+                passport_ticket=passport_ticket,
+                not_login_ticket=not_login_ticket,
+                bdturing_verify_ticket=bdturing_verify_ticket,
+                host=h,
+            )
         )
-        resp = self.sdk.client.execute(req)
         return self._parse_auth_resp(resp, "check_code")
 
     # --- Direct Email Code Login (C1353Tnm.LIZ, type=13 -> shortest OTP to sessionid) ---
@@ -716,6 +809,7 @@ class TikTokPassportAuthSuite:
         otp_code: str,
         *,
         bdturing_verify_ticket: str = "",
+        host: str | None = None,
         ts: int | None = None,
     ) -> dict[str, Any]:
         return self.sdk.prepare_catalog_request(
@@ -726,6 +820,7 @@ class TikTokPassportAuthSuite:
                 "type": xor5_hex_encode(EMAIL_SCENE_CODE_LOGIN),
                 "mix_mode": "1",
             },
+            host=host,
             bdturing_verify_ticket=bdturing_verify_ticket,
             ts=ts,
         )
@@ -737,12 +832,14 @@ class TikTokPassportAuthSuite:
         *,
         bdturing_verify_ticket: str = "",
     ) -> PassportOperationResult:
-        req = self.prepare_email_code_login(
-            email,
-            otp_code,
-            bdturing_verify_ticket=bdturing_verify_ticket,
+        resp = self._execute_passport_with_failover(
+            lambda h: self.prepare_email_code_login(
+                email,
+                otp_code,
+                bdturing_verify_ticket=bdturing_verify_ticket,
+                host=h,
+            )
         )
-        resp = self.sdk.client.execute(req)
         return self._parse_auth_resp(resp, "email_code_login")
 
     # --- Register Verify Login (Email C1403Toa.LJIIIZ / Mobile sms_login_only) ---
@@ -884,29 +981,6 @@ class TikTokPassportAuthSuite:
     def update_username(self, desired_username: str) -> PassportOperationResult:
         resp = self.sdk.client.execute(self.prepare_update_username(desired_username))
         return self._parse_auth_resp(resp, "username_set")
-
-    # --- Complete 2FA Login Checkpoint (/passport/user/login_continue/) ---
-
-    def prepare_complete_2fa_login(
-        self,
-        passport_ticket: str,
-        code: str,
-        *,
-        method: str = "sms_otp",
-        ts: int | None = None,
-    ) -> dict[str, Any]:
-        return self.sdk.prepare_catalog_request(
-            "passport_login_continue_2fa",
-            payload={
-                "passport_ticket": passport_ticket,
-                "code": xor5_hex_encode(code),
-                "method": method,
-                "account_sdk_source": "app",
-                "passport-sdk-version": "6030790",
-            },
-            extra_headers={"x-tt-passport-ticket": passport_ticket},
-            ts=ts,
-        )
 
 
 # ============================================================================
@@ -1074,22 +1148,18 @@ class TikTokTwoStepAndPasskeySuite:
         passport_ticket: str = "",
         ts: int | None = None,
     ) -> dict[str, Any]:
-        """Prepare `POST /passport/totp/verify_without_login/` (`classes15.dex`) during logged-out 2FA challenge."""
+        """Prepare `POST /passport/totp/verify_without_login/` (`TwoStepAuthApi.java`):
+        `aid=1233` and 6-digit plaintext `code` (NO XOR-5, NO `mix_mode=1`, NO fake ticket header)."""
         payload: dict[str, Any] = {
-            "code": xor5_hex_encode(totp_code),
-            "mix_mode": "1",
+            "aid": "1233",
+            "code": str(totp_code).strip(),
         }
-        if verify_ticket:
-            payload["verify_ticket"] = verify_ticket
-        if passport_ticket:
-            payload["passport_ticket"] = passport_ticket
-        extra_hdrs: dict[str, str] = {}
-        if passport_ticket:
-            extra_hdrs["x-tt-passport-ticket"] = passport_ticket
+        eff_ticket = verify_ticket or passport_ticket
+        if eff_ticket:
+            payload["verify_ticket"] = eff_ticket
         return self.sdk.prepare_catalog_request(
             "passport_totp_verify_without_login",
             payload=payload,
-            extra_headers=extra_hdrs or None,
             ts=ts,
         )
 
@@ -2841,6 +2911,10 @@ class DualFormatLoginResult:
     error_message: str = ""
     mobile_cookies: dict[str, str] = field(default_factory=dict)
     mobile_cookie_header: str = ""
+    cloud_token: str = ""
+    d_ticket: str = ""
+    oidc_device_secret: str = ""
+    session_origin: str = ""
     harvested_flags: dict[str, Any] = field(default_factory=dict)
     flow_steps: dict[str, Any] = field(default_factory=dict)
 
@@ -2853,7 +2927,7 @@ class TikTokCredentialLoginOrchestrator:
     1. `user|pass|2fa`:
        - Password login (`POST /passport/user/login/` with 1024-bit RSA PKCS#1 v1.5 + XOR-5)
        - Automatic RFC 6238 6-digit TOTP generation & 2FA checkpoint completion
-         (`POST /passport/totp/verify_without_login/` + `POST /passport/user/login_continue/`)
+         (`POST /passport/totp/verify_without_login/` + retry `/passport/user/login/` with `verify_ticket`)
        - Mobile Session Elevation (`/passport/token/beat/v2/` + `/passport/account/info/v2/`) &
          SQLite `DeviceStore` persistence.
     2. `user|pass|hotmail`:
@@ -2917,10 +2991,10 @@ class TikTokCredentialLoginOrchestrator:
                 passport_ticket=mock_passport_ticket,
                 ts=base_ts + 1,
             )
-            step2b_login_continue_req = self.sdk.passport_suite.prepare_complete_2fa_login(
-                mock_passport_ticket,
-                totp_code,
-                method="totp",
+            step2b_retry_login_req = self.sdk.passport_suite.prepare_password_login(
+                cred.username,
+                cred.password,
+                verify_ticket=mock_verify_ticket,
                 ts=base_ts + 2,
             )
             return {
@@ -2929,7 +3003,7 @@ class TikTokCredentialLoginOrchestrator:
                 "generated_totp_code": totp_code,
                 "1_password_login_request": step1_pwd_req,
                 "2a_totp_verify_without_login_request": step2_totp_verify_req,
-                "2b_passport_login_continue_request": step2b_login_continue_req,
+                "2b_passport_retry_login_request": step2b_retry_login_req,
             }
 
         target_email = cred.hotmail_email or cred.username
@@ -2948,10 +3022,10 @@ class TikTokCredentialLoginOrchestrator:
             mock_email_otp,
             ts=base_ts + 2,
         )
-        step3b_2fa_continue_req = self.sdk.passport_suite.prepare_complete_2fa_login(
-            mock_passport_ticket,
-            mock_email_otp,
-            method="email_code",
+        step3b_2fa_retry_req = self.sdk.passport_suite.prepare_password_login(
+            cred.username,
+            cred.password,
+            verify_ticket=mock_verify_ticket,
             ts=base_ts + 2,
         )
         return {
@@ -2962,7 +3036,7 @@ class TikTokCredentialLoginOrchestrator:
             "1_password_login_request": step1_pwd_req,
             "2_send_email_otp_request": step2_send_email_otp_req,
             "3a_direct_email_code_login_request": step3a_email_code_login_req,
-            "3b_2fa_email_login_continue_request": step3b_2fa_continue_req,
+            "3b_2fa_email_retry_login_request": step3b_2fa_retry_req,
         }
 
     @staticmethod
@@ -2990,77 +3064,170 @@ class TikTokCredentialLoginOrchestrator:
         issue_api_key: bool = True,
         flow_steps: dict[str, Any] | None = None,
     ) -> DualFormatLoginResult:
-        from .cookie_bridge import decode_ucp_v1_token
+        from .cookie_bridge import _purge_web_only_cookies_from_sdk, decode_ucp_v1_token, strip_web_only_cookies
 
         steps = dict(flow_steps or {})
-        cookies = {**self.sdk.cookie_jar.export_dict(), **self.sdk.client.export_cookies()}
+        raw_cookies = {**self.sdk.cookie_jar.export_dict(), **self.sdk.client.export_cookies()}
         if auth_res.session_id:
-            cookies["sessionid"] = auth_res.session_id
-            cookies["sessionid_ss"] = auth_res.session_id
-            cookies["sid_tt"] = auth_res.session_id
-        if auth_res.user_id and "uid_tt" not in cookies:
-            cookies["uid_tt"] = auth_res.user_id
+            raw_cookies["sessionid"] = auth_res.session_id
+            raw_cookies["sessionid_ss"] = auth_res.session_id
+            raw_cookies["sid_tt"] = auth_res.session_id
+        if auth_res.user_id and "uid_tt" not in raw_cookies:
+            raw_cookies["uid_tt"] = auth_res.user_id
+        clean_cookies = strip_web_only_cookies(raw_cookies)
+        clean_cookies["tt_ticket_guard_has_set_public_key"] = "1"
+        _purge_web_only_cookies_from_sdk(self.sdk)
+        self.sdk.cookie_jar.import_dict(clean_cookies)
+        self.sdk.client.import_cookies(clean_cookies)
 
-        elev = self.sdk.convert_browser_cookies_to_mobile_session(
-            cookies,
-            execute_network=elevate_network,
+        final_uid = auth_res.user_id
+        final_user = auth_res.username
+        final_sec = auth_res.sec_user_id
+        final_xtt = auth_res.x_tt_token or self.sdk._x_tt_token
+
+        if elevate_network and (not final_xtt or not final_uid or not final_sec):
+            beat_resp = self.sdk.call_catalog("passport_token_beat_v2")
+            self.sdk._harvest_response_security_keys(beat_resp)
+            beat_json = beat_resp.json_data if isinstance(beat_resp.json_data, dict) else {}
+            beat_data = beat_json.get("data") if isinstance(beat_json.get("data"), dict) else {}
+            beat_err = int(beat_data.get("error_code") or beat_json.get("error_code") or 0)
+            if beat_resp.status_code != 200 or beat_err != 0:
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=login_mode.value,
+                    step_completed="mobile_native_refresh_failed",
+                    account_id=final_uid,
+                    username=final_user,
+                    sec_user_id=final_sec,
+                    device_id=self.sdk.device_id,
+                    install_id=self.sdk.install_id,
+                    otp_code_used=otp_code_used,
+                    hotmail_email=hotmail_email,
+                    rotated_refresh_token=rotated_refresh_token,
+                    is_mobile_ready=False,
+                    persisted_in_store=False,
+                    session_origin="",
+                    error_code=beat_err or beat_resp.status_code or 1004,
+                    error_message=str(beat_data.get("description") or beat_json.get("message") or "Token beat failed"),
+                    flow_steps=steps,
+                )
+            final_xtt = final_xtt or self.sdk._x_tt_token
+            info_resp = self.sdk.call_catalog("passport_account_info_v2")
+            self.sdk._harvest_response_security_keys(info_resp)
+            info_json = info_resp.json_data if isinstance(info_resp.json_data, dict) else {}
+            from .cookie_bridge import detect_banned_account_payload
+
+            info_banned, info_ban_code, info_ban_msg = detect_banned_account_payload(info_json)
+            if info_banned:
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=login_mode.value,
+                    step_completed="account_banned",
+                    account_id=final_uid,
+                    username=final_user,
+                    sec_user_id=final_sec,
+                    device_id=self.sdk.device_id,
+                    install_id=self.sdk.install_id,
+                    otp_code_used=otp_code_used,
+                    hotmail_email=hotmail_email,
+                    rotated_refresh_token=rotated_refresh_token,
+                    account_banned=True,
+                    session_origin="",
+                    error_code=info_ban_code or 1024,
+                    error_message=info_ban_msg,
+                    flow_steps=steps,
+                )
+            info_data = info_json.get("data") if isinstance(info_json.get("data"), dict) else {}
+            info_err = int(info_data.get("error_code") or info_json.get("error_code") or 0)
+            if info_resp.status_code != 200 or not info_json or info_err != 0:
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=login_mode.value,
+                    step_completed="mobile_native_refresh_failed",
+                    account_id=final_uid,
+                    username=final_user,
+                    sec_user_id=final_sec,
+                    device_id=self.sdk.device_id,
+                    install_id=self.sdk.install_id,
+                    otp_code_used=otp_code_used,
+                    hotmail_email=hotmail_email,
+                    rotated_refresh_token=rotated_refresh_token,
+                    is_mobile_ready=False,
+                    persisted_in_store=False,
+                    session_origin="",
+                    error_code=info_err or info_resp.status_code or 1004,
+                    error_message=str(info_data.get("description") or info_json.get("message") or "Account info fetch failed"),
+                    flow_steps=steps,
+                )
+            final_uid = final_uid or str(info_data.get("user_id_str") or info_data.get("user_id") or "").strip()
+            final_sec = final_sec or str(info_data.get("sec_user_id") or "").strip()
+            final_user = final_user or str(info_data.get("username") or info_data.get("screen_name") or "").strip()
+            if final_uid and final_sec:
+                self.sdk.bind_sec_uid(final_uid, final_sec)
+            steps["mobile_native_refresh"] = {
+                "has_x_tt_token": bool(final_xtt),
+                "has_uid": bool(final_uid),
+                "has_sec_uid": bool(final_sec),
+            }
+
+        from .cookie_bridge import _parse_passport_app_id
+
+        inner = auth_res.raw_response.get("data") if isinstance(auth_res.raw_response.get("data"), dict) else {}
+        session_origin = (
+            ("mobile_native" if _parse_passport_app_id(inner.get("app_id")) != 1459 else "web_elevated")
+            if elevate_network
+            else "unverified_offline"
         )
-        steps["mobile_session_elevation"] = {
-            "success": elev.success,
-            "account_banned": bool(getattr(elev, "account_banned", False)),
-            "device_id": elev.device_id,
-            "install_id": elev.install_id,
-            "has_x_tt_token": bool(elev.x_tt_token or auth_res.x_tt_token or self.sdk._x_tt_token),
-        }
-        elev_banned = bool(getattr(elev, "account_banned", False))
-        if elev_banned or (elevate_network and not elev.success):
-            return DualFormatLoginResult(
-                success=False,
-                login_mode=login_mode.value,
-                step_completed="account_banned" if elev_banned else "mobile_session_elevation_failed",
-                account_id=elev.account_id or auth_res.user_id,
-                username=auth_res.username or elev.username or f"user_{elev.account_id or auth_res.user_id}",
-                sec_user_id=elev.sec_user_id or auth_res.sec_user_id,
-                device_id=elev.device_id or self.sdk.device_id,
-                install_id=elev.install_id or self.sdk.install_id,
-                session_id="",
-                x_tt_token="",
-                store_idc=elev.store_idc or self.sdk._store_idc,
-                store_country=elev.store_country or self.sdk._store_country,
-                otp_code_used=otp_code_used,
-                hotmail_email=hotmail_email,
-                rotated_refresh_token=rotated_refresh_token,
-                is_mobile_ready=False,
-                persisted_in_store=False,
-                account_banned=elev_banned,
-                error_code=int(getattr(elev, "error_code", 0) or (1024 if elev_banned else 1004)),
-                error_message=str(getattr(elev, "message", "") or "Mobile session elevation failed"),
-                flow_steps=steps,
-            )
+        final_cloud_token = str(getattr(self.sdk, "_cloud_token", "") or inner.get("cloud_token") or "").strip()
+        final_d_ticket = str(getattr(self.sdk, "_d_ticket", "") or clean_cookies.get("d_ticket") or inner.get("d_ticket") or "").strip()
+        final_oidc_secret = str(getattr(self.sdk, "_oidc_device_secret", "") or inner.get("oidc_device_secret") or "").strip()
+        final_user = final_user or (f"user_{final_uid}" if final_uid else "")
+        final_idc = self.sdk._store_idc or clean_cookies.get("store-idc", "")
+        final_cc = self.sdk._store_country or clean_cookies.get("store-country-code", "")
+        final_sess = auth_res.session_id or clean_cookies.get("sessionid", "")
 
-        final_uid = elev.account_id or auth_res.user_id
-        final_user = auth_res.username or elev.username or f"user_{final_uid}"
-        final_sec = elev.sec_user_id or auth_res.sec_user_id
-        final_xtt = auth_res.x_tt_token or elev.x_tt_token or self.sdk._x_tt_token
+        if self.sdk.store is not None and not self.sdk.device_id:
+            elev_fallback = self.sdk.convert_browser_cookies_to_mobile_session(
+                clean_cookies,
+                execute_network=False,
+            )
+            if elev_fallback.device_id and not self.sdk.device_id:
+                self.sdk.client.device_id = elev_fallback.device_id
+                self.sdk.client.iid = elev_fallback.install_id
+
+        persisted = False
+        if self.sdk.store is not None and self.sdk.device_id:
+            self.sdk.store.update_security_keys(
+                self.sdk.device_id,
+                x_tt_token=final_xtt or None,
+                store_idc=final_idc or None,
+                store_country=final_cc or None,
+                session_key=final_sess or None,
+                cookies=clean_cookies,
+                cloud_token=final_cloud_token or None,
+                d_ticket=final_d_ticket or None,
+                oidc_device_secret=final_oidc_secret or None,
+                session_origin=session_origin,
+            )
+            self.sdk._session_origin = session_origin
+            persisted = True
+
         minted_key = ""
-        if issue_api_key and self.sdk.store is not None and elev.device_id and final_uid:
+        if issue_api_key and self.sdk.store is not None and self.sdk.device_id and final_uid:
             minted_key = self.sdk.store.issue_tenant_api_key(
-                elev.device_id,
+                self.sdk.device_id,
                 account_id=final_uid,
                 username=final_user,
                 sec_user_id=final_sec,
                 status="active",
             )
 
-        inner = auth_res.raw_response.get("data") if isinstance(auth_res.raw_response.get("data"), dict) else {}
-        final_cookies = elev.mobile_cookies or cookies
-        final_cookie_header = elev.mobile_cookie_header or "; ".join(
-            f"{k}={v}" for k, v in final_cookies.items() if k and v
-        )
+        final_cookie_header = "; ".join(f"{k}={v}" for k, v in clean_cookies.items() if k and v)
         flags: dict[str, Any] = {
             "x_bd_client_key": self.sdk._bd_client_key,
             "x_bd_kmsv": self.sdk._bd_kmsv,
-            "cmpl_token": self.sdk._cmpl_token or final_cookies.get("cmpl_token", ""),
+            "cmpl_token": self.sdk._cmpl_token or clean_cookies.get("cmpl_token", ""),
+            "session_origin": session_origin,
         }
         for k in (
             "email_ticket",
@@ -3074,11 +3241,17 @@ class TikTokCredentialLoginOrchestrator:
         ):
             if inner.get(k) not in (None, ""):
                 flags[k] = inner[k]
-        ucp_raw = final_cookies.get("sid_ucp_v1") or final_cookies.get("ssid_ucp_v1") or ""
-        if ucp_raw:
-            flags["sid_ucp_v1_decoded"] = decode_ucp_v1_token(ucp_raw)
         if final_xtt and "--" in final_xtt and final_xtt.endswith("-3.0.1"):
             flags["x_tt_token_v3_decoded"] = decode_ucp_v1_token(final_xtt)
+
+        steps["mobile_session_elevation"] = {
+            "success": True,
+            "account_banned": False,
+            "device_id": self.sdk.device_id,
+            "install_id": self.sdk.install_id,
+            "has_x_tt_token": bool(final_xtt),
+            "session_origin": session_origin,
+        }
 
         return DualFormatLoginResult(
             success=True,
@@ -3087,20 +3260,24 @@ class TikTokCredentialLoginOrchestrator:
             account_id=final_uid,
             username=final_user,
             sec_user_id=final_sec,
-            device_id=elev.device_id or self.sdk.device_id,
-            install_id=elev.install_id or self.sdk.install_id,
-            session_id=auth_res.session_id or elev.session_id,
+            device_id=self.sdk.device_id,
+            install_id=self.sdk.install_id,
+            session_id=final_sess,
             x_tt_token=final_xtt,
-            store_idc=elev.store_idc or self.sdk._store_idc,
-            store_country=elev.store_country or self.sdk._store_country,
+            store_idc=final_idc,
+            store_country=final_cc,
             api_key=minted_key,
             otp_code_used=otp_code_used,
             hotmail_email=hotmail_email,
             rotated_refresh_token=rotated_refresh_token,
-            is_mobile_ready=True,
-            persisted_in_store=elev.persisted_in_store,
-            mobile_cookies=final_cookies,
+            is_mobile_ready=bool(elevate_network),
+            persisted_in_store=persisted,
+            mobile_cookies=clean_cookies,
             mobile_cookie_header=final_cookie_header,
+            cloud_token=final_cloud_token,
+            d_ticket=final_d_ticket,
+            oidc_device_secret=final_oidc_secret,
+            session_origin=session_origin,
             harvested_flags=flags,
             flow_steps=steps,
         )
@@ -3219,6 +3396,19 @@ class TikTokCredentialLoginOrchestrator:
             "has_session_id": bool(totp_res.session_id),
         }
 
+        if totp_res.step == "account_banned" or (totp_res.challenge and totp_res.challenge.is_challenge):
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed=totp_res.step,
+                otp_code_used=totp_code,
+                account_banned=(totp_res.step == "account_banned"),
+                challenge=totp_res.challenge,
+                error_code=totp_res.error_code,
+                error_message=totp_res.error_message,
+                flow_steps=steps,
+            )
+
         if totp_res.success and totp_res.session_id:
             return self._finalize_mobile_elevation(
                 totp_res,
@@ -3230,16 +3420,27 @@ class TikTokCredentialLoginOrchestrator:
                 flow_steps=steps,
             )
 
-        # Step 2B: Complete login checkpoint via /passport/user/login_continue/
-        eff_p_ticket = totp_res.passport_ticket_2fa or totp_res.ticket or p_ticket or v_ticket
-        cont_req = self.sdk.passport_suite.prepare_complete_2fa_login(
-            eff_p_ticket,
-            totp_code,
-            method="totp",
+        if not totp_res.success:
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed="totp_2fa_failed",
+                otp_code_used=totp_code,
+                challenge=totp_res.challenge,
+                error_code=totp_res.error_code,
+                error_message=totp_res.error_message or "TOTP verification failed",
+                flow_steps=steps,
+            )
+
+        # Step 2B: Retry original /passport/user/login/ with verify_ticket=<successTicket> (C76047Tsg)
+        success_ticket = totp_res.verify_ticket_2fa or totp_res.ticket or v_ticket or p_ticket
+        cont_res = self.sdk.passport_suite.login_with_password(
+            cred.username,
+            cred.password,
+            bdturing_verify_ticket=bdturing_verify_ticket,
+            verify_ticket=success_ticket,
         )
-        cont_resp = self.sdk.client.execute(cont_req)
-        cont_res = self.sdk.passport_suite._parse_auth_resp(cont_resp, "login_continue_2fa")
-        steps["2b_login_continue_2fa"] = {
+        steps["2b_retry_login_with_verify_ticket"] = {
             "success": cont_res.success,
             "error_code": cont_res.error_code,
             "has_session_id": bool(cont_res.session_id),
@@ -3249,7 +3450,7 @@ class TikTokCredentialLoginOrchestrator:
             return self._finalize_mobile_elevation(
                 cont_res,
                 login_mode=cred.login_mode,
-                step_completed="totp_2fa_login_continue",
+                step_completed="totp_2fa_retry_login",
                 otp_code_used=totp_code,
                 elevate_network=elevate_network,
                 issue_api_key=issue_api_key,
@@ -3291,19 +3492,35 @@ class TikTokCredentialLoginOrchestrator:
         seen_ids = self.hotmail_fetcher.snapshot_seen_message_ids(cred, proxy_url=effective_proxy)
         steps["0_hotmail_seen_ids_snapshot"] = len(seen_ids)
 
+        from .passport_native_auth import TWO_STEP_ERROR_CODES
+
         p_ticket = ""
         v_ticket = ""
+        nl_ticket = ""
+        is_true_2sv = False
         if not prefer_direct_email_code_login:
             pwd_res = self.sdk.passport_suite.login_with_password(
                 cred.username,
                 cred.password,
                 bdturing_verify_ticket=bdturing_verify_ticket,
             )
+            inner = pwd_res.raw_response.get("data") if isinstance(pwd_res.raw_response.get("data"), dict) else {}
+            p_ticket = pwd_res.passport_ticket_2fa or str(inner.get("passport_ticket") or "").strip()
+            v_ticket = pwd_res.verify_ticket_2fa or str(inner.get("verify_ticket") or "").strip()
+            nl_ticket = str(inner.get("not_login_ticket") or "").strip()
+            is_true_2sv = int(pwd_res.error_code or 0) in TWO_STEP_ERROR_CODES
             steps["1_password_login"] = {
                 "success": pwd_res.success,
                 "step": pwd_res.step,
                 "error_code": pwd_res.error_code,
+                "error_message": str(pwd_res.error_message or "")[:120],
+                "is_true_2sv": is_true_2sv,
                 "has_session_id": bool(pwd_res.session_id),
+                "has_verify_ticket": bool(v_ticket),
+                "has_passport_ticket": bool(p_ticket),
+                "has_not_login_ticket": bool(nl_ticket),
+                "default_verify_way": str(inner.get("default_verify_way") or ""),
+                "data_keys": sorted(str(k) for k in inner.keys())[:20],
             }
             if pwd_res.challenge and pwd_res.challenge.is_challenge:
                 return DualFormatLoginResult(
@@ -3339,24 +3556,80 @@ class TikTokCredentialLoginOrchestrator:
                     issue_api_key=issue_api_key,
                     flow_steps=steps,
                 )
-            inner = pwd_res.raw_response.get("data") if isinstance(pwd_res.raw_response.get("data"), dict) else {}
-            p_ticket = pwd_res.passport_ticket_2fa or str(inner.get("passport_ticket") or "").strip()
-            v_ticket = pwd_res.verify_ticket_2fa or str(inner.get("verify_ticket") or "").strip()
 
-        # Step 2: Dispatch Email OTP code via /passport/email/send_code/
-        scene = EMAIL_SCENE_VERIFY_RECOVER if (reset_password_on_otp or p_ticket or v_ticket) else EMAIL_SCENE_CODE_LOGIN
+        if reset_password_on_otp:
+            scene = EMAIL_SCENE_VERIFY_RECOVER
+            send_identifier = target_email
+            send_vt = ""
+            send_pt = ""
+            send_nlt = ""
+            ticket_kind = "none"
+        elif is_true_2sv and v_ticket:
+            scene = EMAIL_SCENE_2SV_VERIFY
+            send_identifier = ""
+            send_vt = v_ticket
+            send_pt = ""
+            send_nlt = nl_ticket
+            ticket_kind = "verify_ticket"
+        elif p_ticket:
+            scene = EMAIL_SCENE_PASSPORT_TICKET_VERIFY
+            send_identifier = ""
+            send_vt = ""
+            send_pt = p_ticket
+            send_nlt = nl_ticket
+            ticket_kind = "passport_ticket"
+        else:
+            scene = EMAIL_SCENE_CODE_LOGIN
+            send_identifier = target_email
+            send_vt = ""
+            send_pt = ""
+            send_nlt = ""
+            ticket_kind = "none"
         send_spec = AccountOnboardingSpec(
-            identifier=target_email,
+            identifier=send_identifier,
             password=cred.password,
             registration_method="email",
             scene_code=scene,
             bdturing_verify_ticket=bdturing_verify_ticket,
         )
         since_ts = time.time()
-        send_res = self.sdk.passport_suite.send_otp_code(send_spec)
+        send_res = self.sdk.passport_suite.send_otp_code(
+            send_spec,
+            verify_ticket=send_vt,
+            passport_ticket=send_pt,
+            not_login_ticket=send_nlt,
+        )
+        if (
+            not send_res.success
+            and ticket_kind == "passport_ticket"
+            and target_email
+            and send_res.step != "account_banned"
+            and not (send_res.challenge and send_res.challenge.is_challenge)
+        ):
+            steps["2a_send_email_otp_passport_ticket"] = {
+                "success": False,
+                "scene_code": scene,
+                "error_code": send_res.error_code,
+            }
+            scene = EMAIL_SCENE_CODE_LOGIN
+            send_identifier = target_email
+            send_vt = ""
+            send_pt = ""
+            send_nlt = ""
+            ticket_kind = "none"
+            send_spec = AccountOnboardingSpec(
+                identifier=send_identifier,
+                password=cred.password,
+                registration_method="email",
+                scene_code=scene,
+                bdturing_verify_ticket=bdturing_verify_ticket,
+            )
+            since_ts = time.time()
+            send_res = self.sdk.passport_suite.send_otp_code(send_spec)
         steps["2_send_email_otp"] = {
             "success": send_res.success,
             "scene_code": scene,
+            "ticket_kind": ticket_kind,
             "error_code": send_res.error_code,
         }
         if send_res.challenge and send_res.challenge.is_challenge:
@@ -3383,7 +3656,6 @@ class TikTokCredentialLoginOrchestrator:
                 flow_steps=steps,
             )
 
-        # Step 3: Automatically fetch 6-digit OTP from Hotmail via D:\otpHotmail
         otp_fetch = self.hotmail_fetcher.poll_tiktok_otp(
             cred,
             seen_message_ids=seen_ids,
@@ -3396,8 +3668,8 @@ class TikTokCredentialLoginOrchestrator:
         steps["3_hotmail_auto_otp"] = {
             "success": otp_fetch.success,
             "provider": otp_fetch.provider,
-            "message_id": otp_fetch.message_id,
-            "subject": otp_fetch.subject,
+            "has_message_id": bool(otp_fetch.message_id),
+            "has_subject": bool(otp_fetch.subject),
             "error": otp_fetch.error_message,
         }
         if not otp_fetch.success or not otp_fetch.otp_code:
@@ -3414,19 +3686,102 @@ class TikTokCredentialLoginOrchestrator:
 
         otp_code = otp_fetch.otp_code
 
-        # Step 4A: If a 2FA passport_ticket was issued by password login, complete 2FA checkpoint
-        if p_ticket and not reset_password_on_otp:
-            cont_req = self.sdk.passport_suite.prepare_complete_2fa_login(
-                p_ticket,
+        if ticket_kind in ("verify_ticket", "passport_ticket") and not reset_password_on_otp:
+            chk_2fa_res = self.sdk.passport_suite.check_email_code(
+                "",
                 otp_code,
-                method="email_code",
+                scene_code=scene,
+                verify_ticket=v_ticket if ticket_kind == "verify_ticket" else "",
+                passport_ticket=p_ticket if ticket_kind == "passport_ticket" else "",
+                not_login_ticket=nl_ticket,
+                bdturing_verify_ticket=bdturing_verify_ticket,
             )
-            cont_resp = self.sdk.client.execute(cont_req)
-            cont_res = self.sdk.passport_suite._parse_auth_resp(cont_resp, "login_continue_email_2fa")
-            steps["4a_login_continue_email_2fa"] = {
-                "success": cont_res.success,
-                "error_code": cont_res.error_code,
+            steps["4a_email_ticket_check"] = {
+                "success": chk_2fa_res.success,
+                "scene_code": scene,
+                "ticket_kind": ticket_kind,
+                "error_code": chk_2fa_res.error_code,
+                "has_ticket": bool(chk_2fa_res.verify_ticket_2fa or chk_2fa_res.ticket),
             }
+            if chk_2fa_res.step == "account_banned" or (chk_2fa_res.challenge and chk_2fa_res.challenge.is_challenge):
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=cred.login_mode.value,
+                    step_completed=chk_2fa_res.step,
+                    otp_code_used=otp_code,
+                    hotmail_email=target_email,
+                    rotated_refresh_token=otp_fetch.rotated_refresh_token,
+                    account_banned=(chk_2fa_res.step == "account_banned"),
+                    challenge=chk_2fa_res.challenge,
+                    error_code=chk_2fa_res.error_code,
+                    error_message=chk_2fa_res.error_message,
+                    flow_steps=steps,
+                )
+            if not chk_2fa_res.success:
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=cred.login_mode.value,
+                    step_completed="email_2fa_check_failed",
+                    otp_code_used=otp_code,
+                    hotmail_email=target_email,
+                    rotated_refresh_token=otp_fetch.rotated_refresh_token,
+                    error_code=chk_2fa_res.error_code,
+                    error_message=chk_2fa_res.error_message or "Email 2FA code verification failed",
+                    flow_steps=steps,
+                )
+            if ticket_kind == "passport_ticket":
+                pt_for_login = chk_2fa_res.ticket or p_ticket
+                pt_resp = self.sdk.passport_suite._execute_passport_with_failover(
+                    lambda h: self.sdk.native_auth.prepare_ticket_login(
+                        pt_for_login,
+                        kind="passport_ticket",
+                        host=h,
+                    )
+                )
+                cont_res = self.sdk.passport_suite._parse_auth_resp(pt_resp, "passport_ticket_login")
+                steps["4a_login_by_passport_ticket"] = {
+                    "success": cont_res.success,
+                    "error_code": cont_res.error_code,
+                }
+                if not cont_res.success and chk_2fa_res.ticket:
+                    cont_res = self.sdk.passport_suite.login_with_password(
+                        cred.username,
+                        cred.password,
+                        bdturing_verify_ticket=bdturing_verify_ticket,
+                        verify_ticket=chk_2fa_res.ticket,
+                        not_login_ticket=nl_ticket,
+                    )
+                    steps["4a_retry_login_email_2fa"] = {
+                        "success": cont_res.success,
+                        "error_code": cont_res.error_code,
+                    }
+            else:
+                success_ticket = chk_2fa_res.verify_ticket_2fa or chk_2fa_res.ticket or v_ticket
+                cont_res = self.sdk.passport_suite.login_with_password(
+                    cred.username,
+                    cred.password,
+                    bdturing_verify_ticket=bdturing_verify_ticket,
+                    verify_ticket=success_ticket,
+                    not_login_ticket=nl_ticket,
+                )
+                steps["4a_retry_login_email_2fa"] = {
+                    "success": cont_res.success,
+                    "error_code": cont_res.error_code,
+                }
+            if cont_res.step == "account_banned" or (cont_res.challenge and cont_res.challenge.is_challenge):
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=cred.login_mode.value,
+                    step_completed=cont_res.step,
+                    otp_code_used=otp_code,
+                    hotmail_email=target_email,
+                    rotated_refresh_token=otp_fetch.rotated_refresh_token,
+                    account_banned=(cont_res.step == "account_banned"),
+                    challenge=cont_res.challenge,
+                    error_code=cont_res.error_code,
+                    error_message=cont_res.error_message,
+                    flow_steps=steps,
+                )
             if cont_res.success:
                 return self._finalize_mobile_elevation(
                     cont_res,
@@ -5750,7 +6105,7 @@ class TikTokPassportDiagnostics:
                     "từ thiết bị mới cần xác minh OTP."
                 ),
                 actionable_recommendation=(
-                    "Hoàn tất xác thực 2 bước qua /passport/totp/verify_without_login/ + /passport/user/login_continue/ "
+                    "Hoàn tất xác thực 2 bước qua /passport/totp/verify_without_login/ + thử lại /passport/user/login/ với verify_ticket "
                     "hoặc lấy OTP tự động từ Hotmail qua D:\\otpHotmail."
                 ),
                 is_retryable=True,
@@ -11482,8 +11837,3 @@ class TikTokFarmTelemetryExporter:
             if self.farm_manager.register_account(profile):
                 imported += 1
         return imported
-
-
-
-
-

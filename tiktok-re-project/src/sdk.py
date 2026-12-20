@@ -576,6 +576,15 @@ class TikTokSDK:
         self._bdturing_verify_ticket = persisted_state.bdturing_verify_ticket if persisted_state else ""
         self._ts_sign = persisted_state.ts_sign if persisted_state else ""
         self._sec_device_token = (persisted_state.sec_device_token if persisted_state else "") or ""
+        self._cloud_token = (persisted_state.cloud_token if persisted_state else "") or ""
+        self._cloud_token_retry_after = int(
+            (persisted_state.cloud_token_retry_after if persisted_state else 0) or 0
+        )
+        self._d_ticket = (persisted_state.d_ticket if persisted_state else "") or ""
+        self._oidc_device_secret = (persisted_state.oidc_device_secret if persisted_state else "") or ""
+        self._session_origin = (persisted_state.session_origin if persisted_state else "") or ""
+        self._device_redirect_info = ""
+        self._ttp_redirect_host = ""
         self._sign_seq = int(persisted_state.sign_seq if persisted_state else 0)
         raw_p_install = int(persisted_state.first_install_ms if persisted_state else 0)
         if raw_p_install <= 0:
@@ -603,6 +612,9 @@ class TikTokSDK:
         self.adb_cookie_bridge = TikTokRealDeviceCookieBridge()
         self.challenge_suite = TikTokChallengeAndTuringSuite(self)
         self.passport_suite = TikTokPassportAuthSuite(self)
+        from .passport_native_auth import NativePassportAuthBuilder
+
+        self.native_auth = NativePassportAuthBuilder(self)
         self.two_step_suite = TikTokTwoStepAndPasskeySuite(self)
         self.messaging_suite = TikTokMessagingAndInboxSuite(self)
         self.live_suite = TikTokLiveWebcastSuite(self)
@@ -808,6 +820,12 @@ class TikTokSDK:
             if deleted_cookies:
                 self.client.delete_cookies(deleted_cookies)
             cookies = {**cookies, **self.cookie_jar.export_dict(), **updated_cookies}
+            web_leaks = [k for k in list(cookies.keys()) if k and k not in _strip_web_only_cookies({k: "1"})]
+            cookies = _strip_web_only_cookies(cookies)
+            if web_leaks:
+                self.client.delete_cookies(web_leaks)
+                for wl in web_leaks:
+                    self.cookie_jar.delete_cookie(wl)
             if cookies:
                 self.client.import_cookies(cookies)
             self._ttreq_seq_id = max(self._ttreq_seq_id, self.cookie_jar.current_sequence_id)
@@ -995,10 +1013,63 @@ class TikTokSDK:
             "oidc_device_secret",
             "successful_login_token",
             "store_geo",
+            "cloud_token",
+            "device_redirect_info",
         ):
             bval = str(inner.get(body_key) or data.get(body_key) or "").strip()
             if bval:
                 harvested[body_key] = bval
+
+        d_tkt = (
+            low_hdrs.get("d-ticket")
+            or low_hdrs.get("d_ticket")
+            or str(inner.get("d_ticket") or data.get("d_ticket") or "")
+        ).strip()
+        if not d_tkt and cookies.get("d_ticket"):
+            d_tkt = urllib.parse.unquote(str(cookies.get("d_ticket") or "")).strip()
+        if d_tkt:
+            self._d_ticket = d_tkt
+            harvested["d_ticket"] = d_tkt
+
+        cloud_tok = harvested.get("cloud_token", "")
+        if cloud_tok:
+            self._cloud_token = cloud_tok
+
+        oidc_sec = harvested.get("oidc_device_secret", "")
+        if oidc_sec:
+            self._oidc_device_secret = oidc_sec
+
+        has_err_nonzero = bool(int(inner.get("error_code") or 0) != 0) if str(inner.get("error_code") or "").lstrip("-").isdigit() else False
+        if (
+            not has_err_nonzero
+            and (harvested.get("x_tt_token") or cookies.get("sessionid") or cookies.get("sessionid_ss") or inner.get("session_key"))
+        ):
+            self._device_redirect_info = ""
+
+        redirect_info = harvested.get("device_redirect_info", "")
+        redir_dom = str(inner.get("domain") or inner.get("passport_domain") or "").strip()
+        if redir_dom:
+            from .api_catalog import validate_tiktok_https_base_url
+
+            cand_url = redir_dom if "://" in redir_dom else f"https://{redir_dom}"
+            try:
+                validated = validate_tiktok_https_base_url(cand_url, allow_loopback=False)
+                parsed_redir = urllib.parse.urlparse(validated)
+                host_low = (parsed_redir.hostname or "").lower()
+                if (
+                    not parsed_redir.username
+                    and not parsed_redir.password
+                    and host_low.endswith((".tiktokv.com", ".tiktokv.eu", ".tiktokv.us"))
+                ):
+                    self._ttp_redirect_host = validated
+                    if redirect_info:
+                        self._device_redirect_info = redirect_info
+                else:
+                    logging.getLogger(__name__).warning("Ignoring non-mobile passport redirect host: %s", host_low)
+            except ValueError as redir_exc:
+                logging.getLogger(__name__).warning("Ignoring invalid passport redirect host: %s", redir_exc)
+        elif redirect_info:
+            self._device_redirect_info = redirect_info
 
         if self.store is not None and self.device_id:
             clean_mobile_cookies = _strip_web_only_cookies(cookies)
@@ -1021,6 +1092,9 @@ class TikTokSDK:
                 sec_device_token=harvested.get("sec_device_token"),
                 sign_seq=self._sign_seq if self._sign_seq > 0 else None,
                 first_install_ms=self._first_install_ms if self._first_install_ms > 0 else None,
+                cloud_token=harvested.get("cloud_token") or None,
+                d_ticket=harvested.get("d_ticket"),
+                oidc_device_secret=harvested.get("oidc_device_secret"),
             )
         return harvested
 
@@ -1544,8 +1618,14 @@ class TikTokSDK:
                     trailing_sig_items.append((k, v))
                 else:
                     endpoint_items.append((k, v))
+        norm_low = norm_path.lower().rstrip("/")
         if include_common_params:
             common_pairs = self.common_params(anchor=active_anchor)
+            if norm_low in ("/passport/app/region", "/passport/app/region_alert"):
+                keep_keys = {"channel", "aid", "app_name", "version_code", "sys_region", "carrier_region", "iid", "device_id"}
+                common_pairs = [(k, v) for k, v in common_pairs if k in keep_keys]
+            elif norm_low.startswith("/passport/"):
+                common_pairs = [(k, v) for k, v in common_pairs if k != "account_region"]
             common_keys = {k for k, _ in common_pairs}
             endpoint_override = {k: v for k, v in endpoint_items if k in common_keys}
             for k, v in common_pairs:
@@ -1741,6 +1821,35 @@ class TikTokSDK:
             headers["cookie"] = cookie_hdr
         if extra_headers:
             headers.update(extra_headers)
+        if norm_low.startswith("/passport/"):
+            for drop_hdr in (
+                "accept",
+                "dur_from_cold_start",
+                "tt-cold-start",
+                "x-metasec-event-source",
+                "x-metasec-pns-event-id",
+                "x-net-info",
+                "x-tt-dataflow-id",
+                "x-tt-network-quality",
+                "x-tt-request-tag",
+                "x-tt-trace-log",
+            ):
+                headers.pop(drop_hdr, None)
+            if norm_low != "/passport/app/auth_broadcast":
+                headers.pop("x-tt-store-region", None)
+                headers.pop("x-tt-store-region-src", None)
+            is_passport_logged_in = bool(self._has_active_user_session()) and not strip_web_session
+            if not is_passport_logged_in or headers.get("x-tt-bypass-dp") == "1":
+                headers.pop("rpc-persist-pyxis-policy-v-tnc", None)
+                headers.pop("x-ss-dp", None)
+            if is_passport_logged_in:
+                headers.setdefault("x-bd-kmsv", self._bd_kmsv or "0")
+                if cookies_dict.get("multi_sids") and norm_low in (
+                    "/passport/cloud_token/enable",
+                    "/passport/token/beat/v2",
+                    "/passport/account/info/v2",
+                ):
+                    headers.setdefault("x-tt-multi-sids", cookies_dict["multi_sids"])
         headers.update(sig_headers)
         headers = serialize_canonical_headers(headers)
 
@@ -2056,6 +2165,25 @@ class TikTokSDK:
         with self._cookie_lock:
             cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
         return bool(cookies.get("sessionid") or cookies.get("sessionid_ss") or cookies.get("sid_tt"))
+
+    def clear_user_session_for_relogin(self) -> None:
+        self._x_tt_token = ""
+        self._device_redirect_info = ""
+        sess_cookie_names = (
+            "sessionid",
+            "sessionid_ss",
+            "sid_tt",
+            "sid_guard",
+            "uid_tt",
+            "uid_tt_ss",
+            "tt_session_tlb_tag",
+            "multi_sids",
+        )
+        with self._cookie_lock:
+            if hasattr(self.client, "delete_cookies"):
+                self.client.delete_cookies(list(sess_cookie_names))
+            for name in sess_cookie_names:
+                self.cookie_jar.delete_cookie(name)
 
     def activate(self) -> dict[str, Any]:
         return self.registrar.activate_device(self.profile, self.device_id, self.install_id)
@@ -3406,11 +3534,26 @@ class TikTokSDK:
         with self._cookie_lock:
             cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
         store_idc = self._store_idc or cookies.get("store-idc", "")
-        resolved_host = host or self.waf_breaker.select_host(
-            resolve_regional_host(region=self.profile.region, store_idc=store_idc, host_type=spec.host_type)
+        is_web_spec = spec.host_type in ("web", "webcast_web")
+        default_host = (
+            self._ttp_redirect_host
+            if (spec.category == "passport" and not is_web_spec and self._ttp_redirect_host)
+            else resolve_regional_host(region=self.profile.region, store_idc=store_idc, host_type=spec.host_type)
         )
+        resolved_host = host or self.waf_breaker.select_host(default_host)
 
         merged_params: dict[str, str] = dict(spec.default_params)
+        norm_spec_path = spec.path.lower().rstrip("/")
+        is_passport_logged_in = bool(self._has_active_user_session())
+        if (
+            spec.category == "passport"
+            and not is_web_spec
+            and not spec.requires_auth
+            and not is_passport_logged_in
+            and self._device_redirect_info
+            and norm_spec_path not in ("/passport/app/region", "/passport/app/region_alert")
+        ):
+            merged_params.setdefault("device_redirect_info", self._device_redirect_info)
         if isinstance(params, dict):
             merged_params.update({k: str(v) for k, v in params.items()})
         elif isinstance(params, list):
@@ -3427,7 +3570,24 @@ class TikTokSDK:
         anchor = TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
         is_web = spec.host_type in ("web", "webcast_web")
         ticket_guard_spec: dict[str, Any] | None = None
-        if spec.requires_ticket_guard:
+        is_passport_pre_login = (
+            spec.category == "passport"
+            and not self._x_tt_token
+            and not cookies.get("sessionid")
+        )
+        if is_passport_pre_login and not is_web:
+            if spec.requires_ticket_guard or norm_spec_path in (
+                "/passport/app/region",
+                "/passport/app/region_alert",
+                "/passport/user/login/pre_check",
+                "/passport/user/login",
+            ):
+                pub_b64 = self.ticket_guard.export_public_key_x962_b64()
+                if pub_b64:
+                    hdrs["tt-ticket-guard-public-key"] = pub_b64
+                    hdrs["tt-ticket-guard-version"] = "3"
+                    hdrs["tt-ticket-guard-iteration-version"] = "0"
+        elif spec.requires_ticket_guard:
             ticket = self._x_tt_token or cookies.get("sessionid") or self.device_id or "anon_ticket"
             if is_cloud_mobile_signing_enabled() and not is_web:
                 ticket_guard_spec = {
@@ -4268,6 +4428,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_beat.add_argument("--dry-run", action="store_true")
     p_beat.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
     p_beat.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_beat.add_argument("--enable-cloud-token", action="store_true", help="Opportunistically enable cloud_token if device passes safe_verify")
     p_beat.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_cbridge = sub.add_parser("import-browser-cookie", help="Convert browser cookies (Header/JSON/Netscape/32-hex) into a pinned Mobile Device Session in DeviceStore")
@@ -4294,7 +4455,31 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_funnel.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
     p_funnel.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
-    p_login = sub.add_parser("login-account", help="Login TikTok account with 'user|pass|2fa' (TOTP) or 'user|pass|hotmail' (Auto-OTP via D:\\otpHotmail)")
+    p_login = sub.add_parser("login-account", help="Login TikTok account via native Mobile Passport API")
+    p_login.add_argument(
+        "--method",
+        default="auto",
+        choices=(
+            "auto",
+            "password",
+            "email-otp",
+            "sms-otp",
+            "voice-otp",
+            "cloud-token",
+            "device-one-login",
+            "qr",
+            "passport-ticket",
+            "verify-ticket",
+            "switch",
+            "oauth",
+            "oidc",
+            "passkey",
+        ),
+        help="Native Passport login method (default: auto)",
+    )
+    p_login.add_argument("--otp-code-file", default=None, help="DACL ephemeral file containing caller-supplied OTP or TOTP code")
+    p_login.add_argument("--ticket-file", default=None, help="DACL ephemeral JSON file for ticket/token/oauth/oidc/passkey payloads")
+    p_login.add_argument("--enable-cloud-token", action="store_true", help="Enable cloud_token one-click login after successful native auth")
     p_login.add_argument("--credential", default="", help="Account line: 'user|pass|2fa_secret' or 'user|pass|hotmail_email|mail_pass|refresh_token|client_id'")
     p_login.add_argument("--credential-file", default=None, help="Path to text file containing credential line(s)")
     p_login.add_argument("--hotmail-file", default=None, help="Optional file mapping 'hotmail_email|mail_pass|refresh_token|client_id' for 3-field user|pass|hotmail lines")
@@ -5030,6 +5215,19 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         }
         if is_mobile_beat:
             _attach_rotated_mobile_session_fields(beat_out, sdk)
+            if (
+                getattr(args, "enable_cloud_token", False)
+                and not sdk._cloud_token
+                and int(time.time()) >= int(getattr(sdk, "_cloud_token_retry_after", 0) or 0)
+            ):
+                try:
+                    ct_st = sdk.native_auth.try_enable_cloud_token_if_safe()
+                    beat_out["cloud_token_status"] = str(ct_st.get("status") or "")
+                except Exception as ct_exc:
+                    beat_out["cloud_token_status"] = "error"
+                    logging.getLogger(__name__).warning(
+                        "Opportunistic cloud_token enable failed: %s", redact_lease_tokens(str(ct_exc))
+                    )
         print(json.dumps(beat_out, indent=2, ensure_ascii=False))
         return 0 if session_alive else 1
     if args.cmd == "import-browser-cookie":
@@ -5134,28 +5332,35 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         print(json.dumps(safe_bundle, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "login-account":
-        cred_line = args.credential.strip()
-        if args.credential_file:
-            for line in Path(args.credential_file).read_text(encoding="utf-8-sig").splitlines():
-                s = line.strip()
-                if s and not s.startswith("#"):
-                    cred_line = s
-                    break
-        if not cred_line:
-            raise SystemExit("Provide --credential or --credential-file")
-        parsed_cred = parse_dual_login_credential(
-            cred_line,
-            hotmail_accounts_file=args.hotmail_file,
-            allow_passwordless_otp=bool(args.direct_email_otp),
-        )
-        raw_login_proxy = resolve_secret_cli_arg(args.proxy, args.proxy_file)
-        login_proxy = (
-            _require_proxy_if_enforced(raw_login_proxy, args)
-            if (args.live or getattr(args, "require_proxy", False))
-            else raw_login_proxy
-        )
-        login_ticket = resolve_secret_cli_arg(args.bdturing_ticket, args.bdturing_ticket_file) or ""
+        login_proxy: str | None = None
         try:
+            login_method = str(getattr(args, "method", "auto") or "auto").strip().lower()
+            cred_line = args.credential.strip()
+            if args.credential_file:
+                for line in Path(args.credential_file).read_text(encoding="utf-8-sig").splitlines():
+                    s = line.strip()
+                    if s and not s.startswith("#"):
+                        cred_line = s
+                        break
+            raw_login_proxy = resolve_secret_cli_arg(args.proxy, args.proxy_file)
+            login_proxy = (
+                _require_proxy_if_enforced(raw_login_proxy, args)
+                if (args.live or getattr(args, "require_proxy", False))
+                else raw_login_proxy
+            )
+            login_ticket = resolve_secret_cli_arg(args.bdturing_ticket, args.bdturing_ticket_file) or ""
+            ticket_payload: dict[str, Any] = {}
+            if getattr(args, "ticket_file", None):
+                raw_tp = Path(args.ticket_file).read_text(encoding="utf-8-sig").strip()
+                if raw_tp:
+                    loaded_tp = json.loads(raw_tp)
+                    if isinstance(loaded_tp, dict):
+                        ticket_payload = loaded_tp
+
+            cred_optional_methods = {"cloud-token", "device-one-login", "qr", "passport-ticket", "verify-ticket", "switch", "oauth", "oidc", "passkey"}
+            if not cred_line and login_method not in cred_optional_methods:
+                raise ValueError("Provide --credential or --credential-file")
+
             sdk = TikTokSDK.from_store(
                 region=args.region,
                 db_path=args.db,
@@ -5165,16 +5370,295 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 proxy=login_proxy,
                 seed=getattr(args, "seed", None),
             )
+            if login_method in cred_optional_methods:
+                if args.live:
+                    if login_proxy:
+                        sdk.align_proxy_and_warn_geo(login_proxy)
+                    effective_mode = login_method
+                    meta_m: dict[str, Any] = {}
+                    if login_method == "cloud-token":
+                        ct = str(ticket_payload.get("cloud_token") or sdk._cloud_token or "").strip()
+                        if not ct:
+                            raise ValueError("Missing saved cloud_token for device")
+                        res_m, meta_m = sdk.native_auth.execute_cloud_token_login(
+                            ct,
+                            user_id=str(ticket_payload.get("user_id") or ticket_payload.get("uid") or ""),
+                        )
+                    elif login_method == "device-one-login":
+                        ct_pref = str(ticket_payload.get("cloud_token") or sdk._cloud_token or "").strip()
+                        used_cloud_token = False
+                        if ct_pref:
+                            res_ct, meta_ct = sdk.native_auth.execute_cloud_token_login(
+                                ct_pref,
+                                user_id=str(ticket_payload.get("user_id") or ticket_payload.get("uid") or ""),
+                            )
+                            if res_ct.success:
+                                res_m, meta_m = res_ct, meta_ct
+                                effective_mode = "cloud-token"
+                                used_cloud_token = True
+                        if not used_cloud_token:
+                            dt = str(ticket_payload.get("d_ticket") or sdk._d_ticket or "").strip()
+                            suid = str(ticket_payload.get("sec_user_id") or "").strip()
+                            if not dt or not suid:
+                                raise ValueError("Missing d_ticket or sec_user_id for device-one-login")
+                            res_m, meta_m = sdk.native_auth.execute_device_one_login(suid, dt)
+                    elif login_method == "qr":
+                        req_m = sdk.native_auth.prepare_get_qrcode()
+                    elif login_method in ("passport-ticket", "verify-ticket"):
+                        t_key = "verify_ticket" if login_method == "verify-ticket" else "passport_ticket"
+                        t_val = str(ticket_payload.get(t_key) or ticket_payload.get("ticket") or "").strip()
+                        if not t_val:
+                            raise ValueError(f"Missing {t_key} in --ticket-file")
+                        req_m = sdk.native_auth.prepare_ticket_login(t_val, kind=t_key)
+                    elif login_method == "switch":
+                        req_m = sdk.native_auth.prepare_switch_account_v2(
+                            str(ticket_payload.get("to_user_id") or ""),
+                            str(ticket_payload.get("target_session_key") or ""),
+                            multi_sids=str(ticket_payload.get("multi_sids") or ""),
+                        )
+                    elif login_method == "oauth":
+                        req_m = sdk.native_auth.prepare_oauth_login(
+                            str(ticket_payload.get("platform") or ""),
+                            access_token=str(ticket_payload.get("access_token") or ""),
+                            code=str(ticket_payload.get("code") or ""),
+                            openid=str(ticket_payload.get("openid") or ""),
+                        )
+                    elif login_method == "oidc":
+                        req_m = sdk.native_auth.prepare_oidc_login(
+                            str(ticket_payload.get("user_id") or ""),
+                            str(ticket_payload.get("id_token") or ""),
+                            str(ticket_payload.get("device_secret") or sdk._oidc_device_secret or ""),
+                        )
+                    else:
+                        req_m = sdk.native_auth.prepare_fido2_begin_login()
+                    if login_method not in ("cloud-token", "device-one-login"):
+                        resp_m = sdk.client.execute(req_m)
+                        res_m = sdk.passport_suite._parse_auth_resp(resp_m, f"{login_method}_login")
+                    is_non_terminal = login_method in ("qr", "passkey")
+                    terminal_ok = res_m.success and not is_non_terminal
+                    persisted_m = bool(terminal_ok and sdk.store is not None and sdk.device_id)
+                    raw_m = res_m.raw_response if isinstance(res_m.raw_response, dict) else {}
+                    inner_m = raw_m.get("data") if isinstance(raw_m.get("data"), dict) else {}
+                    from .cookie_bridge import _parse_passport_app_id
+
+                    origin_m = "mobile_native" if (terminal_ok and _parse_passport_app_id(inner_m.get("app_id")) != 1459) else ""
+                    out_m: dict[str, Any] = {
+                        "success": res_m.success,
+                        "login_mode": effective_mode,
+                        "step_completed": res_m.step,
+                        "account_id": res_m.user_id,
+                        "username": res_m.username,
+                        "sec_user_id": res_m.sec_user_id,
+                        "device_id": sdk.device_id,
+                        "install_id": sdk.install_id,
+                        "session_id": res_m.session_id,
+                        "x_tt_token": res_m.x_tt_token,
+                        "cloud_token": sdk._cloud_token,
+                        "d_ticket": sdk._d_ticket,
+                        "oidc_device_secret": sdk._oidc_device_secret,
+                        "session_origin": origin_m,
+                        "store_idc": sdk._store_idc,
+                        "store_country": sdk._store_country,
+                        "is_mobile_ready": terminal_ok,
+                        "persisted_in_store": persisted_m,
+                        "account_banned": res_m.step == "account_banned",
+                        "challenge": res_m.challenge.to_dict() if res_m.challenge else None,
+                        "error_code": res_m.error_code,
+                        "error_message": res_m.error_message,
+                        "message": res_m.error_message,
+                        "cloud_token_invalidated": bool(meta_m.get("cloud_token_invalidated", False)),
+                        "csrf_retried": bool(meta_m.get("csrf_retried", False)),
+                        "deprecated_endpoint": bool(meta_m.get("deprecated_endpoint", False)),
+                    }
+                    print(json.dumps(out_m, indent=2, ensure_ascii=False))
+                    return 0 if res_m.success else 1
+                print(
+                    json.dumps(
+                        {
+                            "success": True,
+                            "dry_run": True,
+                            "login_mode": login_method,
+                            "session_origin": "unverified_offline",
+                            "device_id": sdk.device_id,
+                            "has_cloud_token": bool(sdk._cloud_token),
+                            "has_d_ticket": bool(sdk._d_ticket),
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+
+            if login_method in ("sms-otp", "voice-otp"):
+                mobile_raw = str(ticket_payload.get("mobile") or (cred_line.split("|")[0] if cred_line else "")).strip()
+                if not mobile_raw:
+                    raise ValueError("Provide mobile number via --credential or --ticket-file for sms-otp/voice-otp")
+                otp_supplied = str(
+                    (resolve_secret_cli_arg(None, getattr(args, "otp_code_file", None)) or "")
+                    or ticket_payload.get("otp_code")
+                    or ""
+                ).strip()
+                if args.live:
+                    if login_proxy:
+                        sdk.align_proxy_and_warn_geo(login_proxy)
+                    if otp_supplied:
+                        req_sms = sdk.native_auth.prepare_sms_login(
+                            mobile_raw,
+                            otp_supplied,
+                            bdturing_verify_ticket=login_ticket,
+                        )
+                        resp_sms = sdk.client.execute(req_sms)
+                        res_sms = sdk.passport_suite._parse_auth_resp(resp_sms, f"{login_method}_login")
+                        persisted_sms = bool(res_sms.success and sdk.store is not None and sdk.device_id)
+                        raw_sms = res_sms.raw_response if isinstance(res_sms.raw_response, dict) else {}
+                        inner_sms = raw_sms.get("data") if isinstance(raw_sms.get("data"), dict) else {}
+                        from .cookie_bridge import _parse_passport_app_id
+
+                        origin_sms = "mobile_native" if (res_sms.success and _parse_passport_app_id(inner_sms.get("app_id")) != 1459) else ""
+                        out_sms: dict[str, Any] = {
+                            "success": res_sms.success,
+                            "login_mode": login_method,
+                            "step_completed": res_sms.step,
+                            "account_id": res_sms.user_id,
+                            "username": res_sms.username,
+                            "sec_user_id": res_sms.sec_user_id,
+                            "device_id": sdk.device_id,
+                            "install_id": sdk.install_id,
+                            "session_id": res_sms.session_id,
+                            "x_tt_token": res_sms.x_tt_token,
+                            "cloud_token": sdk._cloud_token,
+                            "d_ticket": sdk._d_ticket,
+                            "oidc_device_secret": sdk._oidc_device_secret,
+                            "session_origin": origin_sms,
+                            "store_idc": sdk._store_idc,
+                            "store_country": sdk._store_country,
+                            "is_mobile_ready": res_sms.success,
+                            "persisted_in_store": persisted_sms,
+                            "account_banned": res_sms.step == "account_banned",
+                            "challenge": res_sms.challenge.to_dict() if res_sms.challenge else None,
+                            "error_code": res_sms.error_code,
+                            "error_message": res_sms.error_message,
+                            "message": res_sms.error_message,
+                        }
+                        print(json.dumps(out_sms, indent=2, ensure_ascii=False))
+                        return 0 if res_sms.success else 1
+                    req_send = sdk.native_auth.prepare_sms_send_code(
+                        mobile_raw,
+                        voice=(login_method == "voice-otp"),
+                        bdturing_verify_ticket=login_ticket,
+                    )
+                    resp_send = sdk.client.execute(req_send)
+                    res_send = sdk.passport_suite._parse_auth_resp(resp_send, f"{login_method}_send")
+                    step_done = "voice_code_sent" if login_method == "voice-otp" else "sms_code_sent"
+                    print(
+                        json.dumps(
+                            {
+                                "success": res_send.success,
+                                "login_mode": login_method,
+                                "step_completed": step_done if res_send.success else res_send.step,
+                                "session_origin": "",
+                                "device_id": sdk.device_id,
+                                "account_banned": res_send.step == "account_banned",
+                                "challenge": res_send.challenge.to_dict() if res_send.challenge else None,
+                                "error_code": res_send.error_code,
+                                "error_message": res_send.error_message,
+                                "message": res_send.error_message,
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 0 if res_send.success else 1
+                preview_req = (
+                    sdk.native_auth.prepare_sms_login(mobile_raw, otp_supplied)
+                    if otp_supplied
+                    else sdk.native_auth.prepare_sms_send_code(mobile_raw, voice=(login_method == "voice-otp"))
+                )
+                print(
+                    json.dumps(
+                        {
+                            "success": True,
+                            "dry_run": True,
+                            "login_mode": login_method,
+                            "step_completed": "sms_login_preview" if otp_supplied else ("voice_code_preview" if login_method == "voice-otp" else "sms_code_preview"),
+                            "url": preview_req["url"],
+                            "method": preview_req["method"],
+                            "session_origin": "unverified_offline",
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+
+            parsed_cred = parse_dual_login_credential(
+                cred_line,
+                hotmail_accounts_file=args.hotmail_file,
+                allow_passwordless_otp=bool(args.direct_email_otp or login_method in ("email-otp", "sms-otp", "voice-otp")),
+            )
             if args.live:
                 if login_proxy:
                     sdk.align_proxy_and_warn_geo(login_proxy)
+                if (
+                    login_method == "auto"
+                    and sdk._cloud_token
+                    and not args.direct_email_otp
+                    and not args.reset_password
+                ):
+                    try:
+                        ct_auto_res, ct_auto_meta = sdk.native_auth.execute_cloud_token_login(sdk._cloud_token)
+                        if ct_auto_res.success and sdk._has_active_user_session():
+                            raw_a = ct_auto_res.raw_response if isinstance(ct_auto_res.raw_response, dict) else {}
+                            inner_a = raw_a.get("data") if isinstance(raw_a.get("data"), dict) else {}
+                            from .cookie_bridge import _parse_passport_app_id
+
+                            origin_a = "mobile_native" if _parse_passport_app_id(inner_a.get("app_id")) != 1459 else ""
+                            print(
+                                json.dumps(
+                                    {
+                                        "success": True,
+                                        "login_mode": "cloud-token",
+                                        "step_completed": ct_auto_res.step,
+                                        "account_id": ct_auto_res.user_id,
+                                        "username": ct_auto_res.username,
+                                        "sec_user_id": ct_auto_res.sec_user_id,
+                                        "device_id": sdk.device_id,
+                                        "install_id": sdk.install_id,
+                                        "session_id": ct_auto_res.session_id,
+                                        "x_tt_token": ct_auto_res.x_tt_token,
+                                        "cloud_token": sdk._cloud_token,
+                                        "d_ticket": sdk._d_ticket,
+                                        "oidc_device_secret": sdk._oidc_device_secret,
+                                        "session_origin": origin_a,
+                                        "store_idc": sdk._store_idc,
+                                        "store_country": sdk._store_country,
+                                        "is_mobile_ready": True,
+                                        "persisted_in_store": bool(sdk.store is not None and sdk.device_id),
+                                        "account_banned": False,
+                                        "challenge": None,
+                                        "error_code": 0,
+                                        "error_message": "",
+                                        "message": "",
+                                        "cloud_token_invalidated": False,
+                                        "csrf_retried": bool(ct_auto_meta.get("csrf_retried", False)),
+                                    },
+                                    indent=2,
+                                    ensure_ascii=False,
+                                )
+                            )
+                            return 0
+                    except Exception as ct_auto_exc:
+                        logging.getLogger(__name__).warning(
+                            "Auto cloud_token login fallback to credentials: %s",
+                            redact_lease_tokens(str(ct_auto_exc)),
+                        )
                 sdk.ensure_veteran_trust_ready(age_days=args.age_days)
                 login_res = sdk.login_account_credential(
                     parsed_cred,
                     hotmail_accounts_file=args.hotmail_file,
                     proxy_url=login_proxy,
                     bdturing_verify_ticket=login_ticket,
-                    prefer_direct_email_code_login=args.direct_email_otp,
+                    prefer_direct_email_code_login=(args.direct_email_otp or login_method == "email-otp"),
                     reset_password_on_otp=args.reset_password,
                     send_applog_warmup=True,
                     otp_timeout_sec=args.otp_timeout,
@@ -5182,7 +5666,29 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     issue_api_key=True,
                     web_tls=args.web_tls,
                 )
+                ct_enable_warning = ""
+                ct_status_tag = ""
+                if login_res.success and getattr(args, "enable_cloud_token", False) and not sdk._cloud_token:
+                    try:
+                        ct_state = sdk.native_auth.try_enable_cloud_token_if_safe()
+                        ct_status_tag = str(ct_state.get("status") or "")
+                        if ct_status_tag == "failed":
+                            ct_enable_warning = f"cloud_token_enable_failed:{ct_state.get('error_code', 0)}"
+                    except Exception as ct_exc:
+                        ct_status_tag = "error"
+                        ct_enable_warning = redact_lease_tokens(str(ct_exc))
                 login_out = login_res.to_dict()
+                if ct_status_tag:
+                    login_out["cloud_token_status"] = ct_status_tag
+                if ct_enable_warning:
+                    login_out["cloud_token_enable_warning"] = ct_enable_warning
+                if isinstance(getattr(sdk, "_cloud_token", None), str):
+                    login_out.setdefault("cloud_token", sdk._cloud_token)
+                if isinstance(getattr(sdk, "_d_ticket", None), str):
+                    login_out.setdefault("d_ticket", sdk._d_ticket)
+                if isinstance(getattr(sdk, "_oidc_device_secret", None), str):
+                    login_out.setdefault("oidc_device_secret", sdk._oidc_device_secret)
+                login_out.setdefault("session_origin", "mobile_native" if login_res.success else "")
                 if not str(login_out.get("message") or "").strip():
                     login_out["message"] = str(login_out.get("error_message") or "")
                 print(json.dumps(login_out, indent=2, ensure_ascii=False))
@@ -5208,7 +5714,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             parsed_cred,
             hotmail_accounts_file=args.hotmail_file,
         )
-        safe_plan: dict[str, Any] = {}
+        safe_plan: dict[str, Any] = {"login_method": login_method}
         for k, v in plan.items():
             if isinstance(v, dict) and "url" in v and "headers" in v:
                 safe_plan[k] = {

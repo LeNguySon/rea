@@ -404,6 +404,9 @@ class CommonParamTimestampEnricher:
     })
 
     def matches(self, ctx: MutablePacketContext) -> bool:
+        norm = ctx.normalized_path.lower()
+        if ctx.category == "passport" or norm.startswith("/passport/"):
+            return False
         return ctx.normalized_path not in self._SKIP_PATHS
 
     def enrich(self, ctx: MutablePacketContext) -> None:
@@ -474,59 +477,82 @@ _PASSPORT_HEARTBEAT_INFO_PATHS: frozenset[str] = frozenset({
     "/passport/account/info/v2",
 })
 
+_PASSPORT_SDK_SIGN_PREFIXES: tuple[str, ...] = (
+    "/passport/user/",
+    "/passport/cloud_token/",
+    "/passport/mobile/",
+    "/passport/email/",
+    "/passport/app/email/",
+    "/passport/account/",
+    "/passport/totp/",
+    "/passport/password/",
+    "/passport/auth/",
+    "/passport/oidc/",
+    "/passport/fido2/",
+    "/passport/device/",
+)
+
 
 class StoreRegionPassportEnricher:
-    """`StoreRegionInterceptor.java:21-85` (`classes6.dex`) + `TTPInterceptor.java:144-169` (`classes15.dex`)
-    + `TikTokPassportSigner` (`tiktok_passport_signer.py`):
+    """`StoreRegionInterceptor.java:21-85` (`classes6.dex`) + `AccountRetrofitInetcept.java`
+    + `TTPInterceptor.java` (`classes15.dex`), verified 1:1 against POCO F5 v40.1.4 wire capture:
 
-    For the 51 Passport & Age-Verification endpoints (`LJJLJ` + `/passport/*`), dynamically appends:
-    - Query params: `reg_store_region=<country_lower>` and `user_selected_region=1`
-    - Headers (`TTPInterceptor.java:145-168`):
-      - `x-tt-bypass-dp: "1"`
-      - `x-tt-passport-csrf-token`: cookie value or `TTTokenUtils.LIZ(url)` SHA-256 fallback
-      - `x-tt-session-sign`: Passport session signature (local dev fallback only)
-      - `x-tt-passport-ticket`: `ticket_v2_{sha256[:32]}`
-      - `x-tt-store-sec-uid`: bound `sec_uid` when present in `sec_uid_cache`
+    - Always appends `support_webview=1` on `/passport/*` queries (preserving `interstitial_token`).
+    - Sets header `passport-sdk-version: -1` and query `passport-sdk-version=<apk_sdk_ver>`;
+      never places `passport-sdk-version` in POST form body.
+    - Sets `passport-sdk-sign: x-tt-token` & `passport-sdk-settings: x-tt-token` on interactive
+      passport auth paths (excluding heartbeat/info paths per `LAW-018`).
+    - Appends `reg_store_region` & `user_selected_region=1` STRICTLY on the 27 paths in
+      `STORE_REGION_PASSPORT_PATHS` (`StoreRegionInterceptor.LJJLJ`).
+    - Sets `x-tt-bypass-dp: 1` ONLY on `/passport/app/region` or when a server-directed
+      `device_redirect_info` cluster redirect is active.
+    - Never synthesizes fake `x-tt-passport-ticket` or `x-tt-session-sign` request headers.
     """
 
     tag: str = "store_region"
     priority: int = 30
 
     def matches(self, ctx: MutablePacketContext) -> bool:
+        if getattr(ctx, "host_type", "") in ("web", "webcast_web"):
+            return False
         norm = ctx.normalized_path.lower()
         return norm in STORE_REGION_PASSPORT_PATHS or ctx.category == "passport" or norm.startswith("/passport/")
 
     def enrich(self, ctx: MutablePacketContext) -> None:
         reg_low = str(getattr(ctx.profile, "region", "US") or "US").lower()
-        ts = ctx.anchor.epoch_sec
-        did = ctx.device_id or "0"
         norm_low = ctx.normalized_path.lower().rstrip("/")
+        if isinstance(ctx.form_body, dict) and "passport-sdk-version" in ctx.form_body:
+            ctx.form_body.pop("passport-sdk-version", None)
 
-        ctx.headers.setdefault("passport-sdk-sign", "x-tt-token")
-        ctx.headers.setdefault("passport-sdk-settings", "x-tt-token")
-        csrf_seed = f"csrf:{ctx.normalized_path}:{did}:{ts}".encode("utf-8")
-        ctx.headers.setdefault("x-tt-passport-csrf-token", hashlib.sha256(csrf_seed).hexdigest()[:32])
+        ctx.query_params.setdefault("support_webview", "1")
+        ctx.query_params.setdefault("use_store_region_cookie", "1")
+        if norm_low not in ("/passport/app/region", "/passport/app/region_alert"):
+            sdk_ver = str(getattr(ctx.profile, "passport_sdk_version", None) or "6030790")
+            ctx.query_params.setdefault("passport-sdk-version", sdk_ver)
+        ctx.headers["passport-sdk-version"] = "-1"
+
+        if norm_low in _PASSPORT_HEARTBEAT_INFO_PATHS:
+            ctx.headers.setdefault("passport-sdk-sign", "x-tt-token")
+            ctx.headers.setdefault("passport-sdk-settings", "x-tt-token")
+            return
+
+        if any(norm_low.startswith(prefix) for prefix in _PASSPORT_SDK_SIGN_PREFIXES):
+            ctx.headers.setdefault("passport-sdk-sign", "x-tt-token")
+            ctx.headers.setdefault("passport-sdk-settings", "x-tt-token")
+
         if ctx.sec_uid_cache:
             first_sec_uid = next(iter(ctx.sec_uid_cache.values()), "")
             if first_sec_uid:
                 ctx.headers.setdefault("x-tt-store-sec-uid", first_sec_uid)
-        if norm_low in _PASSPORT_HEARTBEAT_INFO_PATHS:
-            return
 
-        ctx.query_params.setdefault("reg_store_region", reg_low)
-        ctx.query_params.setdefault("user_selected_region", "1")
-        ctx.headers.setdefault("x-tt-bypass-dp", "1")
-        from .remote_mobile_signer import is_remote_sign_only
+        if norm_low in STORE_REGION_PASSPORT_PATHS:
+            ctx.query_params.setdefault("reg_store_region", reg_low)
+            if norm_low != "/passport/app/region":
+                ctx.query_params.setdefault("user_selected_region", "1")
 
-        if not is_remote_sign_only():
-            try:
-                from ._local_crypto_fallback import local_sign_passport_session_header
-
-                ctx.headers.setdefault("x-tt-session-sign", local_sign_passport_session_header(did, ts))
-            except ImportError:
-                pass
-        tkt_seed = f"ticket:{did}:{ctx.normalized_path}:{ts}".encode("utf-8")
-        ctx.headers.setdefault("x-tt-passport-ticket", f"ticket_v2_{hashlib.sha256(tkt_seed).hexdigest()[:32]}")
+        has_redirect = bool(str(ctx.query_params.get("device_redirect_info") or "").strip())
+        if norm_low in ("/passport/app/region", "/passport/app/region_alert") or has_redirect:
+            ctx.headers.setdefault("x-tt-bypass-dp", "1")
 
 
 class TabletAndOrientationHardwareEnricher:
@@ -630,8 +656,9 @@ class SocialInteractionEngagementEnricher:
         # 1. TokenGuardConfigModel.LJJLIL + TTTokenInterceptor (X.Dqh.LIZIZ) headers
         if norm in TOKEN_GUARD_CONFIG_PATHS or norm in self._INTERACTION_PATHS:
             ctx.headers.setdefault("sdk-version", "2")
-            ctx.headers.setdefault("passport-sdk-version", "6030790")
-            ctx.headers.setdefault("x-metasec-event-source", "native")
+            if not norm.lower().startswith("/passport/"):
+                ctx.headers.setdefault("passport-sdk-version", "6030790")
+                ctx.headers.setdefault("x-metasec-event-source", "native")
             ctx.headers.setdefault("x-vc-bdturing-sdk-version", "2.3.8.i18n")
 
         # 2. Video Like / Digg (`FeedActionApi.java:46`, `VideoDiggVM.Nc1` / `yc1`)
@@ -2389,8 +2416,11 @@ def format_transport_error_detail(
         )
         return (-408, msg)
 
+    from .remote_mobile_signer import redact_lease_tokens
+
     first_line = next((line.strip() for line in redacted.splitlines() if line.strip()), "")
-    return (0, first_line[:240] or "Lỗi kết nối mạng")
+    safe_line = redact_lease_tokens(first_line)
+    return (0, safe_line[:240] or "Lỗi kết nối mạng")
 
 
 class CurlCffiCronetTransport(TikTokTransportAdapter):

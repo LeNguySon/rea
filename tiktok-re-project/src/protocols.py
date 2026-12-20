@@ -144,3 +144,8 @@ class PersistedDevice:
     sec_device_token: str = ""
     sign_seq: int = 0
     first_install_ms: int = 0
+    cloud_token: str = ""
+    d_ticket: str = ""
+    oidc_device_secret: str = ""
+    session_origin: str = ""
+    cloud_token_retry_after: int = 0

@@ -141,7 +141,12 @@ class DeviceStore:
                     ts_sign TEXT NOT NULL DEFAULT '',
                     sec_device_token TEXT NOT NULL DEFAULT '',
                     sign_seq INTEGER NOT NULL DEFAULT 0,
-                    first_install_ms INTEGER NOT NULL DEFAULT 0
+                    first_install_ms INTEGER NOT NULL DEFAULT 0,
+                    cloud_token TEXT NOT NULL DEFAULT '',
+                    d_ticket TEXT NOT NULL DEFAULT '',
+                    oidc_device_secret TEXT NOT NULL DEFAULT '',
+                    session_origin TEXT NOT NULL DEFAULT '',
+                    cloud_token_retry_after INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -211,6 +216,11 @@ class DeviceStore:
                 "sec_device_token": "TEXT NOT NULL DEFAULT ''",
                 "sign_seq": "INTEGER NOT NULL DEFAULT 0",
                 "first_install_ms": "INTEGER NOT NULL DEFAULT 0",
+                "cloud_token": "TEXT NOT NULL DEFAULT ''",
+                "d_ticket": "TEXT NOT NULL DEFAULT ''",
+                "oidc_device_secret": "TEXT NOT NULL DEFAULT ''",
+                "session_origin": "TEXT NOT NULL DEFAULT ''",
+                "cloud_token_retry_after": "INTEGER NOT NULL DEFAULT 0",
             }
             for col, typedef in new_cols.items():
                 if col not in existing:
@@ -430,6 +440,13 @@ class DeviceStore:
             "sec_device_token": clean_sec_tok,
             "sign_seq": int((row["sign_seq"] if "sign_seq" in row_keys else 0) or 0),
             "first_install_ms": raw_first_ms,
+            "cloud_token": (row["cloud_token"] if "cloud_token" in row_keys else "") or "",
+            "d_ticket": (row["d_ticket"] if "d_ticket" in row_keys else "") or "",
+            "oidc_device_secret": (row["oidc_device_secret"] if "oidc_device_secret" in row_keys else "") or "",
+            "session_origin": (row["session_origin"] if "session_origin" in row_keys else "") or "",
+            "cloud_token_retry_after": int(
+                (row["cloud_token_retry_after"] if "cloud_token_retry_after" in row_keys else 0) or 0
+            ),
         }
         return PersistedDevice(**_dataclass_kwargs(PersistedDevice, persisted_raw))
 
@@ -584,6 +601,11 @@ class DeviceStore:
         sec_device_token: str | None = None,
         sign_seq: int | None = None,
         first_install_ms: int | None = None,
+        cloud_token: str | None = None,
+        d_ticket: str | None = None,
+        oidc_device_secret: str | None = None,
+        session_origin: str | None = None,
+        cloud_token_retry_after: int | None = None,
     ) -> None:
         """Persist collected post-registration security tokens, IDC routing tags, ECDSA key seed, and hardware alignment."""
         sets: list[str] = ["last_used_at = ?"]
@@ -617,14 +639,21 @@ class DeviceStore:
                 and all(0x20 <= ord(c) <= 0x7E for c in sec_device_token.strip())
                 else None
             ),
+            "cloud_token": cloud_token,
+            "d_ticket": d_ticket,
+            "oidc_device_secret": oidc_device_secret,
+            "session_origin": session_origin,
         }
         for col, val in mapping.items():
-            if col in ("ts_sign", "device_token") and val is not None:
+            if col in ("ts_sign", "device_token", "cloud_token") and val is not None:
                 sets.append(f"{col} = ?")
                 params.append(val)
             elif val is not None and val != "":
                 sets.append(f"{col} = ?")
                 params.append(val)
+        if cloud_token_retry_after is not None and int(cloud_token_retry_after) >= 0:
+            sets.append("cloud_token_retry_after = ?")
+            params.append(int(cloud_token_retry_after))
         if sign_seq is not None and int(sign_seq) >= 0:
             sets.append("sign_seq = MAX(sign_seq, ?)")
             params.append(int(sign_seq))

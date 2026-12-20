@@ -882,15 +882,21 @@ class TikTokParityTests(unittest.TestCase):
         )
         sdk = TikTokSDK(profile=prof, registration=reg, use_unidbg=True)
 
-        # 1. Password Login (RSA-1024 PKCS#1 v1.5 + XOR-5 username + StoreRegionPassportEnricher + TicketGuard v3)
+        # 1. Password Login (single XOR-5 identifier + StoreRegionPassportEnricher + pre-login TicketGuard v3)
         login_req = sdk.passport_suite.prepare_password_login("creator@example.com", "StrongPass!2026", ts=1795654558)
         self.assertIn("/passport/user/login/", login_req["url"])
-        self.assertIn("reg_store_region=us", login_req["url"])
-        self.assertEqual(login_req["headers"]["x-tt-bypass-dp"], "1")
+        self.assertIn("support_webview=1", login_req["url"])
+        self.assertNotIn("reg_store_region=", login_req["url"])
+        self.assertEqual(login_req["headers"]["passport-sdk-version"], "-1")
         self.assertEqual(login_req["headers"]["tt-ticket-guard-version"], "3")
+        self.assertNotIn("x-tt-bypass-dp", login_req["headers"])
+        self.assertNotIn("x-tt-passport-ticket", login_req["headers"])
+        self.assertNotIn("x-tt-session-sign", login_req["headers"])
         login_form = parse_qs(login_req["body"].decode("utf-8"))
-        self.assertEqual(xor5_hex_decode(login_form["username"][0]), "creator@example.com")
-        self.assertGreater(len(login_form["password"][0]), 120)
+        self.assertEqual(xor5_hex_decode(login_form["email"][0]), "creator@example.com")
+        self.assertNotIn("username", login_form)
+        self.assertNotIn("passport-sdk-version", login_form)
+        self.assertEqual(xor5_hex_decode(login_form["password"][0]), "StrongPass!2026")
 
         # 2. Email OTP Send Code -> Check Code (rules_version=v2) -> Reset By Email Ticket (RAW ticket)
         onboard_spec = AccountOnboardingSpec(
@@ -1157,7 +1163,8 @@ class TikTokParityTests(unittest.TestCase):
             self.assertIn("/passport/user/login/", plan["1_password_login_request"]["url"])
             self.assertIn("/passport/totp/verify_without_login/", plan["2a_totp_verify_without_login_request"]["url"])
             totp_form = parse_qs(plan["2a_totp_verify_without_login_request"]["body"].decode("utf-8"))
-            self.assertEqual(xor5_hex_decode(totp_form["code"][0]), totp_at_fixed)
+            self.assertEqual(totp_form["aid"][0], "1233")
+            self.assertEqual(totp_form["code"][0], totp_at_fixed)
 
             # 3. Simulate live execution: /passport/user/login/ returns 2FA checkpoint (2032) -> /passport/totp/verify_without_login/ succeeds -> elevates session
             raw_hex = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"

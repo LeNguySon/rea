@@ -1197,13 +1197,16 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertTrue(shop_order_req["headers"]["x-tts-risk-token"].startswith("tts_risk_"))
         self.assertEqual(len(shop_order_req["headers"]["x-signature"]), 64)
 
-        # 15c. Passport TTPInterceptor x-tt-bypass-dp, x-tt-session-sign, x-tt-passport-ticket, x-tt-passport-csrf-token
+        # 15c. Passport StoreRegion/AccountRetrofit interceptors (POCO F5 v40.1.4 wire parity — zero fake headers)
         pass_req = sdk.prepare_catalog_request("passport_user_login", ts=1795610000)
         self.assertIn("store_region", pass_req["applied_enrichers"])
-        self.assertEqual(pass_req["headers"]["x-tt-bypass-dp"], "1")
-        self.assertEqual(len(pass_req["headers"]["x-tt-session-sign"]), 64)
-        self.assertTrue(pass_req["headers"]["x-tt-passport-ticket"].startswith("ticket_v2_"))
-        self.assertIn("x-tt-passport-csrf-token", pass_req["headers"])
+        self.assertIn("support_webview=1", pass_req["url"])
+        self.assertEqual(pass_req["headers"]["passport-sdk-version"], "-1")
+        self.assertEqual(pass_req["headers"]["passport-sdk-sign"], "x-tt-token")
+        self.assertEqual(pass_req["headers"]["passport-sdk-settings"], "x-tt-token")
+        self.assertNotIn("x-tt-bypass-dp", pass_req["headers"])
+        self.assertNotIn("x-tt-session-sign", pass_req["headers"])
+        self.assertNotIn("x-tt-passport-ticket", pass_req["headers"])
 
         # 15d. Native MetaSec frame_sign (ms.bd.o.k.a opcode 0x200000a -> x-ms-signinfo / x-ms-signvalue / x-ms-lid)
         enroll_req = full_activation["crp_and_creator_plus_activation"]["creator_plus_enroll"]
