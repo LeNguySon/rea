@@ -35,9 +35,11 @@ from .hardware_dna import (
     generate_luhn_imei,
     generate_oem_hardware_serial,
     generate_oem_mac_address,
+    get_authentic_oem_pool,
     resolve_physical_screen_metrics,
     select_authentic_oem_spec,
 )
+from .oem_catalog import pick_retail_sku, select_oem_for_region
 
 OFFICIAL_TIKTOK_SIG_HASH = "194326e82c84a639a52e5c023116f12a"
 APK_RELEASE_BUILD = "39de0f2_20240913"
@@ -473,13 +475,6 @@ def generate_realistic_device(
         digest = hashlib.sha256(clean_seed.encode("utf-8")).digest()
         det_rng = _random.Random(int.from_bytes(digest[:8], "big"))
 
-    if template_index is not None:
-        oem = select_authentic_oem_spec(template_index=template_index)
-    elif det_rng is not None:
-        oem = AUTHENTIC_OEM_SPECS[det_rng.randint(0, len(AUTHENTIC_OEM_SPECS) - 1)]
-    else:
-        oem = select_authentic_oem_spec()
-
     reg = (
         extract_region_from_proxy_url(proxy_url, default_region=region)
         if proxy_url
@@ -517,6 +512,16 @@ def generate_realistic_device(
         carrier_v2 = net_prof.mcc
         access_val = net_prof.access
         ac2_val = net_prof.ac2
+
+    if template_index is not None:
+        oem = select_authentic_oem_spec(template_index=template_index)
+    else:
+        oem = select_oem_for_region(
+            get_authentic_oem_pool(),
+            reg,
+            det_rng,
+            fallback_chooser=secrets.choice,
+        )
 
     # Avoid emulator constant 9774d56d682e549c (AbsDeviceParamsProvider.java:90)
     while True:
@@ -562,6 +567,7 @@ def generate_realistic_device(
     )
     tac = det_rng.choice(oem.gsma_tacs) if det_rng is not None else secrets.choice(oem.gsma_tacs)
     oui = det_rng.choice(oem.ieee_oui_prefixes) if det_rng is not None else secrets.choice(oem.ieee_oui_prefixes)
+    sku_ram_kb, sku_storage_bytes = pick_retail_sku(oem, det_rng)
     return DeviceProfile(
         device_brand=oem.brand,
         device_manufacturer=oem.manufacturer,
@@ -600,8 +606,8 @@ def generate_realistic_device(
         gl_vendor=oem.gl_vendor,
         gl_renderer=oem.gl_renderer,
         gl_version=oem.gl_version,
-        ram_total_kb=oem.ram_total_kb,
-        storage_total_bytes=oem.storage_total_bytes,
+        ram_total_kb=sku_ram_kb,
+        storage_total_bytes=sku_storage_bytes,
         imei=generate_luhn_imei(tac, rng=det_rng),
         sim_serial_iccid=generate_luhn_iccid(reg, mcc_mnc, rng=det_rng),
         mac_address=generate_oem_mac_address(oui, rng=det_rng),
@@ -946,7 +952,7 @@ class TikTokDeviceRegistrar:
         self,
         profile: DeviceProfile,
         ts: int | None = None,
-        encrypt_body: bool = False,
+        encrypt_body: bool = True,
         engine: str = "bdinstall",
         device_id: str = "",
         install_id: str = "",

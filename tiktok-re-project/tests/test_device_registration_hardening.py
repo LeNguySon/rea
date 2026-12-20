@@ -26,13 +26,12 @@ def _legacy_seed_silicon_snapshot(seed: str) -> dict[str, str]:
     digest = hashlib.sha256(seed.strip().encode("utf-8")).digest()
     rng = random.Random(int.from_bytes(digest[:8], "big"))
     from src.hardware_dna import (
-        AUTHENTIC_OEM_SPECS,
         generate_luhn_imei,
-        generate_oem_hardware_serial,
-        generate_oem_mac_address,
+        get_authentic_oem_pool,
     )
+    from src.oem_catalog import pick_retail_sku, select_oem_for_region
 
-    oem = AUTHENTIC_OEM_SPECS[rng.randint(0, len(AUTHENTIC_OEM_SPECS) - 1)]
+    oem = select_oem_for_region(get_authentic_oem_pool(), "VN", rng)
     while True:
         openudid = f"{rng.getrandbits(64):016x}"
         if openudid != "9774d56d682e549c":
@@ -43,6 +42,7 @@ def _legacy_seed_silicon_snapshot(seed: str) -> dict[str, str]:
     _ = rng.randint(60_000, 3_600_000)
     tac = rng.choice(oem.gsma_tacs)
     oui = rng.choice(oem.ieee_oui_prefixes)
+    _ = pick_retail_sku(oem, rng)
     imei = generate_luhn_imei(tac, rng=rng)
     _ = rng.randint(0, 9)  # unused placeholder check avoided below
     return {
@@ -757,6 +757,7 @@ class TestDeviceRegistrationHardening(unittest.TestCase):
 
         for label, payload in (
             ("50k_a", "http://" + ("a" * 50_000)),
+            ("25k_at_a", "http://" + ("a@" * 25_000)),
             ("50k_shorthand", "a." * 25_000),
             ("30k_ipv6_prefix", "http://" + ("@[a" * 10_000)),
         ):
@@ -812,6 +813,87 @@ class TestDeviceRegistrationHardening(unittest.TestCase):
             dev = store.get(did)
             assert dev is not None
             self.assertEqual(dev.warmup_stage, 3)
+
+    def test_resolve_proxy_does_not_cache_countryless_partial_probe(self) -> None:
+        MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+        try:
+            with patch.object(
+                MobileCarrierProxySynchronizer,
+                "probe_proxy_geo_live",
+                return_value={"ip": "198.51.100.77", "country": "", "org": "", "timezone": ""},
+            ):
+                MobileCarrierProxySynchronizer.resolve_proxy_network_profile(
+                    "http://u:p@198.51.100.77:8080",
+                    default_region="US",
+                    probe_live=True,
+                )
+            self.assertEqual(len(MobileCarrierProxySynchronizer._GEO_PROBE_CACHE), 0)
+            self.assertFalse(
+                MobileCarrierProxySynchronizer.is_proxy_geo_verified(
+                    "http://u:p@198.51.100.77:8080",
+                    require_live=True,
+                )
+            )
+        finally:
+            MobileCarrierProxySynchronizer.clear_geo_probe_cache()
+
+    def test_geo_probe_byte_cap_and_no_redirect_and_prepare_register_encrypt_default(self) -> None:
+        import inspect
+        from src.proxy_manager import ProxyBinding, _GEO_PROBE_MAX_BYTES, _NoRedirectHandler
+
+        oversized = b'{"ip":"1.2.3.4","country":"VN","pad":"' + (b"x" * (_GEO_PROBE_MAX_BYTES + 10)) + b'"}'
+
+        class _BigResp:
+            status_code = 200
+            content = oversized
+
+            def json(self) -> dict[str, object]:
+                raise AssertionError("resp.json() must not be called when content exceeds byte cap")
+
+        class _BigClient:
+            def __init__(self, **kwargs: object) -> None:
+                self.headers: dict[str, str] = {}
+
+            def get(self, url: str, **kwargs: object) -> _BigResp:
+                return _BigResp()
+
+        with patch("primp.Client", _BigClient):
+            self.assertEqual(
+                MobileCarrierProxySynchronizer.probe_proxy_geo_live("http://u:p@198.51.100.81:8080", timeout=1.0),
+                {},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeviceStore(Path(tmp) / "geo_cap.sqlite")
+            mgr = ProxyBinding(store)
+            proxy_url = "http://u:p@198.51.100.82:8080"
+            mgr.register_proxy(proxy_url, region="VN")
+            captured_handlers: list[object] = []
+
+            class _FakeHttpResp:
+                def __enter__(self) -> _FakeHttpResp:
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    return None
+
+                def read(self, n: int = -1) -> bytes:
+                    return oversized[:n] if n > 0 else oversized
+
+            class _FakeOpener:
+                def open(self, url: str, timeout: float = 5.0) -> _FakeHttpResp:
+                    return _FakeHttpResp()
+
+            def _fake_build_opener(*handlers: object) -> _FakeOpener:
+                captured_handlers.extend(handlers)
+                return _FakeOpener()
+
+            with patch("urllib.request.build_opener", side_effect=_fake_build_opener):
+                self.assertFalse(mgr.validate_proxy_region(proxy_url, "VN", probe_online=True, timeout=0.5))
+            self.assertTrue(any(isinstance(h, _NoRedirectHandler) for h in captured_handlers))
+
+        default_enc = inspect.signature(TikTokDeviceRegistrar.prepare_register_request).parameters["encrypt_body"].default
+        self.assertIs(default_enc, True)
 
 
 if __name__ == "__main__":

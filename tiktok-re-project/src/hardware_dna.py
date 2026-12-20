@@ -23,6 +23,17 @@ import struct
 import time
 from typing import Any, Final
 
+from .oem_catalog import (
+    EXTENDED_BRAND_TAC_OUI,
+    EXTENDED_SOC_HARDWARE_PROFILES,
+    SOC_BOARD_ALTERNATE_RENDERERS,
+    chrome_major_for_release,
+    default_kernel_for_soc,
+    is_generic_treble_token,
+    is_production_fingerprint,
+    load_oem_catalog_specs,
+)
+
 
 # ============================================================================
 # 1. LUHN IMEI (GSMA TAC), LUHN ICCID (E.118), IEEE OUI MAC & OEM SERIAL
@@ -756,6 +767,18 @@ _KNOWN_PANEL_XDPI_YDPI: Final[dict[str, tuple[float, float]]] = {
 }
 
 
+def get_authentic_oem_pool() -> tuple[AuthenticOemSpec, ...]:
+    catalog_specs = load_oem_catalog_specs(AuthenticOemSpec)
+    seen = {spec.build_fingerprint for spec in AUTHENTIC_OEM_SPECS}
+    extra: list[AuthenticOemSpec] = []
+    for spec in (*catalog_specs, *_CUSTOM_ANDROID_DUMPS_SPECS):
+        if spec.build_fingerprint in seen:
+            continue
+        seen.add(spec.build_fingerprint)
+        extra.append(spec)
+    return (*AUTHENTIC_OEM_SPECS, *extra)
+
+
 def resolve_physical_screen_metrics(profile: Any) -> tuple[float, float]:
     """Return deterministic physical panel `(xdpi, ydpi)` distinct from logical `densityDpi` (`C33713DKi.java:106-119`)."""
     explicit_x = float(getattr(profile, "xdpi", 0.0) or 0.0)
@@ -767,7 +790,7 @@ def resolve_physical_screen_metrics(profile: Any) -> tuple[float, float]:
     for key in (model_low, code_low):
         if key and key in _KNOWN_PANEL_XDPI_YDPI:
             return _KNOWN_PANEL_XDPI_YDPI[key]
-    for spec in (*AUTHENTIC_OEM_SPECS, *_CUSTOM_ANDROID_DUMPS_SPECS):
+    for spec in get_authentic_oem_pool():
         if model_low and (spec.model.lower() == model_low or spec.device.lower() == model_low):
             return float(spec.xdpi), float(spec.ydpi)
         if code_low and spec.device.lower() == code_low:
@@ -782,11 +805,12 @@ def resolve_physical_screen_metrics(profile: Any) -> tuple[float, float]:
 
 def select_authentic_oem_spec(template_index: int | None = None, model: str | None = None) -> AuthenticOemSpec:
     """Select an authentic OEM stock ROM specification by model name or deterministic index."""
+    pool = get_authentic_oem_pool()
     if model:
-        for spec in (*AUTHENTIC_OEM_SPECS, *_CUSTOM_ANDROID_DUMPS_SPECS):
-            if spec.model.lower() == model.lower() or spec.device.lower() == model.lower():
+        model_low = model.lower()
+        for spec in pool:
+            if spec.model.lower() == model_low or spec.device.lower() == model_low:
                 return spec
-    pool = (*AUTHENTIC_OEM_SPECS, *_CUSTOM_ANDROID_DUMPS_SPECS)
     if template_index is not None:
         return pool[template_index % len(pool)]
     return secrets.choice(pool)
@@ -840,17 +864,11 @@ _SOC_HARDWARE_PROFILES: Final[dict[str, tuple[str, str, str, str, str, int, str]
         "Samsung", "Samsung Exynos 1380 (S5E8835)", "ARM", "Mali-G68 MP5",
         "OpenGL ES 3.2 v1.r38p1-01eac0", 0x13B5, "c2.exynos.hevc.decoder",
     ),
+    **EXTENDED_SOC_HARDWARE_PROFILES,
 }
 
 _BRAND_TAC_OUI_DEFAULTS: Final[dict[str, tuple[tuple[str, ...], tuple[str, ...], str]]] = {
-    "samsung": (("35046888", "35152194", "35240791", "35094821", "35412098"), ("00:16:6C", "28:39:5E", "E4:FA:ED", "A8:7C:01", "D0:C1:B1"), "R5CW2"),
-    "xiaomi": (("86742906", "86914205", "86381906", "86419207", "86580107"), ("C0:B8:83", "04:CF:8C", "50:EC:50", "7C:1D:D9", "18:59:36", "28:6C:07"), "549A8"),
-    "redmi": (("86638405", "86782405"), ("04:CF:8C", "18:59:36", "28:6C:07"), "548B1"),
-    "poco": (("86742906", "86392006"), ("04:CF:8C", "50:EC:50"), "547C2"),
-    "google": (("35674353", "35549649", "35118557", "35768914", "35841209", "35619204", "35810294"), ("F4:F5:D8", "3C:28:6D", "A4:77:33"), "2A091FDH2"),
-    "oneplus": (("86984105", "86149206"), ("94:65:2D", "C0:EE:FB"), "OP89A"),
-    "oppo": (("86492006", "86710306"), ("E8:BB:A8", "A4:3B:FA"), "CPH25"),
-    "vivo": (("86541906", "86812006"), ("D8:32:E3", "70:4D:7B"), "VV23A"),
+    **EXTENDED_BRAND_TAC_OUI,
 }
 
 
@@ -903,41 +921,101 @@ class AndroidDumpsImporter:
         ram_total_kb: int = 11_814_420,
         storage_total_bytes: int = 256_000_000_000,
         register_globally: bool = True,
+        soc_board_override: str | None = None,
+        dpi_override: int | None = None,
+        xdpi: float | None = None,
+        ydpi: float | None = None,
+        refresh_rate: float = 120.0,
+        battery_design_uah: int = 5_000_000,
+        touchscreen_driver: str | None = None,
+        sensor_inventory: tuple[str, ...] | None = None,
+        gl_renderer_override: str | None = None,
+        gl_version_override: str | None = None,
+        chrome_major_override: str | None = None,
+        kernel_version_override: str | None = None,
     ) -> AuthenticOemSpec:
         """Convert parsed `build.prop` dictionary from AndroidDumps into a full 10-group `AuthenticOemSpec`."""
-        def pick(*keys: str, default: str = "") -> str:
-            return next((props[k] for k in keys if props.get(k)), default)
+        def pick(*keys: str, default: str = "", skip_generic: bool = False) -> str:
+            for k in keys:
+                val = (props.get(k) or "").strip()
+                if not val:
+                    continue
+                if skip_generic and is_generic_treble_token(val):
+                    continue
+                return val
+            return default
 
         brand = pick(
-            "ro.product.product.brand", "ro.product.system.brand",
-            "ro.product.vendor.brand", "ro.product.brand", default="samsung",
+            "ro.product.brand_for_attestation",
+            "ro.product.odm.brand",
+            "ro.product.vendor.brand",
+            "ro.product.brand",
+            "ro.product.product.brand",
+            "ro.product.system.brand",
+            default="samsung",
+            skip_generic=True,
         )
         manufacturer = pick(
-            "ro.product.product.manufacturer", "ro.product.system.manufacturer",
-            "ro.product.vendor.manufacturer", "ro.product.manufacturer", default=brand,
+            "ro.product.manufacturer_for_attestation",
+            "ro.product.odm.manufacturer",
+            "ro.product.vendor.manufacturer",
+            "ro.product.manufacturer",
+            "ro.product.product.manufacturer",
+            "ro.product.system.manufacturer",
+            default=brand,
+            skip_generic=True,
         )
         model = pick(
-            "ro.product.product.model", "ro.product.system.model",
-            "ro.product.vendor.model", "ro.product.model", default="SM-S928B",
+            "ro.product.model_for_attestation",
+            "ro.product.odm.model",
+            "ro.product.vendor.model",
+            "ro.product.model",
+            "ro.product.product.model",
+            "ro.product.system.model",
+            default="SM-S928B",
+            skip_generic=True,
         )
         product = pick(
-            "ro.product.product.name", "ro.product.system.name",
-            "ro.product.vendor.name", "ro.product.name", default="e3qxxx",
+            "ro.product.name_for_attestation",
+            "ro.product.odm.name",
+            "ro.product.vendor.name",
+            "ro.product.name",
+            "ro.product.product.name",
+            "ro.product.system.name",
+            default="e3qxxx",
+            skip_generic=True,
         )
         device = pick(
-            "ro.product.product.device", "ro.product.system.device",
-            "ro.product.vendor.device", "ro.product.device", default="e3q",
+            "ro.product.device_for_attestation",
+            "ro.product.odm.device",
+            "ro.product.vendor.device",
+            "ro.product.device",
+            "ro.product.product.device",
+            "ro.product.system.device",
+            default="e3q",
+            skip_generic=True,
         )
-        soc_board = pick(
-            "ro.board.platform", "ro.product.board", "ro.hardware.chipname", default="pineapple",
+        soc_board = (
+            soc_board_override
+            or pick(
+                "ro.board.platform",
+                "ro.product.board",
+                "ro.hardware.chipname",
+                default="pineapple",
+                skip_generic=True,
+            )
         ).lower()
         os_version = pick(
-            "ro.build.version.release", "ro.system.build.version.release",
-            "ro.vendor.build.version.release", default="14",
+            "ro.system.build.version.release",
+            "ro.build.version.release",
+            "ro.vendor.build.version.release",
+            default="14",
         )
         sdk_str = pick(
-            "ro.build.version.sdk", "ro.system.build.version.sdk",
-            "ro.vendor.build.version.sdk", default="34",
+            "ro.system.build.version.sdk",
+            "ro.build.version.sdk",
+            "ro.vendor.build.version.sdk",
+            default="34",
         )
         os_api = int(sdk_str) if sdk_str.isdigit() else 34
         build_id = pick("ro.build.id", "ro.system.build.id", "ro.vendor.build.id", default="UP1A.231005.007")
@@ -946,22 +1024,40 @@ class AndroidDumpsImporter:
             "ro.vendor.build.version.incremental", default="S928BXXU1AXB5",
         )
         fingerprint = pick(
-            "ro.product.build.fingerprint", "ro.system.build.fingerprint",
-            "ro.build.fingerprint", "ro.vendor.build.fingerprint",
+            "ro.odm.build.fingerprint",
+            "ro.vendor.build.fingerprint",
+            "ro.build.fingerprint",
+            "ro.product.build.fingerprint",
+            "ro.system.build.fingerprint",
             default=f"{brand}/{product}/{device}:{os_version}/{build_id}/{incremental}:user/release-keys",
         )
-        # Ensure production :user/release-keys suffix
-        if ":eng/" in fingerprint or "test-keys" in fingerprint:
+        if not is_production_fingerprint(fingerprint):
             fingerprint = f"{brand}/{product}/{device}:{os_version}/{build_id}/{incremental}:user/release-keys"
 
         sec_patch = pick("ro.build.version.security_patch", "ro.vendor.build.security_patch", default="2024-02-01")
         dpi_str = pick("ro.sf.lcd_density", "ro.config.density_dpi", default="450")
-        dpi = int(dpi_str) if dpi_str.isdigit() else 450
+        dpi = int(dpi_override) if dpi_override is not None else (int(dpi_str) if dpi_str.isdigit() else 450)
 
         soc_prof = _SOC_HARDWARE_PROFILES.get(soc_board, _SOC_HARDWARE_PROFILES["pineapple"])
         soc_mfg, cpu_hw, gl_vendor, gl_renderer, gl_ver, vk_id, hw_dec = soc_prof
+        if gl_renderer_override:
+            gl_renderer = gl_renderer_override
+        if gl_version_override:
+            gl_ver = gl_version_override
         tacs, ouis, ser_prefix = _BRAND_TAC_OUI_DEFAULTS.get(
             brand.lower(), _BRAND_TAC_OUI_DEFAULTS["samsung"]
+        )
+        resolved_xdpi = float(xdpi) if xdpi is not None else round(float(dpi) - 0.5, 2)
+        resolved_ydpi = float(ydpi) if ydpi is not None else round(float(dpi) + 0.25, 2)
+        resolved_chrome = chrome_major_override or chrome_major_for_release(os_version, sec_patch)
+        resolved_kernel = kernel_version_override or default_kernel_for_soc(soc_board, os_version, incremental)
+        resolved_touch = touchscreen_driver or ("sec_ts" if brand.lower() == "samsung" else "goodix_ts")
+        resolved_sensors = sensor_inventory or (
+            "LSM6DSO Accelerometer",
+            "LSM6DSO Gyroscope",
+            "AK09918C Magnetometer",
+            "TCS3701 Light Sensor",
+            "LPS22DF Barometer",
         )
 
         spec = AuthenticOemSpec(
@@ -979,7 +1075,7 @@ class AndroidDumpsImporter:
             build_incremental=incremental,
             build_fingerprint=fingerprint,
             security_patch=sec_patch,
-            kernel_version=f"Linux version 6.1.57-android{os_version}-11-ab{incremental} (build-user@build-host) #1 SMP PREEMPT",
+            kernel_version=resolved_kernel,
             gl_vendor=gl_vendor,
             gl_renderer=gl_renderer,
             gl_version=gl_ver,
@@ -988,27 +1084,21 @@ class AndroidDumpsImporter:
             width_px=width_px,
             height_px=height_px,
             dpi=dpi,
-            xdpi=float(dpi) - 0.5,
-            ydpi=float(dpi) + 0.25,
-            refresh_rate=120.0,
+            xdpi=resolved_xdpi,
+            ydpi=resolved_ydpi,
+            refresh_rate=refresh_rate,
             ram_total_kb=ram_total_kb,
             storage_total_bytes=storage_total_bytes,
             ufs_cid=hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:26],
             widevine_system_id=str(20000 + ( int(hashlib.md5(model.encode()).hexdigest()[:4], 16) % 9000 )),
-            touchscreen_driver="sec_ts" if brand.lower() == "samsung" else "goodix_ts",
+            touchscreen_driver=resolved_touch,
             hardware_video_decoder=hw_dec,
-            battery_design_uah=5_000_000,
-            chrome_major="127.0.6533.103",
+            battery_design_uah=battery_design_uah,
+            chrome_major=resolved_chrome,
             gsma_tacs=tacs,
             ieee_oui_prefixes=ouis,
             serial_prefix=ser_prefix,
-            sensor_inventory=(
-                "LSM6DSO Accelerometer",
-                "LSM6DSO Gyroscope",
-                "AK09918C Magnetometer",
-                "TCS3701 Light Sensor",
-                "LPS22DF Barometer",
-            ),
+            sensor_inventory=resolved_sensors,
         )
         if register_globally:
             _CUSTOM_ANDROID_DUMPS_SPECS.append(spec)
@@ -1076,7 +1166,7 @@ class AndroidDumpsImporter:
         inc = str(obj.get("INCREMENTAL") or fp_inc or "10753856")
         sec_patch = str(obj.get("SECURITY_PATCH") or "2024-05-05")
         rel_int = int(release.split(".")[0]) if release.split(".")[0].isdigit() else 14
-        sdk_map = {11: 30, 12: 31, 13: 33, 14: 34, 15: 35}
+        sdk_map = {11: 30, 12: 31, 13: 33, 14: 34, 15: 35, 16: 36}
         sdk_int = sdk_map.get(rel_int, 34)
 
         inferred_board = soc_board or (
@@ -1831,10 +1921,15 @@ class HardwareAuditEngine:
         # Check 4 (xTheEc0/Android-Device-Hardware-Specs-Database): SoC Board <-> GPU <-> Vulkan <-> Codec Coherence
         board = str(cpu_g["soc_board"]).lower()
         soc_ref = _SOC_HARDWARE_PROFILES.get(board)
+        allowed_renderers = (
+            ({soc_ref[3]} | set(SOC_BOARD_ALTERNATE_RENDERERS.get(board, ())))
+            if soc_ref is not None
+            else set()
+        )
         c4_ok = (
             soc_ref is not None
             and disp_g["gl_vendor"] == soc_ref[2]
-            and disp_g["gl_renderer"] == soc_ref[3]
+            and disp_g["gl_renderer"] in allowed_renderers
             and disp_g["vulkan_vendor_id"] == soc_ref[5]
             and app_g["hardware_video_decoder"] == soc_ref[6]
         )

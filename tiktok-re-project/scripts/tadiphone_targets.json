@@ -1,0 +1,1430 @@
+{
+  "sources": [
+    {
+      "repo": "samsung/pa1q",
+      "branch": "pa1qxxx-user-16-BP4A.251205.006-S931BXXU9CZDP-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 480,
+      "xdpi": 416.0,
+      "ydpi": 416.0,
+      "hz": 120.0,
+      "batt": 4000000,
+      "skus": [
+        [11814420, 128000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/pa2q",
+      "branch": "pa2qxxx-user-16-BP4A.251205.006-S936BXXU9CZDP-release-keys",
+      "w": 1440,
+      "h": 3120,
+      "dpi": 560,
+      "xdpi": 513.0,
+      "ydpi": 513.0,
+      "hz": 120.0,
+      "batt": 4900000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "samsung/pa3q",
+      "branch": "pa3qxxx-user-15-AP3A.240905.015.A2-S938BXXU1AYB4-release-keys",
+      "w": 1440,
+      "h": 3120,
+      "dpi": 560,
+      "xdpi": 498.0,
+      "ydpi": 498.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000],
+        [15924100, 1000000000000]
+      ]
+    },
+    {
+      "repo": "samsung/pa3q",
+      "branch": "pa3qxxx-user-16-BP4A.251205.006-S938BXXU9CZDP-release-keys",
+      "w": 1440,
+      "h": 3120,
+      "dpi": 560,
+      "xdpi": 498.0,
+      "ydpi": 498.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "samsung/e1q",
+      "branch": "e1qzcx-user-14-UP1A.231005.007-S9210ZCU1AXBA-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 480,
+      "xdpi": 416.0,
+      "ydpi": 416.0,
+      "hz": 120.0,
+      "batt": 4000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/e1s",
+      "branch": "e1sxxx-user-15-AP3A.240905.015.A2-S921BXXU5BYD9-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 480,
+      "xdpi": 416.0,
+      "ydpi": 416.0,
+      "hz": 120.0,
+      "batt": 4000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/e2q",
+      "branch": "e2qzcx-user-14-UP1A.231005.007-S9260ZCS3AXI1-release-keys",
+      "w": 1440,
+      "h": 3120,
+      "dpi": 560,
+      "xdpi": 513.0,
+      "ydpi": 513.0,
+      "hz": 120.0,
+      "batt": 4900000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "samsung/e2s",
+      "branch": "e2sxxx-user-14-UP1A.231005.007-S926BXXU1AWM9-release-keys",
+      "w": 1440,
+      "h": 3120,
+      "dpi": 560,
+      "xdpi": 513.0,
+      "ydpi": 513.0,
+      "hz": 120.0,
+      "batt": 4900000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "samsung/e3q",
+      "branch": "e3qxxx-user-15-AP3A.240905.015.A2-S928BXXU4BYD9-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 449.7,
+      "ydpi": 450.25,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "samsung/r12s",
+      "branch": "r12sxxx-user-14-UP1A.231005.007-S721BXXS3AXK6-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 385.0,
+      "ydpi": 385.0,
+      "hz": 120.0,
+      "batt": 4700000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/r11s",
+      "branch": "r11sxxx-user-15-AP3A.240905.015.A2-S711BXXSAEYI1-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 403.0,
+      "ydpi": 403.0,
+      "hz": 120.0,
+      "batt": 4500000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/r11q",
+      "branch": "r11quew-user-14-UP1A.231005.007-S711U1UES5CXJ1-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 403.0,
+      "ydpi": 403.0,
+      "hz": 120.0,
+      "batt": 4500000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/b6q",
+      "branch": "b6qxxx-user-14-UP1A.231005.007-F741BXXU1AXFD-release-keys",
+      "w": 1080,
+      "h": 2640,
+      "dpi": 480,
+      "xdpi": 426.0,
+      "ydpi": 426.0,
+      "hz": 120.0,
+      "batt": 4000000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "samsung/q6q",
+      "branch": "q6qzcx-user-14-UP1A.231005.007-F9560ZCU1AXH9-release-keys",
+      "w": 968,
+      "h": 2376,
+      "dpi": 420,
+      "xdpi": 410.0,
+      "ydpi": 410.0,
+      "hz": 120.0,
+      "batt": 4400000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "samsung/b5q",
+      "branch": "b5qxxx-user-14-UP1A.231005.007-F731BXXS3DXI9-release-keys",
+      "w": 1080,
+      "h": 2640,
+      "dpi": 480,
+      "xdpi": 426.0,
+      "ydpi": 426.0,
+      "hz": 120.0,
+      "batt": 3700000,
+      "skus": [
+        [7812400, 256000000000],
+        [7812400, 512000000000]
+      ]
+    },
+    {
+      "repo": "samsung/q5q",
+      "branch": "q5qxxx-user-14-UP1A.231005.007-F946BXXS3DXI9-release-keys",
+      "w": 904,
+      "h": 2316,
+      "dpi": 420,
+      "xdpi": 401.0,
+      "ydpi": 401.0,
+      "hz": 120.0,
+      "batt": 4400000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "samsung/a55x",
+      "branch": "a55xnsxx-user-14-UP1A.231005.007-A556EXXS5AXI4-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 390.0,
+      "ydpi": 390.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/a36xq",
+      "branch": "a36xqnaxx-user-15-AP3A.240905.015.A2-A366BXXU1AYB9-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 385.0,
+      "ydpi": 385.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/a25x",
+      "branch": "a25xue-user-14-UP1A.231005.007-A256U1UEU4BXG6-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 396.0,
+      "ydpi": 396.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [5812400, 128000000000],
+        [7812400, 128000000000]
+      ]
+    },
+    {
+      "repo": "samsung/a15",
+      "branch": "a15nsxx-user-15-AP3A.240905.015.A2-A155FXXS7CYG4-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 396.0,
+      "ydpi": 396.0,
+      "hz": 90.0,
+      "batt": 5000000,
+      "skus": [
+        [5812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/a16x",
+      "branch": "a16xzh-user-14-UP1A.231005.007-A1660ZHS2AXI8-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 385.0,
+      "ydpi": 385.0,
+      "hz": 90.0,
+      "batt": 5000000,
+      "skus": [
+        [5812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/a54x",
+      "branch": "a54xnaxx-user-14-UP1A.231005.007-A546BXXU8CXE7-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 403.0,
+      "ydpi": 403.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/a34x",
+      "branch": "a34xdxx-user-15-AP3A.240905.015.A2-A346EXXU9DYF4-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 390.0,
+      "ydpi": 390.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/a05s",
+      "branch": "a05snsdxx-user-14-UP1A.231005.007-A057FXXS5CXH9-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 450,
+      "xdpi": 393.0,
+      "ydpi": 393.0,
+      "hz": 90.0,
+      "batt": 5000000,
+      "skus": [[5812400, 128000000000]]
+    },
+    {
+      "repo": "samsung/m55xq",
+      "branch": "m55xqxx-user-14-UP1A.231005.007-M556EXXS4AXK5-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 450,
+      "xdpi": 393.0,
+      "ydpi": 393.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "samsung/a14x",
+      "branch": "a14xxx-user-14-UP1A.231005.007-A146BXXU8CXK1-release-keys",
+      "w": 1080,
+      "h": 2408,
+      "dpi": 450,
+      "xdpi": 400.0,
+      "ydpi": 400.0,
+      "hz": 90.0,
+      "batt": 5000000,
+      "skus": [[5812400, 128000000000]]
+    },
+    {
+      "repo": "samsung/a24",
+      "branch": "a24nsxx-user-14-UP1A.231005.007-A245FXXU8CXL1-release-keys",
+      "w": 1080,
+      "h": 2340,
+      "dpi": 450,
+      "xdpi": 396.0,
+      "ydpi": 396.0,
+      "hz": 90.0,
+      "batt": 5000000,
+      "skus": [
+        [5812400, 128000000000],
+        [7812400, 128000000000]
+      ]
+    },
+
+    {
+      "repo": "google/tokay",
+      "branch": "tokay-user-15-AP3A.241005.015-12366759-release-keys",
+      "w": 1080,
+      "h": 2424,
+      "dpi": 420,
+      "xdpi": 422.0,
+      "ydpi": 422.0,
+      "hz": 120.0,
+      "batt": 4700000,
+      "soc": "zumapro",
+      "skus": [
+        [11842100, 128000000000],
+        [11842100, 256000000000]
+      ]
+    },
+    {
+      "repo": "google/tokay",
+      "branch": "tokay-user-16-BP2A.250605.031.A2-13578606-release-keys",
+      "w": 1080,
+      "h": 2424,
+      "dpi": 420,
+      "xdpi": 422.0,
+      "ydpi": 422.0,
+      "hz": 120.0,
+      "batt": 4700000,
+      "soc": "zumapro",
+      "skus": [
+        [11842100, 128000000000],
+        [11842100, 256000000000]
+      ]
+    },
+    {
+      "repo": "google/caiman",
+      "branch": "caiman-user-15-BP1A.250405.005.A1-13151424-release-keys",
+      "w": 1280,
+      "h": 2856,
+      "dpi": 480,
+      "xdpi": 495.0,
+      "ydpi": 495.0,
+      "hz": 120.0,
+      "batt": 4700000,
+      "soc": "zumapro",
+      "skus": [
+        [15842100, 128000000000],
+        [15842100, 256000000000],
+        [15842100, 512000000000]
+      ]
+    },
+    {
+      "repo": "google/komodo",
+      "branch": "komodo-user-15-BP1A.250305.020-13009785-release-keys",
+      "w": 1344,
+      "h": 2992,
+      "dpi": 480,
+      "xdpi": 486.0,
+      "ydpi": 486.0,
+      "hz": 120.0,
+      "batt": 5060000,
+      "soc": "zumapro",
+      "skus": [
+        [15842100, 256000000000],
+        [15842100, 512000000000]
+      ]
+    },
+    {
+      "repo": "google/komodo",
+      "branch": "komodo-user-16-BP3A.251105.015-14339231-release-keys",
+      "w": 1344,
+      "h": 2992,
+      "dpi": 480,
+      "xdpi": 486.0,
+      "ydpi": 486.0,
+      "hz": 120.0,
+      "batt": 5060000,
+      "soc": "zumapro",
+      "skus": [
+        [15842100, 256000000000],
+        [15842100, 512000000000]
+      ]
+    },
+    {
+      "repo": "google/tegu",
+      "branch": "tegu-user-15-BD4A.250305.003-13049478-release-keys",
+      "w": 1080,
+      "h": 2424,
+      "dpi": 420,
+      "xdpi": 422.0,
+      "ydpi": 422.0,
+      "hz": 120.0,
+      "batt": 5100000,
+      "soc": "zumapro",
+      "skus": [
+        [7892400, 128000000000],
+        [7892400, 256000000000]
+      ]
+    },
+    {
+      "repo": "google/tegu",
+      "branch": "tegu-user-16-BP2A.250605.031.A2-13578606-release-keys",
+      "w": 1080,
+      "h": 2424,
+      "dpi": 420,
+      "xdpi": 422.0,
+      "ydpi": 422.0,
+      "hz": 120.0,
+      "batt": 5100000,
+      "soc": "zumapro",
+      "skus": [
+        [7892400, 128000000000],
+        [7892400, 256000000000]
+      ]
+    },
+    {
+      "repo": "google/comet",
+      "branch": "comet-user-15-AP3A.241005.015.A2-12426170-release-keys",
+      "w": 1080,
+      "h": 2424,
+      "dpi": 420,
+      "xdpi": 422.0,
+      "ydpi": 422.0,
+      "hz": 120.0,
+      "batt": 4650000,
+      "soc": "zumapro",
+      "skus": [
+        [15842100, 256000000000],
+        [15842100, 512000000000]
+      ]
+    },
+    {
+      "repo": "google/shiba",
+      "branch": "shiba-user-15-BP1A.250405.005.B1-13151136-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 420,
+      "xdpi": 428.0,
+      "ydpi": 429.0,
+      "hz": 120.0,
+      "batt": 4575000,
+      "soc": "zuma",
+      "skus": [
+        [7892400, 128000000000],
+        [7892400, 256000000000]
+      ]
+    },
+    {
+      "repo": "google/husky",
+      "branch": "husky-user-15-BP1A.250405.005.B1-13151136-release-keys",
+      "w": 1344,
+      "h": 2992,
+      "dpi": 480,
+      "xdpi": 489.0,
+      "ydpi": 490.0,
+      "hz": 120.0,
+      "batt": 5050000,
+      "soc": "zuma",
+      "skus": [
+        [11842100, 128000000000],
+        [11842100, 256000000000]
+      ]
+    },
+    {
+      "repo": "google/lynx",
+      "branch": "lynx-user-15-BP1A.250405.005.B1-13151136-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 420,
+      "xdpi": 429.0,
+      "ydpi": 429.0,
+      "hz": 90.0,
+      "batt": 4385000,
+      "soc": "gs201",
+      "skus": [[7894120, 128000000000]]
+    },
+    {
+      "repo": "google/felix",
+      "branch": "felix-user-14-UP1A.231005.007-10754064-release-keys",
+      "w": 1080,
+      "h": 2092,
+      "dpi": 420,
+      "xdpi": 408.0,
+      "ydpi": 408.0,
+      "hz": 120.0,
+      "batt": 4821000,
+      "soc": "gs201",
+      "skus": [
+        [11842100, 256000000000],
+        [11842100, 512000000000]
+      ]
+    },
+
+    {
+      "repo": "xiaomi/dada",
+      "branch": "missi-user-16-BP2A.250605.031.A3-OS3.0.5.0.WOCCNXM-release-keys",
+      "w": 1200,
+      "h": 2670,
+      "dpi": 480,
+      "xdpi": 460.0,
+      "ydpi": 460.0,
+      "hz": 120.0,
+      "batt": 5400000,
+      "skus": [
+        [11912400, 256000000000],
+        [15924100, 512000000000]
+      ]
+    },
+    {
+      "repo": "xiaomi/xuanyuan",
+      "branch": "missi-user-16-BP2A.250605.031.A3-OS3.0.3.0.WOAEUXM-release-keys",
+      "w": 1440,
+      "h": 3200,
+      "dpi": 560,
+      "xdpi": 522.0,
+      "ydpi": 522.0,
+      "hz": 120.0,
+      "batt": 5410000,
+      "skus": [
+        [15924100, 512000000000],
+        [15924100, 1000000000000]
+      ]
+    },
+    {
+      "repo": "xiaomi/haotian",
+      "branch": "missi-user-15-AQ3A.240812.002-OS2.0.4.0.VOBCNDM-release-keys",
+      "w": 1440,
+      "h": 3200,
+      "dpi": 560,
+      "xdpi": 522.0,
+      "ydpi": 522.0,
+      "hz": 120.0,
+      "batt": 6100000,
+      "skus": [
+        [11912400, 256000000000],
+        [15924100, 512000000000]
+      ]
+    },
+    {
+      "repo": "xiaomi/houji",
+      "branch": "missi_phone_global_only64-user-14-UKQ1.230804.001-V816.0.24.2.5.UNCTRXM-release-keys",
+      "w": 1200,
+      "h": 2670,
+      "dpi": 480,
+      "xdpi": 460.0,
+      "ydpi": 460.0,
+      "hz": 120.0,
+      "batt": 4610000,
+      "skus": [
+        [11912400, 256000000000],
+        [11912400, 512000000000]
+      ]
+    },
+    {
+      "repo": "xiaomi/aurora",
+      "branch": "missi_phone_global_only64-user-14-UKQ1.231003.002-V816.0.5.0.UNAMIXM-release-keys",
+      "w": 1440,
+      "h": 3200,
+      "dpi": 560,
+      "xdpi": 522.0,
+      "ydpi": 522.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [[15924100, 512000000000]]
+    },
+    {
+      "repo": "xiaomi/rothko",
+      "branch": "missi_phone_global_only64-user-14-UP1A.231005.007-V816.0.7.0.UNNMIXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 144.0,
+      "batt": 5000000,
+      "skus": [
+        [11912400, 256000000000],
+        [11912400, 512000000000]
+      ]
+    },
+    {
+      "repo": "xiaomi/degas",
+      "branch": "missi_phone_eea_only64-user-14-UP1A.231005.007-V816.0.11.0.UNEEUXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 144.0,
+      "batt": 5000000,
+      "skus": [
+        [11912400, 256000000000],
+        [11912400, 512000000000]
+      ]
+    },
+    {
+      "repo": "xiaomi/aristotle",
+      "branch": "missi_phone_global-user-14-UP1A.230905.011-V816.0.9.0.UMFMIXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 144.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11912400, 256000000000]
+      ]
+    },
+    {
+      "repo": "xiaomi/corot",
+      "branch": "missi_phone_eea-user-14-UP1A.230905.011-V816.0.14.0.UMLEUXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 144.0,
+      "batt": 5000000,
+      "skus": [
+        [11912400, 256000000000],
+        [15924100, 512000000000]
+      ]
+    },
+    {
+      "repo": "xiaomi/nuwa",
+      "branch": "missi_phone_global-user-14-UPB3.230519.014-23.7.28-release-keys",
+      "w": 1440,
+      "h": 3200,
+      "dpi": 560,
+      "xdpi": 522.0,
+      "ydpi": 522.0,
+      "hz": 120.0,
+      "batt": 4820000,
+      "skus": [
+        [11912400, 256000000000],
+        [11912400, 512000000000]
+      ]
+    },
+    {
+      "repo": "xiaomi/ishtar",
+      "branch": "missi_phone_global-user-14-UKQ1.230804.001-V816.0.7.0.UMAMIXM-release-keys",
+      "w": 1440,
+      "h": 3200,
+      "dpi": 560,
+      "xdpi": 522.0,
+      "ydpi": 522.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [[15924100, 512000000000]]
+    },
+    {
+      "repo": "xiaomi/diting",
+      "branch": "missi_phone_global-user-14-UKQ1.230917.001-V816.0.7.0.ULFMIXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11912400, 256000000000]
+      ]
+    },
+
+    {
+      "repo": "redmi/amethyst",
+      "branch": "missi_phone_cn_only64-user-14-UKQ1.240523.001-V816.0.3.0.UOPCNDM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 120.0,
+      "batt": 6200000,
+      "skus": [
+        [11814420, 256000000000],
+        [15924100, 512000000000]
+      ]
+    },
+    {
+      "repo": "redmi/peridot",
+      "branch": "missi_phone_cn_only64-user-14-UKQ1.240116.001-V816.0.6.0.UNPCNXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "soc": "cliffs",
+      "skus": [
+        [11814420, 256000000000],
+        [15924100, 512000000000]
+      ]
+    },
+    {
+      "repo": "redmi/duchamp",
+      "branch": "missi_phone_cn_only64-user-14-UP1A.230905.011-V816.0.16.0.UNLCNXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 120.0,
+      "batt": 5500000,
+      "skus": [
+        [11814420, 256000000000],
+        [15924100, 512000000000]
+      ]
+    },
+    {
+      "repo": "redmi/garnet",
+      "branch": "missi_phone_global-user-14-UKQ1.231003.002-V816.0.9.0.UNRMIXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 120.0,
+      "batt": 5100000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "redmi/zircon",
+      "branch": "missi_phone_global-user-14-UP1A.231005.007-V816.0.7.0.UNOMIXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "redmi/sapphire",
+      "branch": "missi_phone_global-user-14-UKQ1.231207.002-V816.0.7.0.UNGMIXM-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 440,
+      "xdpi": 395.0,
+      "ydpi": 395.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "redmi/sapphiren",
+      "branch": "missi_phone_global-user-14-UKQ1.231207.002-V816.0.9.0.UNHMIXM-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 440,
+      "xdpi": 395.0,
+      "ydpi": 395.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "redmi/emerald",
+      "branch": "missi_phone_global-user-14-UP1A.231005.007-V816.0.5.0.UFOMIXM-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 440,
+      "xdpi": 395.0,
+      "ydpi": 395.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "redmi/beryl",
+      "branch": "missi_phone_cn-user-14-UP1A.231005.007-V816.0.2.0.UOQCNXM-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 440,
+      "xdpi": 395.0,
+      "ydpi": 395.0,
+      "hz": 120.0,
+      "batt": 5110000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "redmi/gold",
+      "branch": "missi_phone_global-user-14-UP1A.231005.007-V816.0.8.0.UNQMIXM-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 440,
+      "xdpi": 395.0,
+      "ydpi": 395.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "redmi/socrates",
+      "branch": "missi_phone_cn-user-14-UKQ1.230804.001-V816.0.9.0.UMKCNXM-release-keys",
+      "w": 1440,
+      "h": 3200,
+      "dpi": 560,
+      "xdpi": 526.0,
+      "ydpi": 526.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [11814420, 256000000000],
+        [15924100, 512000000000]
+      ]
+    },
+    {
+      "repo": "redmi/vermeer",
+      "branch": "missi_phone_cn-user-14-UKQ1.230804.001-V816.0.9.0.UNKCNXM-release-keys",
+      "w": 1440,
+      "h": 3200,
+      "dpi": 560,
+      "xdpi": 526.0,
+      "ydpi": 526.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [11814420, 256000000000],
+        [15924100, 512000000000]
+      ]
+    },
+
+    {
+      "repo": "poco/marble",
+      "branch": "missi_phone_global-user-14-UKQ1.230804.001-V816.0.9.0.UMRMIXM-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 440,
+      "xdpi": 394.705,
+      "ydpi": 394.563,
+      "hz": 120.0,
+      "batt": 5000000,
+      "soc": "sm7475",
+      "skus": [
+        [7812400, 256000000000],
+        [11444360, 256000000000]
+      ]
+    },
+    {
+      "repo": "poco/peridot",
+      "branch": "missi_phone_global_only64-user-14-UKQ1.240116.001-V816.0.9.0.UNPMIXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "soc": "cliffs",
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "poco/emerald",
+      "branch": "missi_phone_global-user-14-UP1A.231005.007-V816.0.8.0.UNFIDXM-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 440,
+      "xdpi": 395.0,
+      "ydpi": 395.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "poco/duchamp",
+      "branch": "missi_phone_global_only64-user-14-UP1A.230905.011-V816.0.5.0.UNLINXM-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "poco/mondrian",
+      "branch": "missi_phone_global-user-14-UKQ1.230804.001-V816.0.2.0.UMNMIXM-release-keys",
+      "w": 1440,
+      "h": 3200,
+      "dpi": 560,
+      "xdpi": 526.0,
+      "ydpi": 526.0,
+      "hz": 120.0,
+      "batt": 5160000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "poco/xaga",
+      "branch": "missi_phone_global-user-14-UP1A.231005.007-V816.0.5.0.ULOMIXM-release-keys",
+      "w": 1080,
+      "h": 2460,
+      "dpi": 440,
+      "xdpi": 407.0,
+      "ydpi": 407.0,
+      "hz": 144.0,
+      "batt": 5080000,
+      "skus": [[7812400, 256000000000]]
+    },
+
+    {
+      "repo": "oneplus/op5cf9l1",
+      "branch": "qssi-user-15-AP3A.240617.008-1739439561756-release-keys--ALLNET",
+      "w": 1264,
+      "h": 2780,
+      "dpi": 480,
+      "xdpi": 450.0,
+      "ydpi": 450.0,
+      "hz": 120.0,
+      "batt": 5500000,
+      "skus": [
+        [11814420, 256000000000],
+        [15924100, 256000000000]
+      ]
+    },
+    {
+      "repo": "oneplus/op594dl1",
+      "branch": "qssi-user-15-AP3A.240617.008-1734706632227-release-keys--US",
+      "w": 1264,
+      "h": 2780,
+      "dpi": 480,
+      "xdpi": 450.0,
+      "ydpi": 450.0,
+      "hz": 120.0,
+      "batt": 5500000,
+      "skus": [
+        [11814420, 256000000000],
+        [15924100, 256000000000]
+      ]
+    },
+    {
+      "repo": "oneplus/op595dl1",
+      "branch": "qssi_64-user-16-BP2A.250605.015-1786422211127-release-keys--ROW",
+      "w": 1080,
+      "h": 2412,
+      "dpi": 440,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "oneplus/op5913l1",
+      "branch": "qssi-user-14-UP1A.231005.007-1713369367228-release-keys--ALLNET",
+      "w": 1240,
+      "h": 2772,
+      "dpi": 480,
+      "xdpi": 450.0,
+      "ydpi": 450.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [11814420, 256000000000],
+        [15924100, 512000000000]
+      ]
+    },
+    {
+      "repo": "oneplus/op5943l1",
+      "branch": "qssi-user-14-UP1A.231005.007-1714115630775-release-keys--ALLNET",
+      "w": 1240,
+      "h": 2772,
+      "dpi": 480,
+      "xdpi": 450.0,
+      "ydpi": 450.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [11814420, 256000000000],
+        [15924100, 512000000000]
+      ]
+    },
+
+    {
+      "repo": "oppo/op574fl1",
+      "branch": "sys_mssi_64_cn_armv82-user-14-UKQ1.230924.001-1702648312726-release-keys--IN",
+      "w": 1080,
+      "h": 2412,
+      "dpi": 440,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "oppo/op5339l1",
+      "branch": "sys_mssi_64_cn_armv82-user-14-UKQ1.230924.001-1713175990472-release-keys--IN",
+      "w": 1080,
+      "h": 2412,
+      "dpi": 440,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "oppo/op56cdl1",
+      "branch": "sys_mssi_64_cn_armv82-user-14-UKQ1.230924.001-1699868534449-release-keys--IN",
+      "w": 1080,
+      "h": 2412,
+      "dpi": 440,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [[7812400, 256000000000]]
+    },
+
+    {
+      "repo": "realme/re58d1l1",
+      "branch": "qssi-user-14-UKQ1.230924.001-1705483727052-release-keys--MEA",
+      "w": 1080,
+      "h": 2412,
+      "dpi": 440,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "realme/re54cbl1",
+      "branch": "qssi-user-14-UKQ1.230924.001-1730778598636-release-keys--IN",
+      "w": 1080,
+      "h": 2412,
+      "dpi": 440,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+
+    {
+      "repo": "motorola/fogos",
+      "branch": "user-15-V1UG35H.75-14-a4cca-release-keys",
+      "w": 720,
+      "h": 1600,
+      "dpi": 320,
+      "xdpi": 270.0,
+      "ydpi": 270.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [[7812400, 128000000000]]
+    },
+    {
+      "repo": "motorola/cancunf",
+      "branch": "user-15-V1TD35H.83-20-5-c7172e-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 420,
+      "xdpi": 405.0,
+      "ydpi": 405.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "motorola/cusco",
+      "branch": "user-16-SUU32HV-W1-ST4.1-f5a36a-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 420,
+      "xdpi": 395.0,
+      "ydpi": 395.0,
+      "hz": 144.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "motorola/avatrn",
+      "branch": "user-16-SUANS32HV-W1-ST33-2f80b-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 420,
+      "xdpi": 395.0,
+      "ydpi": 395.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [[7812400, 256000000000]]
+    },
+    {
+      "repo": "motorola/arcfox",
+      "branch": "user-15-UUX34V.47-6e5905-release-keys",
+      "w": 1080,
+      "h": 2640,
+      "dpi": 420,
+      "xdpi": 413.0,
+      "ydpi": 413.0,
+      "hz": 120.0,
+      "batt": 4200000,
+      "soc": "cliffs",
+      "skus": [[7812400, 256000000000]]
+    },
+    {
+      "repo": "motorola/eqe",
+      "branch": "user-16-TUM3S3HV-W1-ST8.2-3ae30-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 144.0,
+      "batt": 4500000,
+      "skus": [
+        [11814420, 256000000000],
+        [11814420, 512000000000]
+      ]
+    },
+    {
+      "repo": "motorola/zeekr",
+      "branch": "user-16-STZS32HV-ST27-eee26-release-keys",
+      "w": 1220,
+      "h": 2712,
+      "dpi": 480,
+      "xdpi": 446.0,
+      "ydpi": 446.0,
+      "hz": 120.0,
+      "batt": 4600000,
+      "skus": [[7812400, 256000000000]]
+    },
+    {
+      "repo": "motorola/rtwo",
+      "branch": "user-16-TTR33HV-W1-ST34-020cda-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 420,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 165.0,
+      "batt": 4600000,
+      "skus": [[11814420, 256000000000]]
+    },
+
+    {
+      "repo": "nothing/pacman",
+      "branch": "sys_mssi_64_ww_armv82-user-15-AP3A.240617.008-2409232135-release-keys",
+      "w": 1080,
+      "h": 2412,
+      "dpi": 440,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "nothing/pacmanpro",
+      "branch": "sys_mssi_64_ww_armv82-user-15-AP3A.240905.015.A2-2506091917-release-keys",
+      "w": 1080,
+      "h": 2412,
+      "dpi": 440,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 256000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "nothing/asteroids",
+      "branch": "qssi_64-user-16-BQ2A.250721.001-BP2A.250605.031.A3-2604141749-release-keys",
+      "w": 1080,
+      "h": 2392,
+      "dpi": 440,
+      "xdpi": 387.0,
+      "ydpi": 387.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "nothing/galaga",
+      "branch": "sys_mssi_64_64only_ww_armv82-user-15-AP3A.240905.015.A2-2505071139-release-keys",
+      "w": 1080,
+      "h": 2392,
+      "dpi": 440,
+      "xdpi": 387.0,
+      "ydpi": 387.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "nothing/metroid",
+      "branch": "qssi_64-user-16-BQ2A.250721.001-BP2A.250605.031.A3-2511171909-release-keys",
+      "w": 1080,
+      "h": 2412,
+      "dpi": 440,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [[11814420, 256000000000]]
+    },
+    {
+      "repo": "nothing/pong",
+      "branch": "qssi-user-16-BQ2A.250721.001-BP2A.250605.031.A3-2606181026-release-keys",
+      "w": 1080,
+      "h": 2412,
+      "dpi": 440,
+      "xdpi": 394.0,
+      "ydpi": 394.0,
+      "hz": 120.0,
+      "batt": 4700000,
+      "skus": [
+        [7812400, 128000000000],
+        [11814420, 256000000000]
+      ]
+    },
+    {
+      "repo": "nothing/tetris",
+      "branch": "sys_mssi_64_64only_ww_armv82-user-15-AP3A.240905.015.A2-2509251843-release-keys",
+      "w": 1080,
+      "h": 2400,
+      "dpi": 440,
+      "xdpi": 395.0,
+      "ydpi": 395.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "nothing/frogger",
+      "branch": "qssi_64-user-16-BQ2A.250913.001-BP2A.250605.031.A3-2603091830-release-keys",
+      "w": 1080,
+      "h": 2392,
+      "dpi": 440,
+      "xdpi": 387.0,
+      "ydpi": 387.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [
+        [7812400, 128000000000],
+        [7812400, 256000000000]
+      ]
+    },
+    {
+      "repo": "nothing/froggerpro",
+      "branch": "qssi_64-user-16-BQ2A.250913.001-BP2A.250605.031.A3-2603231635-release-keys",
+      "w": 1080,
+      "h": 2392,
+      "dpi": 440,
+      "xdpi": 387.0,
+      "ydpi": 387.0,
+      "hz": 120.0,
+      "batt": 5000000,
+      "skus": [[11814420, 256000000000]]
+    }
+  ]
+}
