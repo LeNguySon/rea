@@ -200,7 +200,7 @@ class TikTokParityTests(unittest.TestCase):
         self.assertEqual(profile.mcc_mnc, "45204")
 
         reg = TikTokDeviceRegistrar(use_unidbg=True)
-        req = reg.prepare_register_request(profile, ts=1700000000)
+        req = reg.prepare_register_request(profile, ts=1700000000, encrypt_body=False)
         qparams = dict(parse_qsl(urlparse(req["url"]).query))
         self.assertTrue(req["url"].startswith("https://log-va.tiktokv.com/service/2/device_register/"))
         self.assertEqual(qparams["version_code"], "360504")
@@ -210,7 +210,11 @@ class TikTokParityTests(unittest.TestCase):
         self.assertEqual(qparams["use_store_region_cookie"], "1")
         self.assertGreaterEqual(len(qparams), 45)
 
-        us_req = reg.prepare_register_request(generate_realistic_device(region="US", template_index=1), ts=1700000000)
+        us_req = reg.prepare_register_request(
+            generate_realistic_device(region="US", template_index=1),
+            ts=1700000000,
+            encrypt_body=False,
+        )
         self.assertTrue(us_req["url"].startswith("https://api16-normal-useast5.tiktokv.us/service/2/device_register/"))
 
         self.assertEqual(req["headers"]["content-type"], "application/json; charset=utf-8")

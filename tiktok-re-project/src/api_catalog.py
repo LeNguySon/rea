@@ -76,6 +76,12 @@ HOST_VERIFY_WEBVIEW: Final[str] = "https://verification.tiktok.com/verify_center
 HOST_HTTPDNS_GLOBAL: Final[str] = "https://httpdns.byteoversea.com"
 HOST_HTTPDNS_SG: Final[str] = "https://httpdns-sg.byteoversea.com"
 HOST_WEB_TIKTOK: Final[str] = "https://www.tiktok.com"
+HOST_TNC_APAC_ALISG: Final[str] = "https://tnc0-normal-alisg.tiktokv.com"
+HOST_TNC_EU_NO1A: Final[str] = "https://tnc16-normal-no1a.tiktokv.eu"
+HOST_TNC_AMER_USEAST5: Final[str] = "https://tnc16-normal-useast5.tiktokv.us"
+HOST_MSSDK_APAC_ALISG: Final[str] = "https://mssdk22-normal-alisg.tiktokv.com"
+HOST_MSSDK_EU_NO1A: Final[str] = "https://mssdk16-normal-no1a.tiktokv.eu"
+HOST_MSSDK_AMER_USEAST5: Final[str] = "https://mssdk16-normal-useast5.tiktokv.us"
 
 _APAC_COUNTRIES: Final[frozenset[str]] = frozenset({
     "vn", "sg", "th", "id", "my", "ph", "jp", "kr", "tw", "hk",
@@ -133,6 +139,18 @@ def resolve_regional_host(region: str = "US", store_idc: str = "", host_type: st
         return HOST_WEB_TIKTOK
     if ht == "httpdns":
         return HOST_HTTPDNS_SG if reg in _APAC_COUNTRIES else HOST_HTTPDNS_GLOBAL
+    if ht == "tnc":
+        if idc in _EU_IDCS or (not idc and reg in _EMEA_COUNTRIES):
+            return HOST_TNC_EU_NO1A
+        if idc in _APAC_IDCS or (not idc and reg in _APAC_COUNTRIES):
+            return HOST_TNC_APAC_ALISG
+        return HOST_TNC_AMER_USEAST5
+    if ht == "mssdk":
+        if idc in _EU_IDCS or (not idc and reg in _EMEA_COUNTRIES):
+            return HOST_MSSDK_EU_NO1A
+        if idc in _APAC_IDCS or (not idc and reg in _APAC_COUNTRIES):
+            return HOST_MSSDK_APAC_ALISG
+        return HOST_MSSDK_AMER_USEAST5
 
     if idc in _EU_IDCS:
         return HOST_EU_CLOVER_NO1A
@@ -630,12 +648,16 @@ class Endpoints:
     CREATOR_ACCOUNT_STANDING_WEB = "/api/creator/account/standing/"
     CREATOR_VIOLATION_WEB = "/api/creator/violation/"
     CREATOR_ITEM_LIST_WEB = "/api/creator/item/list"
+    TNC_GET_DOMAINS_V5 = "/get_domains/v5/"
+    MSSDK_RI_REPORT = "/ri/report"
 
 
 def _build_catalog() -> dict[str, ApiEndpointSpec]:
     specs: list[ApiEndpointSpec] = [
         # --- 1. Device, Settings & AppLog ---
         ApiEndpointSpec("device_register", "device", "POST", Endpoints.DEVICE_REGISTER, "log", _TTDATA_CT, True, False, False, 0, dex_sources=("classes12.dex", "classes20.dex", "classes22.dex"), description="Register new Android device DNA and acquire DID/IID"),
+        ApiEndpointSpec("tnc_get_domains_v5", "device", "GET", Endpoints.TNC_GET_DOMAINS_V5, "tnc", None, False, False, False, 0, description="TNC cold-start domain discovery (/get_domains/v5/)"),
+        ApiEndpointSpec("mssdk_ri_report", "device", "POST", Endpoints.MSSDK_RI_REPORT, "mssdk", "application/octet-stream", False, False, False, 0, description="MetaSec device telemetry report (/ri/report, requires authentic native ciphertext)"),
         ApiEndpointSpec("app_alert_check", "device", "GET", Endpoints.APP_ALERT_CHECK, "log", None, False, False, False, 0, dex_sources=("classes12.dex", "classes20.dex"), description="Activate newly registered device and keep-alive heartbeat"),
         ApiEndpointSpec("log_settings", "device", "GET", Endpoints.LOG_SETTINGS, "log", None, False, False, False, 1, dex_sources=("classes6.dex", "classes20.dex"), description="Fetch AppLog & BDTracker collection settings"),
         ApiEndpointSpec("app_log", "device", "POST", Endpoints.APP_LOG, "log", _TTDATA_CT, True, False, False, 1, dex_sources=("classes12.dex", "classes20.dex", "classes22.dex"), description="Upload ttEncrypt-compressed batch of AppLog/BDTracker telemetry events"),

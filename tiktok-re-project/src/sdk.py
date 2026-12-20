@@ -25,7 +25,7 @@ import urllib.parse
 from urllib.parse import urlencode
 import urllib.request
 import uuid
-from typing import Any
+from typing import Any, Final
 
 from .api_catalog import (
      CORE_CREATOR_ABILITIES,
@@ -63,6 +63,7 @@ from .api_catalog import (
     calculate_ttreq_token,
     generate_tiktok_trace_id,
     get_api_spec,
+    is_allowed_tiktok_hostname,
     list_api_catalog,
     resolve_regional_host,
     serialize_canonical_headers,
@@ -259,6 +260,7 @@ from .proxy_manager import (
     ProxyNetworkProfile,
     ProxyRecord,
     align_profile_with_proxy,
+    redact_proxy_url,
 )
 from .remote_mobile_signer import redact_lease_tokens
 from .risk_monitor import RiskMonitor
@@ -591,6 +593,8 @@ class TikTokSDK:
         self._session_origin = (persisted_state.session_origin if persisted_state else "") or ""
         self._device_redirect_info = ""
         self._ttp_redirect_host = ""
+        self._tnc_host_map: dict[str, str] = {}
+        self._tnc_etag: str = ""
         self._sign_seq = int(persisted_state.sign_seq if persisted_state else 0)
         raw_p_install = int(persisted_state.first_install_ms if persisted_state else 0)
         if raw_p_install <= 0:
@@ -1178,6 +1182,15 @@ class TikTokSDK:
         6. `POST /service/2/app_log/` (cold-start `launch` with 6-DoF gravity tilt + `feed_show` -> `video_play` -> `play_time` -> `slide_slip`)
         """
         summary: dict[str, Any] = {"device_id": self.device_id, "steps": {}}
+        try:
+            tnc_res = self.discover_tnc_domains()
+            summary["steps"]["tnc_get_domains_v5"] = tnc_res.get("status_code", 0)
+        except Exception as exc:
+            logging.getLogger(__name__).debug(
+                "TNC domain discovery skipped during bootstrap: %s",
+                redact_lease_tokens(redact_proxy_url(str(exc))),
+            )
+            summary["steps"]["tnc_get_domains_v5"] = 0
         r_set = self.call_catalog("settings_v3", params={"googleServiceEnable": "1"})
         summary["steps"]["settings_v3"] = r_set.status_code
 
@@ -1278,11 +1291,215 @@ class TikTokSDK:
         summary["warmup_stage"] = veteran.warmup_stage
         return summary
 
+    _PASSIVE_WARMUP_MIN_INTERVAL_S: Final[int] = 18 * 3600
+    _PASSIVE_WARMUP_STAGE3_MIN_AGE_S: Final[int] = 3 * 86_400
+    _PASSIVE_WARMUP_STAGE3_MIN_ACTIVE_DAYS: Final[int] = 3
+    _PASSIVE_WARMUP_STAGE3_MIN_TRUST: Final[int] = 85
+
+    @staticmethod
+    def _extract_safe_tnc_hosts(payload: Any) -> dict[str, str]:
+        if not isinstance(payload, dict):
+            return {}
+        data = payload.get("data")
+        roots = [payload] + ([data] if isinstance(data, dict) else [])
+        discovered: dict[str, str] = {}
+
+        def _consider(src_key: str, candidate: Any) -> None:
+            if not isinstance(candidate, str):
+                return
+            host = candidate.strip().lower().rstrip(".")
+            if not is_allowed_tiktok_hostname(host, allow_loopback=False):
+                return
+            if not host.endswith((".tiktokv.com", ".tiktokv.eu", ".tiktokv.us")):
+                return
+            if host.startswith("mssdk"):
+                role = "mssdk"
+            elif host.startswith("log"):
+                role = "log"
+            elif host.startswith("api"):
+                role = "api"
+            else:
+                return
+            discovered.setdefault(role, f"https://{host}")
+
+        for root in roots:
+            hmap = root.get("host_replace_map")
+            if isinstance(hmap, dict):
+                for orig, target in hmap.items():
+                    _consider(str(orig), target)
+            actions = root.get("ttnet_dispatch_actions")
+            if isinstance(actions, list):
+                for act in actions:
+                    if not isinstance(act, dict):
+                        continue
+                    param = act.get("param")
+                    if not isinstance(param, dict):
+                        continue
+                    svc = str(param.get("service_name") or "")
+                    for map_key in ("host_map", "dispatch_map", "host_replace_map"):
+                        inner_map = param.get(map_key)
+                        if isinstance(inner_map, dict):
+                            for orig, target in inner_map.items():
+                                _consider(f"{svc} {orig}", target)
+                    if "host" in param:
+                        _consider(svc, param.get("host"))
+        return discovered
+
+    def discover_tnc_domains(self) -> dict[str, Any]:
+        params = {
+            "abi": self.profile.cpu_abi,
+            "ac": self.profile.access or "wifi",
+            "aid": "1233",
+            "app_name": "musical_ly",
+            "carrier_region": (self.profile.carrier_region or self.profile.region).lower(),
+            "channel": "googleplay",
+            "cronet_version": "e0982297_2024-08-29",
+            "delay": "0",
+            "device_brand": self.profile.device_brand,
+            "device_id": self.device_id,
+            "device_platform": "android",
+            "device_type": self.profile.device_model,
+            "manifest_version_code": "2023605040",
+            "os_api": str(self.profile.os_api),
+            "os_version": str(self.profile.os_version),
+            "region": self.profile.region.lower(),
+            "sys_region": self.profile.region.lower(),
+            "tnc_src": "1",
+            "ttnet_version": "4.2.195.8-tiktok",
+            "update_version_code": "2023605040",
+            "user_id": "0",
+            "version_code": "360504",
+            "version_name": "36.5.4",
+        }
+        extra_hdrs = {"cookie_init_done": "1"}
+        if self._tnc_etag:
+            extra_hdrs["local-etag"] = self._tnc_etag
+        resp = self.call_catalog("tnc_get_domains_v5", params=params, extra_headers=extra_hdrs)
+        status_code = int(resp.status_code or 0)
+        low_hdrs = {k.lower(): v for k, v in (resp.headers or {}).items()}
+        discovered: dict[str, str] = {}
+        if status_code == 200:
+            etag = str(low_hdrs.get("x-ss-etag") or "").strip()
+            if etag:
+                self._tnc_etag = etag[:128]
+            if isinstance(resp.json_data, dict):
+                discovered = self._extract_safe_tnc_hosts(resp.json_data)
+            elif (
+                isinstance(resp.body, (bytes, bytearray))
+                and len(resp.body) <= 131_072
+                and resp.body.lstrip().startswith(b"{")
+            ):
+                try:
+                    discovered = self._extract_safe_tnc_hosts(json.loads(bytes(resp.body).decode("utf-8")))
+                except Exception:
+                    discovered = {}
+            if discovered:
+                self._tnc_host_map.update(discovered)
+        return {
+            "status_code": status_code,
+            "discovered_roles": sorted(discovered.keys()),
+            "has_tnc_config": status_code == 200 and bool(low_hdrs.get("x-tt-tnc-config")),
+            "has_etag": bool(self._tnc_etag),
+        }
+
+    def send_ri_report(self, ciphertext: bytes, *, msgtk: str = "1") -> ApiResponse:
+        if not isinstance(ciphertext, (bytes, bytearray)) or len(ciphertext) == 0:
+            raise ValueError("send_ri_report requires non-empty native ciphertext bytes")
+        params = {
+            "aid": "1233",
+            "app_ver": "36.5.4",
+            "bd_did": self.device_id,
+            "client_type": "inhouse",
+            "device_platform": "android",
+            "did": self.device_id,
+            "iid": self.install_id,
+            "lc_id": "2142840551",
+            "mode": "2",
+            "msgtk": str(msgtk or "1"),
+            "platform": "android",
+            "region_type": "ov",
+            "sdk_ver": "v05.02.09-alpha.3",
+            "sdk_ver_code": "84017184",
+            "sdkid": "",
+            "subaid": "",
+            "version_code": "2023605040",
+        }
+        return self.call_catalog("mssdk_ri_report", params=params, raw_body=bytes(ciphertext))
+
+    def run_passive_warmup_tick(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        if not self.device_id or self.store is None:
+            raise RuntimeError("Passive warmup requires a persisted registered device")
+        dev = self.store.get(self.device_id)
+        if dev is None:
+            raise RuntimeError(f"Unknown persisted device_id: {self.device_id}")
+        r_log = self.log_settings()
+        r_feed = self.call_catalog("feed", params={"count": "3", "pull_type": "2"})
+        r_app = self.send_browsing_precondition()
+        steps = {
+            "log_settings": int(r_log.status_code or 0),
+            "feed": int(r_feed.status_code or 0),
+            "app_log": int(r_app.status_code or 0),
+        }
+        ok_count = sum(1 for code in steps.values() if code == 200)
+        if ok_count < 2:
+            return {
+                "success": False,
+                "device_id": self.device_id,
+                "warmup_stage": int(dev.warmup_stage or 0),
+                "trust_score": min(100, max(0, int(dev.trust_score or 0))),
+                "cumulative_active_days": int(dev.cumulative_active_days or 1),
+                "promoted_to_stage3": False,
+                "steps": steps,
+            }
+        now = float(now_ts if now_ts is not None else time.time())
+        last_at = float(dev.last_applog_at or 0.0)
+        elapsed_since_last = now - last_at
+        app_log_ok = steps["app_log"] == 200
+        new_active_days = int(dev.cumulative_active_days or 1) + (
+            1
+            if app_log_ok and (last_at <= 0.0 or elapsed_since_last >= self._PASSIVE_WARMUP_MIN_INTERVAL_S)
+            else 0
+        )
+        new_launches = int(dev.launch_times or 1) + 1
+        delta = 10
+        candidate_trust = min(100, int(dev.trust_score or 0) + delta)
+        device_age_s = max(0.0, now - float(dev.created_at or now))
+        can_promote = (
+            device_age_s >= self._PASSIVE_WARMUP_STAGE3_MIN_AGE_S
+            and new_active_days >= self._PASSIVE_WARMUP_STAGE3_MIN_ACTIVE_DAYS
+            and candidate_trust >= self._PASSIVE_WARMUP_STAGE3_MIN_TRUST
+        )
+        target_stage = 3 if can_promote else max(int(dev.warmup_stage or 0), 2)
+        new_score = self.store.update_trust(
+            self.device_id,
+            delta=delta,
+            event="passive_warmup_tick",
+            event_data=steps,
+            warmup_stage=target_stage,
+            monotonic_warmup=True,
+            mark_applog=app_log_ok,
+            mark_first_feed=(steps["feed"] == 200),
+            launch_times=new_launches,
+            cumulative_active_days=new_active_days,
+        )
+        return {
+            "success": True,
+            "device_id": self.device_id,
+            "warmup_stage": target_stage,
+            "trust_score": min(100, max(0, int(new_score))),
+            "cumulative_active_days": new_active_days,
+            "promoted_to_stage3": target_stage >= 3 and int(dev.warmup_stage or 0) < 3,
+            "steps": steps,
+        }
+
     @property
     def effective_api_host(self) -> str:
         """Resolve regional API gateway (`api16-normal-no1a.tiktokv.eu` for EU Clover `no1a`/EMEA, `api16-normal-c-useast1a.tiktokv.com` for Americas, `api16-normal-c-alisg.tiktokv.com` for APAC)."""
         if self.api_host != DEFAULT_API_HOST.rstrip("/"):
             return self.api_host
+        tnc_api = self._tnc_host_map.get("api", "")
+        if tnc_api:
+            return tnc_api
         cookies = self.client.export_cookies()
         idc = self._store_idc or cookies.get("store-idc", "")
         return resolve_regional_host(region=self.profile.region, store_idc=idc, host_type="api")
@@ -4404,6 +4621,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
     p_boot.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
     p_boot.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
+    p_pw = sub.add_parser("passive-warmup-tick", help="Run one real-world passive warmup tick (log_settings + feed + app_log)")
+    p_pw.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_pw.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_pw.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     p_apis = sub.add_parser("apis", help="List all 185+ TikTok API endpoints (Androiky + v36.5.4 DEX bytecode)")
     p_apis.add_argument("--category", default=None, help="Filter by category (device/passport/feed/search/interaction/upload/messaging/music/notification/live/shop/creator)")
@@ -4975,6 +5196,19 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         )
         print(json.dumps(sdk.bootstrap_initial_trust(), indent=2, ensure_ascii=False))
         return 0
+    if args.cmd == "passive-warmup-tick":
+        tick_proxy = _require_proxy_if_enforced(resolve_secret_cli_arg(None, getattr(args, "proxy_file", None)), args)
+        sdk = TikTokSDK.from_store(
+            region=args.region,
+            db_path=args.db,
+            device_id=args.device_id,
+            auto_register=False,
+            proxy=tick_proxy,
+            seed=getattr(args, "seed", None),
+        )
+        res_pw = sdk.run_passive_warmup_tick()
+        print(json.dumps(res_pw, indent=2, ensure_ascii=False))
+        return 0 if res_pw.get("success") else 1
     if args.cmd == "apis":
         specs = list_api_catalog(category=args.category, bytecode_only=args.bytecode_only)
         out = [

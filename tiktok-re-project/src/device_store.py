@@ -524,6 +524,8 @@ class DeviceStore:
         mark_first_feed: bool = False,
         mark_applog: bool = False,
         monotonic_warmup: bool = False,
+        launch_times: int | None = None,
+        cumulative_active_days: int | None = None,
     ) -> int:
         """Update trust score and optional trust fields. Returns new trust_score."""
         now = time.time()
@@ -535,7 +537,7 @@ class DeviceStore:
             ).fetchone()
             if row is None:
                 raise DeviceStoreError(f"Unknown device_id: {device_id}")
-            new_score = max(0, int(row["trust_score"] or 0) + delta)
+            new_score = min(100, max(0, int(row["trust_score"] or 0) + delta))
             flags: list[str] = json.loads(row["risk_flags_json"] or "[]")
             if risk_flag and risk_flag not in flags:
                 flags.append(risk_flag)
@@ -565,6 +567,12 @@ class DeviceStore:
             if mark_first_feed and not float(row["first_feed_at"] or 0):
                 sets.append("first_feed_at = ?")
                 params.append(now)
+            if launch_times is not None:
+                sets.append("launch_times = MAX(launch_times, ?)")
+                params.append(max(1, int(launch_times)))
+            if cumulative_active_days is not None:
+                sets.append("cumulative_active_days = MAX(cumulative_active_days, ?)")
+                params.append(max(1, int(cumulative_active_days)))
             params.append(device_id)
             conn.execute(f"UPDATE devices SET {', '.join(sets)} WHERE device_id = ?", params)
 

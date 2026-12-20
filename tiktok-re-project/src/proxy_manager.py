@@ -34,6 +34,25 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+_GEO_PROBE_MAX_BYTES: Final[int] = 65_536
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _parse_bounded_json_bytes(raw_bytes: bytes | bytearray) -> Any:
+    if len(raw_bytes) > _GEO_PROBE_MAX_BYTES:
+        raise ValueError(f"GeoIP response exceeds {_GEO_PROBE_MAX_BYTES}-byte limit")
+    return json.loads(bytes(raw_bytes).decode("utf-8"))
+
+
+def _read_probe_json(resp: Any) -> Any:
+    raw_content = getattr(resp, "content", None)
+    if isinstance(raw_content, (bytes, bytearray)):
+        return _parse_bounded_json_bytes(raw_content)
+    return resp.json()
 
 
 # ============================================================================
@@ -620,7 +639,7 @@ class MobileCarrierProxySynchronizer:
                             resp = client.get(endpoint, headers=hdrs)
                             status = int(getattr(resp, "status_code", 0) or 0)
                             if status == 200:
-                                parsed = cls._parse_geo_probe_payload(resp.json())
+                                parsed = cls._parse_geo_probe_payload(_read_probe_json(resp))
                                 if parsed.get("country"):
                                     return parsed
                                 if parsed and not partial:
@@ -662,7 +681,7 @@ class MobileCarrierProxySynchronizer:
                             )
                             status = int(resp_req.status_code)
                             if status == 200:
-                                parsed = cls._parse_geo_probe_payload(resp_req.json())
+                                parsed = cls._parse_geo_probe_payload(_read_probe_json(resp_req))
                                 if parsed.get("country"):
                                     return parsed
                                 if parsed and not partial:
@@ -751,7 +770,8 @@ class MobileCarrierProxySynchronizer:
                 live = cached_live
             elif probe_live:
                 probed = cls.probe_proxy_geo_live(url_blob, timeout=timeout)
-                if probed and (probed.get("ip") or probed.get("country")):
+                cc_probed = probed.get("country", "") if isinstance(probed, dict) else ""
+                if len(cc_probed) == 2 and cc_probed.isascii() and cc_probed.isalpha():
                     with cls._GEO_PROBE_LOCK:
                         if len(cls._GEO_PROBE_CACHE) >= cls._GEO_CACHE_MAX_ENTRIES:
                             expired_keys = [
@@ -1205,9 +1225,9 @@ class ProxyBinding:
 
         try:
             handler = urllib.request.ProxyHandler({"http": norm, "https": norm})
-            opener = urllib.request.build_opener(handler)
+            opener = urllib.request.build_opener(handler, _NoRedirectHandler())
             with opener.open("https://ipinfo.io/json", timeout=timeout) as resp:
-                data: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
+                data: dict[str, Any] = _parse_bounded_json_bytes(resp.read(_GEO_PROBE_MAX_BYTES + 1))
                 country = str(data.get("country", "")).upper()
                 ok = country == exp
                 self.record_outcome(norm, ok=ok)
