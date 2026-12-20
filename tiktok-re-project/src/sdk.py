@@ -4489,6 +4489,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         ),
         help="Native Passport login method (default: auto)",
     )
+    p_login.add_argument(
+        "--qr-action",
+        default="get",
+        choices=("get", "poll"),
+        help="QR login sub-action when --method qr (get: fetch QR image/token, poll: check scan/confirm status across clusters)",
+    )
     p_login.add_argument("--otp-code-file", default=None, help="DACL ephemeral file containing caller-supplied OTP or TOTP code")
     p_login.add_argument("--ticket-file", default=None, help="DACL ephemeral JSON file for ticket/token/oauth/oidc/passkey payloads")
     p_login.add_argument("--enable-cloud-token", action="store_true", help="Enable cloud_token one-click login after successful native auth")
@@ -5390,6 +5396,106 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 proxy=login_proxy,
                 seed=getattr(args, "seed", None),
             )
+            if login_method == "qr":
+                qr_action = str(getattr(args, "qr_action", "get") or "get").strip().lower()
+                if not args.live:
+                    print(
+                        json.dumps(
+                            {
+                                "success": True,
+                                "dry_run": True,
+                                "login_mode": "qr",
+                                "qr_action": qr_action,
+                                "session_origin": "unverified_offline",
+                                "device_id": sdk.device_id,
+                                "has_cloud_token": bool(sdk._cloud_token),
+                                "has_d_ticket": bool(sdk._d_ticket),
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 0
+                if login_proxy:
+                    sdk.align_proxy_and_warn_geo(login_proxy)
+                if qr_action == "get":
+                    qr_res = sdk.native_auth.execute_get_qrcode()
+                    qr_ok = bool(qr_res.get("success"))
+                    print(
+                        json.dumps(
+                            {
+                                "success": qr_ok,
+                                "login_mode": "qr",
+                                "qr_action": "get",
+                                "step_completed": str(qr_res.get("step_completed") or ("qr_ready" if qr_ok else "qr_get_failed")),
+                                "qr_status": str(qr_res.get("qr_status") or ("new" if qr_ok else "error")),
+                                "qrcode_b64": str(qr_res.get("qrcode_b64") or ""),
+                                "qr_token": str(qr_res.get("token") or ""),
+                                "device_redirect_info": str(qr_res.get("device_redirect_info") or ""),
+                                "expire_time": int(qr_res.get("expire_time") or 0),
+                                "ttl_sec": int(qr_res.get("ttl_sec") or 0),
+                                "device_id": sdk.device_id,
+                                "install_id": sdk.install_id,
+                                "is_mobile_ready": False,
+                                "persisted_in_store": False,
+                                "session_origin": "",
+                                "challenge": qr_res.get("challenge"),
+                                "error_code": int(qr_res.get("error_code") or 0),
+                                "error_message": str(qr_res.get("error_message") or ""),
+                                "message": str(qr_res.get("error_message") or ""),
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 0 if qr_ok else 1
+                qr_tok = str(ticket_payload.get("token") or ticket_payload.get("qr_token") or "").strip()
+                if not qr_tok:
+                    raise ValueError("Missing qr token in --ticket-file")
+                dri = str(ticket_payload.get("device_redirect_info") or "").strip()
+                poll_res = sdk.native_auth.poll_check_qrconnect_clusters(
+                    qr_tok,
+                    device_redirect_info=dri,
+                    enable_cloud_token=bool(getattr(args, "enable_cloud_token", False)),
+                )
+                poll_ok = bool(poll_res.get("success"))
+                print(
+                    json.dumps(
+                        {
+                            "success": poll_ok,
+                            "login_mode": "qr",
+                            "qr_action": "poll",
+                            "qr_status": str(poll_res.get("qr_status") or "error"),
+                            "step_completed": str(poll_res.get("step_completed") or ""),
+                            "account_id": str(poll_res.get("account_id") or ""),
+                            "username": str(poll_res.get("username") or ""),
+                            "sec_user_id": str(poll_res.get("sec_user_id") or ""),
+                            "device_id": sdk.device_id,
+                            "install_id": sdk.install_id,
+                            "session_id": str(poll_res.get("session_id") or ""),
+                            "x_tt_token": str(poll_res.get("x_tt_token") or ""),
+                            "cloud_token": str(poll_res.get("cloud_token") or ""),
+                            "d_ticket": str(poll_res.get("d_ticket") or ""),
+                            "oidc_device_secret": str(poll_res.get("oidc_device_secret") or ""),
+                            "session_origin": str(poll_res.get("session_origin") or ""),
+                            "mobile_cookie_header": str(poll_res.get("mobile_cookie_header") or ""),
+                            "store_idc": str(poll_res.get("store_idc") or ""),
+                            "store_country": str(poll_res.get("store_country") or ""),
+                            "is_mobile_ready": bool(poll_res.get("is_mobile_ready", False)),
+                            "persisted_in_store": bool(poll_res.get("persisted_in_store", False)),
+                            "account_banned": bool(poll_res.get("account_banned", False)),
+                            "challenge": poll_res.get("challenge"),
+                            "error_code": int(poll_res.get("error_code") or 0),
+                            "error_message": str(poll_res.get("error_message") or ""),
+                            "message": str(poll_res.get("error_message") or ""),
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                poll_status = str(poll_res.get("qr_status") or "error")
+                return 0 if (poll_ok or poll_status in ("new", "scanned", "loading")) else 1
+
             if login_method in cred_optional_methods:
                 if args.live:
                     if login_proxy:
@@ -5422,8 +5528,6 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                             if not dt or not suid:
                                 raise ValueError("Missing d_ticket or sec_user_id for device-one-login")
                             res_m, meta_m = sdk.native_auth.execute_device_one_login(suid, dt)
-                    elif login_method == "qr":
-                        req_m = sdk.native_auth.prepare_get_qrcode()
                     elif login_method in ("passport-ticket", "verify-ticket"):
                         t_key = "verify_ticket" if login_method == "verify-ticket" else "passport_ticket"
                         t_val = str(ticket_payload.get(t_key) or ticket_payload.get("ticket") or "").strip()
@@ -5454,7 +5558,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     if login_method not in ("cloud-token", "device-one-login"):
                         resp_m = sdk.client.execute(req_m)
                         res_m = sdk.passport_suite._parse_auth_resp(resp_m, f"{login_method}_login")
-                    is_non_terminal = login_method in ("qr", "passkey")
+                    is_non_terminal = login_method == "passkey"
                     terminal_ok = res_m.success and not is_non_terminal
                     persisted_m = bool(terminal_ok and sdk.store is not None and sdk.device_id)
                     raw_m = res_m.raw_response if isinstance(res_m.raw_response, dict) else {}

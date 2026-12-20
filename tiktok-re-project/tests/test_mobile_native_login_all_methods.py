@@ -2093,6 +2093,613 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
             generate_totp_code("JBSWY3DPEHPK3PXP", timestamp=1_700_000_012 - 30),
         )
 
+    def test_qr_login_request_builders_and_clusters_match_apk_contract(self) -> None:
+        from src.api_catalog import (
+            HOST_AMER_USEAST2A,
+            HOST_APAC_ALISG,
+            HOST_EU_CLOVER_NO1A,
+        )
+        from src.passport_native_auth import HOST_AMER_USEAST5, QR_POLL_CLUSTERS
+
+        self.assertEqual(
+            QR_POLL_CLUSTERS,
+            (HOST_APAC_ALISG, HOST_AMER_USEAST5, HOST_AMER_USEAST2A, HOST_EU_CLOVER_NO1A),
+        )
+        sdk = self._sdk()
+        get_req = sdk.native_auth.prepare_get_qrcode(ts=1795654562)
+        get_q = parse_qs(urlparse(get_req["url"]).query)
+        self.assertEqual(get_q["service"], ["https://api-va.tiktokv.com"])
+        self.assertEqual(get_q["scene"], ["0"])
+        self.assertNotIn("x-tt-passport-ticket", {k.lower() for k in get_req["headers"]})
+        self.assertNotIn("x-tt-session-sign", {k.lower() for k in get_req["headers"]})
+
+        poll_req = sdk.native_auth.prepare_check_qrconnect(
+            "qr_tok_abc",
+            device_redirect_info="dri_xyz_123",
+            ts=1795654562,
+        )
+        poll_q = parse_qs(urlparse(poll_req["url"]).query)
+        self.assertEqual(poll_q["token"], ["qr_tok_abc"])
+        self.assertEqual(poll_q["service"], ["https://api-va.tiktokv.com"])
+        self.assertEqual(poll_q["scene"], ["0"])
+        self.assertEqual(poll_q["device_redirect_info"], ["dri_xyz_123"])
+
+    def test_execute_get_qrcode_handles_success_challenge_and_redacted_error(self) -> None:
+        sdk = self._sdk()
+        sdk.client.import_cookies({"sessionid": "stale_sess"})
+        tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-useast1a.tiktokv.com/passport/mobile/get_qrcode/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "success",
+                        "data": {
+                            "app_name": "TikTok",
+                            "web_name": "TikTok",
+                            "qrcode": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+                            "qrcode_index_url": "https://vm.tiktok.com/ZM_secret_qr/",
+                            "token": "qr_token_secret_48chars",
+                            "device_redirect_info": "dri_secret_171chars",
+                            "expire_time": 1_800_000_420,
+                        },
+                    },
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-useast1a.tiktokv.com/passport/mobile/get_qrcode/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {
+                            "error_code": 1105,
+                            "description": "captcha required",
+                            "verify_center_decision_conf": "{\"type\":\"verify\",\"verify_id\":\"v1\"}",
+                        },
+                    },
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-useast1a.tiktokv.com/passport/mobile/get_qrcode/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {
+                            "error_code": 7,
+                            "description": "fail qr_token=leaked_tok qrcode_index_url=https://vm.tiktok.com/leaked client_secret=leaked_cs",
+                        },
+                    },
+                ),
+            ]
+        )
+        sdk.client.transport = tx
+        ok = sdk.native_auth.execute_get_qrcode()
+        self.assertTrue(ok["success"])
+        self.assertEqual(ok["qr_status"], "new")
+        self.assertEqual(ok["token"], "qr_token_secret_48chars")
+        self.assertEqual(ok["device_redirect_info"], "dri_secret_171chars")
+        self.assertTrue(ok["qrcode_b64"].startswith("iVBOR"))
+        self.assertEqual(ok["expire_time"], 1_800_000_420)
+        self.assertGreaterEqual(ok["ttl_sec"], 0)
+        self.assertNotIn("sessionid", sdk.client.export_cookies())
+
+        chall = sdk.native_auth.execute_get_qrcode()
+        self.assertFalse(chall["success"])
+        self.assertEqual(chall["step_completed"], "challenge_required")
+        self.assertIsNotNone(chall["challenge"])
+
+        err = sdk.native_auth.execute_get_qrcode()
+        self.assertFalse(err["success"])
+        self.assertNotIn("leaked_tok", err["error_message"])
+        self.assertNotIn("vm.tiktok.com/leaked", err["error_message"])
+        self.assertNotIn("leaked_cs", err["error_message"])
+
+    def test_poll_check_qrconnect_clusters_merges_states_and_persists_mobile_native(self) -> None:
+        from src.transport_pipeline import is_web_only_cookie_name
+
+        def _resp(host: str, data: dict, headers: dict | None = None) -> ApiResponse:
+            return ApiResponse(
+                status_code=200,
+                url=f"{host}/passport/mobile/check_qrconnect/",
+                headers=headers or {},
+                body=b"{}",
+                json_data={"message": "success", "data": data},
+            )
+
+        sdk_new = self._sdk()
+        sdk_new.client.transport = _DummyTransport(
+            [
+                _resp("https://api16-normal-c-alisg.tiktokv.com", {"status": "new"}),
+                _resp("https://api16-normal-useast5.tiktokv.us", {"status": "new"}),
+                _resp("https://api16-normal-c-useast2a.tiktokv.com", {"status": "new"}),
+                _resp("https://api16-normal-no1a.tiktokv.eu", {"status": "new"}),
+            ]
+        )
+        r_new = sdk_new.native_auth.poll_check_qrconnect_clusters("qr_tok_1")
+        self.assertFalse(r_new["success"])
+        self.assertEqual(r_new["qr_status"], "new")
+        self.assertFalse(r_new["is_mobile_ready"])
+
+        sdk_scan = self._sdk()
+        sdk_scan.client.transport = _DummyTransport(
+            [
+                _resp("https://api16-normal-c-alisg.tiktokv.com", {"status": "new"}),
+                _resp("https://api16-normal-useast5.tiktokv.us", {"status": "new"}),
+                _resp("https://api16-normal-c-useast2a.tiktokv.com", {"status": "new"}),
+                _resp("https://api16-normal-no1a.tiktokv.eu", {"status": "scanned"}),
+            ]
+        )
+        r_scan = sdk_scan.native_auth.poll_check_qrconnect_clusters("qr_tok_1")
+        self.assertFalse(r_scan["success"])
+        self.assertEqual(r_scan["qr_status"], "scanned")
+        self.assertFalse(r_scan["is_mobile_ready"])
+
+        sdk_ok = self._sdk()
+        sdk_ok.client.transport = _DummyTransport(
+            [
+                _resp("https://api16-normal-c-alisg.tiktokv.com", {"status": "new"}),
+                _resp(
+                    "https://api16-normal-useast5.tiktokv.us",
+                    {
+                        "status": "confirmed",
+                        "redirect_url": "https://evil.example/steal",
+                        "user_data": {
+                            "user_id_str": "7700112233",
+                            "sec_user_id": "MS4wLjAB_qr_user",
+                            "username": "qr_creator",
+                            "session_key": "sess_qr_native_999",
+                            "app_id": 1233,
+                            "cloud_token": "ct_qr_888",
+                            "oidc_device_secret": "oidc_qr_777",
+                        },
+                    },
+                    headers={
+                        "x-tt-token": "xtt_qr_native_555",
+                        "set-cookie": (
+                            "sessionid=sess_qr_native_999; Path=/, "
+                            "d_ticket=dtkt_qr_srv_444; Path=/, "
+                            "sid_ucp_v1=web_leak_ucp; Path=/, "
+                            "tt_chain_token=web_leak_chain; Path=/, "
+                            "tt_ticket_guard_has_set_public_key=1; Path=/"
+                        ),
+                    },
+                ),
+            ]
+        )
+        r_ok = sdk_ok.native_auth.poll_check_qrconnect_clusters(
+            "qr_tok_1",
+            device_redirect_info="dri_1",
+        )
+        self.assertTrue(r_ok["success"], r_ok.get("error_message"))
+        self.assertEqual(r_ok["qr_status"], "confirmed")
+        self.assertTrue(r_ok["is_mobile_ready"])
+        self.assertTrue(r_ok["persisted_in_store"])
+        self.assertEqual(r_ok["session_origin"], "mobile_native")
+        self.assertEqual(r_ok["account_id"], "7700112233")
+        self.assertEqual(r_ok["username"], "qr_creator")
+        self.assertEqual(r_ok["sec_user_id"], "MS4wLjAB_qr_user")
+        self.assertEqual(r_ok["session_id"], "sess_qr_native_999")
+        self.assertEqual(r_ok["x_tt_token"], "xtt_qr_native_555")
+        self.assertEqual(r_ok["d_ticket"], "dtkt_qr_srv_444")
+        self.assertEqual(r_ok["cloud_token"], "ct_qr_888")
+        self.assertEqual(r_ok["oidc_device_secret"], "oidc_qr_777")
+        self.assertEqual(len(sdk_ok.client.transport.requests), 2)
+        self.assertIn("tt_ticket_guard_has_set_public_key=1", r_ok["mobile_cookie_header"])
+        self.assertNotIn("sid_ucp_v1", r_ok["mobile_cookie_header"])
+        self.assertNotIn("tt_chain_token", r_ok["mobile_cookie_header"])
+        persisted = sdk_ok.store.get(sdk_ok.device_id)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted.session_origin, "mobile_native")
+        self.assertFalse(any(is_web_only_cookie_name(k) for k in persisted.cookies))
+
+        sdk_web = self._sdk()
+        sdk_web.client.transport = _DummyTransport(
+            [
+                _resp(
+                    "https://api16-normal-c-alisg.tiktokv.com",
+                    {
+                        "status": "confirmed",
+                        "user_data": {
+                            "user_id_str": "7700999",
+                            "session_key": "sess_web_1459",
+                            "app_id": 1459,
+                        },
+                    },
+                    headers={"set-cookie": "d_ticket=dtkt_web; Path=/"},
+                )
+            ]
+        )
+        r_web = sdk_web.native_auth.poll_check_qrconnect_clusters("qr_tok_w")
+        self.assertTrue(r_web["success"])
+        self.assertEqual(r_web["session_origin"], "web_elevated")
+        self.assertIn("tt_ticket_guard_has_set_public_key=1", r_web["mobile_cookie_header"])
+        self.assertIn("sessionid_ss=sess_web_1459", r_web["mobile_cookie_header"])
+        self.assertIn("sid_tt=sess_web_1459", r_web["mobile_cookie_header"])
+
+        sdk_exp = self._sdk()
+        sdk_exp.client.transport = _DummyTransport(
+            [_resp("https://api16-normal-c-alisg.tiktokv.com", {"status": "expired"})]
+        )
+        r_exp = sdk_exp.native_auth.poll_check_qrconnect_clusters("qr_tok_e")
+        self.assertFalse(r_exp["success"])
+        self.assertEqual(r_exp["qr_status"], "expired")
+        self.assertEqual(len(sdk_exp.client.transport.requests), 1)
+
+        sdk_ref = self._sdk()
+        sdk_ref.client.transport = _DummyTransport(
+            [_resp("https://api16-normal-c-alisg.tiktokv.com", {"status": "refused"})]
+        )
+        r_ref = sdk_ref.native_auth.poll_check_qrconnect_clusters("qr_tok_r")
+        self.assertFalse(r_ref["success"])
+        self.assertEqual(r_ref["qr_status"], "refused")
+        self.assertEqual(len(sdk_ref.client.transport.requests), 1)
+
+        sdk_ban = self._sdk()
+        sdk_ban.client.transport = _DummyTransport(
+            [
+                _resp(
+                    "https://api16-normal-c-alisg.tiktokv.com",
+                    {
+                        "status": "confirmed",
+                        "user_data": {
+                            "error_code": 1024,
+                            "description": "Account has been permanently banned",
+                        },
+                    },
+                )
+            ]
+        )
+        r_ban = sdk_ban.native_auth.poll_check_qrconnect_clusters("qr_tok_b")
+        self.assertFalse(r_ban["success"])
+        self.assertTrue(r_ban["account_banned"])
+        self.assertEqual(r_ban["step_completed"], "account_banned")
+
+    def test_cli_login_account_qr_get_poll_and_redaction(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from src.sdk import main
+
+        redacted = redact_lease_tokens(
+            "qr_token=tok_secret_1 qrcode_index_url=https://vm.tiktok.com/abc/ qrcode_b64=iVBORsecret client_secret=cs_999"
+        )
+        self.assertNotIn("tok_secret_1", redacted)
+        self.assertNotIn("vm.tiktok.com/abc", redacted)
+        self.assertNotIn("iVBORsecret", redacted)
+        self.assertNotIn("cs_999", redacted)
+
+        sdk = self._sdk()
+        proxy_file = Path(self.tmp.name) / "proxy.txt"
+        proxy_file.write_text("http://u:p@127.0.0.1:8080", encoding="utf-8")
+        ticket_file = Path(self.tmp.name) / "qr_ticket.json"
+        ticket_file.write_text(
+            json.dumps({"token": "qr_cli_tok", "device_redirect_info": "dri_cli"}),
+            encoding="utf-8",
+        )
+
+        with patch("src.sdk.TikTokSDK.from_store", return_value=sdk):
+            buf_dry = io.StringIO()
+            with redirect_stdout(buf_dry):
+                rc_dry = main([
+                    "--db", str(self.db_path), "login-account",
+                    "--method", "qr", "--qr-action", "get",
+                ])
+        self.assertEqual(rc_dry, 0)
+        dry_json = json.loads(buf_dry.getvalue())
+        self.assertTrue(dry_json["dry_run"])
+        self.assertEqual(dry_json["login_mode"], "qr")
+        self.assertEqual(dry_json["qr_action"], "get")
+        self.assertEqual(dry_json["session_origin"], "unverified_offline")
+
+        with (
+            patch("src.sdk.TikTokSDK.from_store", return_value=sdk),
+            patch.object(sdk, "align_proxy_and_warn_geo"),
+            patch.object(
+                sdk.native_auth,
+                "execute_get_qrcode",
+                return_value={
+                    "success": True,
+                    "step_completed": "qr_ready",
+                    "qr_status": "new",
+                    "qrcode_b64": "iVBORw0KGgo=",
+                    "token": "qr_cli_tok",
+                    "device_redirect_info": "dri_cli",
+                    "expire_time": 1_800_000_420,
+                    "ttl_sec": 420,
+                    "challenge": None,
+                    "error_code": 0,
+                    "error_message": "",
+                },
+            ),
+        ):
+            buf_get = io.StringIO()
+            with redirect_stdout(buf_get):
+                rc_get = main([
+                    "--db", str(self.db_path), "login-account",
+                    "--method", "qr", "--qr-action", "get",
+                    "--proxy-file", str(proxy_file), "--live",
+                ])
+        self.assertEqual(rc_get, 0)
+        get_json = json.loads(buf_get.getvalue())
+        self.assertEqual(get_json["qr_token"], "qr_cli_tok")
+        self.assertEqual(get_json["qrcode_b64"], "iVBORw0KGgo=")
+        self.assertEqual(get_json["device_redirect_info"], "dri_cli")
+        self.assertFalse(get_json["is_mobile_ready"])
+
+        with (
+            patch("src.sdk.TikTokSDK.from_store", return_value=sdk),
+            patch.object(sdk, "align_proxy_and_warn_geo"),
+            patch.object(
+                sdk.native_auth,
+                "poll_check_qrconnect_clusters",
+                return_value={
+                    "success": True,
+                    "step_completed": "qr_confirmed",
+                    "qr_status": "confirmed",
+                    "account_id": "7700112233",
+                    "username": "qr_creator",
+                    "sec_user_id": "MS4wLjAB_qr",
+                    "session_id": "sess_qr_cli",
+                    "x_tt_token": "xtt_qr_cli",
+                    "cloud_token": "",
+                    "d_ticket": "dtkt_qr_cli",
+                    "oidc_device_secret": "",
+                    "session_origin": "mobile_native",
+                    "mobile_cookie_header": "sessionid=sess_qr_cli; tt_ticket_guard_has_set_public_key=1",
+                    "store_idc": "useast5",
+                    "store_country": "us",
+                    "is_mobile_ready": True,
+                    "persisted_in_store": True,
+                    "account_banned": False,
+                    "challenge": None,
+                    "error_code": 0,
+                    "error_message": "",
+                },
+            ) as mock_poll,
+        ):
+            buf_poll = io.StringIO()
+            with redirect_stdout(buf_poll):
+                rc_poll = main([
+                    "--db", str(self.db_path), "login-account",
+                    "--method", "qr", "--qr-action", "poll",
+                    "--ticket-file", str(ticket_file),
+                    "--proxy-file", str(proxy_file), "--live",
+                ])
+        self.assertEqual(rc_poll, 0)
+        mock_poll.assert_called_once_with(
+            "qr_cli_tok",
+            device_redirect_info="dri_cli",
+            enable_cloud_token=False,
+        )
+        poll_json = json.loads(buf_poll.getvalue())
+        self.assertTrue(poll_json["is_mobile_ready"])
+        self.assertEqual(poll_json["session_origin"], "mobile_native")
+
+        empty_ticket = Path(self.tmp.name) / "empty_qr.json"
+        empty_ticket.write_text("{}", encoding="utf-8")
+        with (
+            patch("src.sdk.TikTokSDK.from_store", return_value=sdk),
+            patch.object(sdk, "align_proxy_and_warn_geo"),
+        ):
+            buf_miss = io.StringIO()
+            with redirect_stdout(buf_miss):
+                rc_miss = main([
+                    "--db", str(self.db_path), "login-account",
+                    "--method", "qr", "--qr-action", "poll",
+                    "--ticket-file", str(empty_ticket),
+                    "--proxy-file", str(proxy_file), "--live",
+                ])
+        self.assertEqual(rc_miss, 1)
+        miss_json = json.loads(buf_miss.getvalue())
+        self.assertFalse(miss_json["success"])
+
+        with (
+            patch("src.sdk.TikTokSDK.from_store", return_value=sdk),
+            patch.object(sdk, "align_proxy_and_warn_geo"),
+            patch.object(
+                sdk.native_auth,
+                "poll_check_qrconnect_clusters",
+                return_value={
+                    "success": False,
+                    "step_completed": "qr_scanned",
+                    "qr_status": "scanned",
+                    "error_code": 0,
+                    "error_message": "",
+                },
+            ),
+        ):
+            buf_scan = io.StringIO()
+            with redirect_stdout(buf_scan):
+                rc_scan = main([
+                    "--db", str(self.db_path), "login-account",
+                    "--method", "qr", "--qr-action", "poll",
+                    "--ticket-file", str(ticket_file),
+                    "--proxy-file", str(proxy_file), "--live",
+                ])
+        self.assertEqual(rc_scan, 0)
+        self.assertEqual(json.loads(buf_scan.getvalue())["qr_status"], "scanned")
+
+    def test_qr_poll_prevents_cross_account_bleed_and_fails_closed_on_challenge(self) -> None:
+        sdk_a = self._sdk()
+        sdk_a.store.update_security_keys(
+            sdk_a.device_id,
+            x_tt_token="xtt_stale_A",
+            d_ticket="dtkt_stale_A",
+            cloud_token="ct_stale_A",
+            oidc_device_secret="oidc_stale_A",
+            ts_sign="ts.1.stale_A",
+            session_key="sess_stale_A",
+            session_origin="mobile_native",
+            cookies={"sessionid": "sess_stale_A", "sessionid_ss": "sess_stale_A", "sid_tt": "sess_stale_A"},
+        )
+        sdk_b = TikTokSDK.from_store(region="US", db_path=self.db_path, device_id=sdk_a.device_id, auto_register=False)
+        sdk_b.client.transport = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-alisg.tiktokv.com/passport/mobile/check_qrconnect/",
+                    headers={"x-tt-token": "xtt_fresh_B"},
+                    body=b"{}",
+                    json_data={
+                        "message": "success",
+                        "data": {
+                            "status": "confirmed",
+                            "user_data": {"user_id_str": "2002", "session_key": "sess_fresh_B", "app_id": 1233},
+                        },
+                    },
+                )
+            ]
+        )
+        res_b = sdk_b.native_auth.poll_check_qrconnect_clusters("qr_b")
+        self.assertTrue(res_b["success"])
+        self.assertEqual(res_b["session_id"], "sess_fresh_B")
+        self.assertEqual(res_b["x_tt_token"], "xtt_fresh_B")
+        self.assertEqual(res_b["cloud_token"], "")
+        self.assertEqual(res_b["d_ticket"], "")
+        self.assertEqual(res_b["oidc_device_secret"], "")
+        self.assertIn("sessionid=sess_fresh_B", res_b["mobile_cookie_header"])
+        self.assertIn("sessionid_ss=sess_fresh_B", res_b["mobile_cookie_header"])
+        self.assertIn("sid_tt=sess_fresh_B", res_b["mobile_cookie_header"])
+        self.assertNotIn("sess_stale_A", res_b["mobile_cookie_header"])
+        persisted_b = sdk_b.store.get(sdk_b.device_id)
+        self.assertEqual(persisted_b.cloud_token, "")
+        self.assertEqual(persisted_b.ts_sign, "")
+        self.assertEqual(persisted_b.d_ticket, "")
+        self.assertEqual(persisted_b.oidc_device_secret, "")
+        self.assertEqual(persisted_b.session_key, "sess_fresh_B")
+        self.assertEqual(persisted_b.x_tt_token, "xtt_fresh_B")
+        self.assertEqual(persisted_b.cookies.get("sessionid_ss"), "sess_fresh_B")
+
+        sdk_empty = TikTokSDK.from_store(region="US", db_path=self.db_path, device_id=sdk_a.device_id, auto_register=False)
+        sdk_empty.client.transport = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-alisg.tiktokv.com/passport/mobile/check_qrconnect/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"status": "confirmed", "user_data": {}}},
+                )
+            ]
+        )
+        res_empty = sdk_empty.native_auth.poll_check_qrconnect_clusters("qr_empty")
+        self.assertFalse(res_empty["success"])
+        self.assertEqual(res_empty["step_completed"], "qr_confirmed_without_session")
+
+        sdk_ch = self._sdk()
+        sdk_ch.client.transport = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-alisg.tiktokv.com/passport/mobile/check_qrconnect/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {"error_code": 1105, "verify_center_decision_conf": "{\"type\":\"verify\",\"verify_id\":\"v2\"}"},
+                    },
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/mobile/check_qrconnect/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"status": "new"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-useast2a.tiktokv.com/passport/mobile/check_qrconnect/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"status": "new"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/mobile/check_qrconnect/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"status": "new"}},
+                ),
+            ]
+        )
+        res_ch = sdk_ch.native_auth.poll_check_qrconnect_clusters("qr_ch")
+        self.assertFalse(res_ch["success"])
+        self.assertEqual(res_ch["step_completed"], "challenge_required")
+        self.assertIsNotNone(res_ch["challenge"])
+
+        class _FlakyFirstTransport:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def execute_prepared(self, req: dict, timeout: float = 30.0) -> ApiResponse:
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("proxy timeout")
+                return ApiResponse(
+                    status_code=200,
+                    url=str(req["url"]),
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"status": "scanned"}},
+                )
+
+        sdk_flaky = self._sdk()
+        sdk_flaky.client.transport = _FlakyFirstTransport()
+        res_flaky = sdk_flaky.native_auth.poll_check_qrconnect_clusters("qr_flaky")
+        self.assertEqual(res_flaky["qr_status"], "scanned")
+        self.assertEqual(sdk_flaky.client.timeout, 15.0)
+
+    def test_cli_non_qr_ticket_switch_oauth_oidc_routes_stay_intact(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from src.sdk import main
+
+        cases = (
+            ("passport-ticket", {"passport_ticket": "pt_1"}, "/passport/user/login_by_passport_ticket/"),
+            ("verify-ticket", {"verify_ticket": "vt_1"}, "/passport/user/login_by_verify_ticket/"),
+            ("switch", {"to_user_id": "123", "target_session_key": "sk_1"}, "/passport/account/switch/v2/"),
+            ("oauth", {"platform": "google", "access_token": "oa_1"}, "/passport/auth/login_only/"),
+            ("oidc", {"user_id": "123", "id_token": "idt_1", "device_secret": "ds_1"}, "/passport/oidc/login/"),
+        )
+        proxy_file = Path(self.tmp.name) / "proxy_r.txt"
+        proxy_file.write_text("http://u:p@127.0.0.1:8080", encoding="utf-8")
+        for method_name, payload, expected_path in cases:
+            sdk = self._sdk()
+            tx = _DummyTransport(
+                [
+                    ApiResponse(
+                        status_code=200,
+                        url=f"https://api16-normal-c-useast1a.tiktokv.com{expected_path}",
+                        headers={},
+                        body=b"{}",
+                        json_data={"message": "success", "data": {"user_id_str": "123", "session_key": "s_ok", "app_id": 1233}},
+                    )
+                ]
+            )
+            sdk.client.transport = tx
+            tkt_file = Path(self.tmp.name) / f"tkt_{method_name}.json"
+            tkt_file.write_text(json.dumps(payload), encoding="utf-8")
+            with (
+                patch("src.sdk.TikTokSDK.from_store", return_value=sdk),
+                patch.object(sdk, "align_proxy_and_warn_geo"),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = main([
+                        "--db", str(self.db_path), "login-account",
+                        "--method", method_name,
+                        "--ticket-file", str(tkt_file),
+                        "--proxy-file", str(proxy_file), "--live",
+                    ])
+            self.assertEqual(rc, 0, f"{method_name} failed: {buf.getvalue()}")
+            self.assertEqual(len(tx.requests), 1)
+            self.assertIn(expected_path, tx.requests[0]["url"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -606,6 +606,7 @@ class DeviceStore:
         oidc_device_secret: str | None = None,
         session_origin: str | None = None,
         cloud_token_retry_after: int | None = None,
+        clear_session_tokens: bool = False,
     ) -> None:
         """Persist collected post-registration security tokens, IDC routing tags, ECDSA key seed, and hardware alignment."""
         sets: list[str] = ["last_used_at = ?"]
@@ -646,6 +647,13 @@ class DeviceStore:
         }
         for col, val in mapping.items():
             if col in ("ts_sign", "device_token", "cloud_token") and val is not None:
+                sets.append(f"{col} = ?")
+                params.append(val)
+            elif (
+                clear_session_tokens
+                and col in ("x_tt_token", "d_ticket", "oidc_device_secret", "session_key")
+                and val is not None
+            ):
                 sets.append(f"{col} = ?")
                 params.append(val)
             elif val is not None and val != "":

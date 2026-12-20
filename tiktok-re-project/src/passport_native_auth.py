@@ -18,9 +18,12 @@ from typing import TYPE_CHECKING, Any, Final
 from .api_catalog import (
     HOST_AMER_USEAST2A,
     HOST_APAC_ALISG,
+    HOST_EU_CLOVER_NO1A,
     format_mobile_for_bytecode,
+    validate_tiktok_https_base_url,
     xor5_hex_encode,
 )
+from .remote_mobile_signer import redact_lease_tokens
 
 HOST_AMER_USEAST5: Final[str] = "https://api16-normal-useast5.tiktokv.us"
 DEFAULT_CLOUD_TOKEN_COOLDOWN_SEC: Final[int] = 86_400
@@ -64,10 +67,13 @@ SUPPORTED_LOGIN_METHODS: Final[tuple[str, ...]] = (
     "passkey",
 )
 
+QR_DEFAULT_SERVICE: Final[str] = "https://api-va.tiktokv.com"
+QR_DEFAULT_SCENE: Final[str] = "0"
 QR_POLL_CLUSTERS: Final[tuple[str, ...]] = (
     HOST_APAC_ALISG,
     HOST_AMER_USEAST5,
     HOST_AMER_USEAST2A,
+    HOST_EU_CLOVER_NO1A,
 )
 
 _PHONE_RE = re.compile(r"^\+?\d{7,15}$")
@@ -742,15 +748,454 @@ class NativePassportAuthBuilder:
             ts=ts,
         )
 
-    def prepare_get_qrcode(self, *, host: str | None = None, ts: int | None = None) -> dict[str, Any]:
-        return self.sdk.prepare_catalog_request("passport_mobile_get_qrcode", host=host, ts=ts)
+    @staticmethod
+    def _safe_int(value: Any, default: int = 0) -> int:
+        if isinstance(value, bool) or value is None:
+            return default
+        if isinstance(value, int):
+            return value
+        text = str(value).strip()
+        if text.lstrip("-").isdigit():
+            try:
+                return int(text)
+            except ValueError:
+                return default
+        return default
 
-    def prepare_check_qrconnect(self, token: str, *, host: str | None = None, ts: int | None = None) -> dict[str, Any]:
+    def _clear_qr_relogin_session(self) -> None:
+        self.sdk.clear_user_session_for_relogin()
+        self.sdk._d_ticket = ""
+        self.sdk._cloud_token = ""
+        self.sdk._oidc_device_secret = ""
+        self.sdk._ts_sign = ""
+        if hasattr(self.sdk.client, "delete_cookies"):
+            self.sdk.client.delete_cookies(["d_ticket"])
+        self.sdk.cookie_jar.delete_cookie("d_ticket")
+
+    def prepare_get_qrcode(
+        self,
+        *,
+        service: str = QR_DEFAULT_SERVICE,
+        scene: str = QR_DEFAULT_SCENE,
+        host: str | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        if service != QR_DEFAULT_SERVICE:
+            service = validate_tiktok_https_base_url(service, allow_loopback=False)
         return self.sdk.prepare_catalog_request(
-            "passport_mobile_check_qrconnect",
-            params={"token": token},
+            "passport_mobile_get_qrcode",
+            params={"service": service, "scene": str(scene)},
             host=host,
             ts=ts,
+        )
+
+    def prepare_check_qrconnect(
+        self,
+        token: str,
+        *,
+        device_redirect_info: str = "",
+        service: str = QR_DEFAULT_SERVICE,
+        scene: str = QR_DEFAULT_SCENE,
+        host: str | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        if service != QR_DEFAULT_SERVICE:
+            service = validate_tiktok_https_base_url(service, allow_loopback=False)
+        params: dict[str, Any] = {
+            "token": token,
+            "service": service,
+            "scene": str(scene),
+        }
+        if device_redirect_info:
+            params["device_redirect_info"] = device_redirect_info
+        return self.sdk.prepare_catalog_request(
+            "passport_mobile_check_qrconnect",
+            params=params,
+            host=host,
+            ts=ts,
+        )
+
+    def _qr_error_result(
+        self,
+        *,
+        step_completed: str,
+        qr_status: str,
+        error_code: int = 0,
+        error_message: str = "",
+        challenge: Any = None,
+        account_banned: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "success": False,
+            "step_completed": step_completed,
+            "qr_status": qr_status,
+            "account_id": "",
+            "username": "",
+            "sec_user_id": "",
+            "session_id": "",
+            "x_tt_token": "",
+            "cloud_token": "",
+            "d_ticket": "",
+            "oidc_device_secret": "",
+            "session_origin": "",
+            "mobile_cookie_header": "",
+            "store_idc": self.sdk._store_idc,
+            "store_country": self.sdk._store_country,
+            "is_mobile_ready": False,
+            "persisted_in_store": False,
+            "account_banned": account_banned,
+            "challenge": challenge.to_dict() if challenge is not None and hasattr(challenge, "to_dict") else None,
+            "error_code": int(error_code or 0),
+            "error_message": redact_lease_tokens(error_message),
+        }
+
+    def execute_get_qrcode(
+        self,
+        *,
+        service: str = QR_DEFAULT_SERVICE,
+        scene: str = QR_DEFAULT_SCENE,
+        host: str | None = None,
+    ) -> dict[str, Any]:
+        self._clear_qr_relogin_session()
+        req = self.prepare_get_qrcode(service=service, scene=scene, host=host)
+        resp = self.sdk.client.execute(req)
+        self.sdk._harvest_response_security_keys(resp)
+        chall = self.sdk.passport_suite.turing.inspect_response(resp)
+        if chall.is_challenge:
+            return {
+                "success": False,
+                "step_completed": "challenge_required",
+                "qr_status": "error",
+                "qrcode_b64": "",
+                "qrcode_index_url": "",
+                "token": "",
+                "device_redirect_info": "",
+                "expire_time": 0,
+                "ttl_sec": 0,
+                "app_name": "",
+                "web_name": "",
+                "challenge": chall.to_dict(),
+                "error_code": self._safe_int(chall.error_code),
+                "error_message": redact_lease_tokens(chall.message),
+            }
+        raw = resp.json_data if isinstance(resp.json_data, dict) else {}
+        inner = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+        msg = str(raw.get("message") or "").strip().lower()
+        err_code = self._safe_int(inner.get("error_code") or raw.get("error_code"))
+        qrcode_b64 = str(inner.get("qrcode") or "").strip()
+        qr_token = str(inner.get("token") or "").strip()
+        ok = resp.status_code == 200 and err_code == 0 and msg != "error" and bool(qrcode_b64) and bool(qr_token)
+        if not ok:
+            raw_err = str(inner.get("description") or raw.get("description") or raw.get("message") or resp.error or f"Empty response body (HTTP {resp.status_code})")
+            return {
+                "success": False,
+                "step_completed": "qr_get_failed",
+                "qr_status": "error",
+                "qrcode_b64": "",
+                "qrcode_index_url": "",
+                "token": "",
+                "device_redirect_info": "",
+                "expire_time": 0,
+                "ttl_sec": 0,
+                "app_name": "",
+                "web_name": "",
+                "challenge": None,
+                "error_code": err_code or (resp.status_code if resp.status_code != 200 else 0),
+                "error_message": redact_lease_tokens(raw_err),
+            }
+        expire_time = self._safe_int(inner.get("expire_time"))
+        now_s = int(time.time())
+        ttl_sec = max(0, expire_time - now_s) if expire_time > 0 else 420
+        return {
+            "success": True,
+            "step_completed": "qr_ready",
+            "qr_status": "new",
+            "qrcode_b64": qrcode_b64,
+            "qrcode_index_url": str(inner.get("qrcode_index_url") or "").strip(),
+            "token": qr_token,
+            "device_redirect_info": str(inner.get("device_redirect_info") or "").strip(),
+            "expire_time": expire_time,
+            "ttl_sec": ttl_sec,
+            "app_name": str(inner.get("app_name") or "").strip(),
+            "web_name": str(inner.get("web_name") or "").strip(),
+            "challenge": None,
+            "error_code": 0,
+            "error_message": "",
+        }
+
+    def _safe_qr_redirect_url(self, raw_url: str) -> str:
+        text = str(raw_url or "").strip()
+        if not text or "\\" in text or any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+            return ""
+        try:
+            from urllib.parse import urlparse
+
+            parsed = urlparse(text)
+            origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+            if not origin:
+                return ""
+            validate_tiktok_https_base_url(origin, allow_loopback=False)
+            return text
+        except ValueError:
+            return ""
+
+    def _sync_qr_confirmed_session(
+        self,
+        resp: Any,
+        inner: dict[str, Any],
+        user_data: dict[str, Any],
+        *,
+        winning_host: str,
+        enable_cloud_token: bool,
+    ) -> dict[str, Any]:
+        from .cookie_bridge import (
+            _has_server_issued_d_ticket,
+            _parse_passport_app_id,
+            _purge_web_only_cookies_from_sdk,
+            detect_banned_account_payload,
+        )
+        from .transport_pipeline import strip_web_only_cookies
+
+        self._clear_qr_relogin_session()
+        harvested = self.sdk._harvest_response_security_keys(resp)
+        raw = resp.json_data if isinstance(resp.json_data, dict) else {}
+        payload_src = user_data if user_data else inner
+        err_code = self._safe_int(payload_src.get("error_code") or inner.get("error_code") or raw.get("error_code"))
+        err_desc = str(payload_src.get("description") or inner.get("description") or raw.get("description") or "")
+        is_banned, ban_code, ban_msg = detect_banned_account_payload(
+            payload_src or raw,
+            error_code=err_code,
+            error_message=err_desc,
+        )
+        if is_banned:
+            return self._qr_error_result(
+                step_completed="account_banned",
+                qr_status="error",
+                error_code=ban_code or 1024,
+                error_message=ban_msg,
+                account_banned=True,
+            )
+
+        if not user_data and inner.get("redirect_url"):
+            _ = self._safe_qr_redirect_url(str(inner.get("redirect_url") or ""))
+
+        resp_sess_key = str(payload_src.get("session_key") or "").strip()
+        sess_id = str(
+            resp_sess_key
+            or self.sdk.cookie_jar.export_dict().get("sessionid")
+            or self.sdk.client.export_cookies().get("sessionid")
+            or ""
+        ).strip()
+        uid = str(payload_src.get("user_id_str") or payload_src.get("user_id") or "").strip()
+        sec_uid = str(payload_src.get("sec_user_id") or harvested.get("x_tt_store_sec_uid") or "").strip()
+        uname = str(
+            payload_src.get("username")
+            or payload_src.get("unique_id")
+            or payload_src.get("screen_name")
+            or ""
+        ).strip()
+        if uid and sec_uid:
+            self.sdk.bind_sec_uid(uid, sec_uid)
+        if resp_sess_key:
+            session_fill = {"sessionid": resp_sess_key, "sessionid_ss": resp_sess_key, "sid_tt": resp_sess_key}
+            for ck, cv in session_fill.items():
+                self.sdk.cookie_jar.set_cookie(ck, cv)
+            self.sdk.client.import_cookies(session_fill)
+        elif sess_id:
+            jar_snapshot = {**self.sdk.cookie_jar.export_dict(), **self.sdk.client.export_cookies()}
+            session_fill = {
+                ck: sess_id
+                for ck in ("sessionid", "sessionid_ss", "sid_tt")
+                if not str(jar_snapshot.get(ck) or "").strip()
+            }
+            if session_fill:
+                for ck, cv in session_fill.items():
+                    self.sdk.cookie_jar.set_cookie(ck, cv)
+                self.sdk.client.import_cookies(session_fill)
+        for key, attr in (
+            ("d_ticket", "_d_ticket"),
+            ("cloud_token", "_cloud_token"),
+            ("oidc_device_secret", "_oidc_device_secret"),
+        ):
+            val = str(payload_src.get(key) or inner.get(key) or "").strip()
+            if val:
+                setattr(self.sdk, attr, val)
+
+        _purge_web_only_cookies_from_sdk(self.sdk)
+        self.sdk.cookie_jar.set_cookie("tt_ticket_guard_has_set_public_key", "1")
+        self.sdk.client.import_cookies({"tt_ticket_guard_has_set_public_key": "1"})
+
+        app_id = _parse_passport_app_id(payload_src.get("app_id") or inner.get("app_id"))
+        server_dt = _has_server_issued_d_ticket(resp.headers)
+        session_origin = "mobile_native" if (app_id == 1233 or (server_dt and app_id != 1459)) else "web_elevated"
+
+        if sess_id and not self.sdk._x_tt_token:
+            try:
+                beat_req = self.sdk.prepare_catalog_request("passport_token_beat_v2", host=winning_host)
+                beat_resp = self.sdk.client.execute(beat_req)
+                self.sdk._harvest_response_security_keys(beat_resp)
+                _purge_web_only_cookies_from_sdk(self.sdk)
+            except Exception as beat_exc:
+                logging.getLogger(__name__).debug("QR token beat skipped: %s", redact_lease_tokens(str(beat_exc)))
+
+        if enable_cloud_token and sess_id and not self.sdk._cloud_token:
+            try:
+                self.try_enable_cloud_token_if_safe(host=winning_host)
+                _purge_web_only_cookies_from_sdk(self.sdk)
+            except Exception as ct_exc:
+                logging.getLogger(__name__).debug("QR cloud_token enable skipped: %s", redact_lease_tokens(str(ct_exc)))
+
+        if not sess_id and not self.sdk._x_tt_token:
+            return self._qr_error_result(
+                step_completed="qr_confirmed_without_session",
+                qr_status="error",
+                error_code=err_code,
+                error_message="qr_confirmed_without_session",
+            )
+
+        clean_cookies = strip_web_only_cookies({**self.sdk.cookie_jar.export_dict(), **self.sdk.client.export_cookies()})
+        clean_cookies["tt_ticket_guard_has_set_public_key"] = "1"
+        persisted = False
+        if (sess_id or self.sdk._x_tt_token) and self.sdk.store is not None and self.sdk.device_id:
+            self.sdk.store.update_security_keys(
+                self.sdk.device_id,
+                x_tt_token=self.sdk._x_tt_token,
+                d_ticket=self.sdk._d_ticket,
+                cloud_token=self.sdk._cloud_token,
+                oidc_device_secret=self.sdk._oidc_device_secret,
+                sec_device_token=self.sdk._sec_device_token or None,
+                ts_sign=self.sdk._ts_sign,
+                session_key=sess_id,
+                session_origin=session_origin,
+                store_idc=self.sdk._store_idc or None,
+                store_country=self.sdk._store_country or None,
+                cookies=clean_cookies,
+                clear_session_tokens=True,
+            )
+            persisted = True
+        cookie_header = "; ".join(
+            f"{k}={v}"
+            for k, v in clean_cookies.items()
+            if k and v and "\r" not in str(v) and "\n" not in str(v) and ";" not in str(v)
+        )
+        return {
+            "success": True,
+            "step_completed": "qr_confirmed",
+            "qr_status": "confirmed",
+            "account_id": uid,
+            "username": uname,
+            "sec_user_id": sec_uid,
+            "session_id": sess_id,
+            "x_tt_token": self.sdk._x_tt_token,
+            "cloud_token": self.sdk._cloud_token,
+            "d_ticket": self.sdk._d_ticket,
+            "oidc_device_secret": self.sdk._oidc_device_secret,
+            "session_origin": session_origin,
+            "mobile_cookie_header": cookie_header,
+            "store_idc": self.sdk._store_idc,
+            "store_country": self.sdk._store_country,
+            "is_mobile_ready": True,
+            "persisted_in_store": persisted,
+            "account_banned": False,
+            "challenge": None,
+            "error_code": 0,
+            "error_message": "",
+        }
+
+    def poll_check_qrconnect_clusters(
+        self,
+        token: str,
+        *,
+        device_redirect_info: str = "",
+        service: str = QR_DEFAULT_SERVICE,
+        scene: str = QR_DEFAULT_SCENE,
+        clusters: tuple[str, ...] | None = None,
+        enable_cloud_token: bool = False,
+    ) -> dict[str, Any]:
+        clean_tok = str(token or "").strip()
+        if not clean_tok:
+            return self._qr_error_result(
+                step_completed="qr_missing_token",
+                qr_status="error",
+                error_message="qr_missing_token",
+            )
+        self._clear_qr_relogin_session()
+        priority = {"scanned": 3, "loading": 2, "new": 1, "empty": 0, "error": 0}
+        best_status = "empty"
+        best_err_code = 0
+        best_err_msg = ""
+        best_challenge = None
+        prev_timeout = getattr(self.sdk.client, "timeout", 15.0)
+        try:
+            self.sdk.client.timeout = min(float(prev_timeout), 6.0)
+            for cluster_host in clusters or QR_POLL_CLUSTERS:
+                req = self.prepare_check_qrconnect(
+                    clean_tok,
+                    device_redirect_info=device_redirect_info,
+                    service=service,
+                    scene=scene,
+                    host=cluster_host,
+                )
+                try:
+                    resp = self.sdk.client.execute(req)
+                except Exception as exc:
+                    if not best_err_msg:
+                        best_err_msg = redact_lease_tokens(str(exc))
+                    continue
+                chall = self.sdk.passport_suite.turing.inspect_response(resp)
+                if chall.is_challenge:
+                    best_challenge = chall
+                    best_err_code = self._safe_int(chall.error_code)
+                    best_err_msg = chall.message
+                    continue
+                raw = resp.json_data if isinstance(resp.json_data, dict) else {}
+                inner = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+                status = str(inner.get("status") or "").strip().lower()
+                if status == "confirmed":
+                    user_data = inner.get("user_data") if isinstance(inner.get("user_data"), dict) else {}
+                    return self._sync_qr_confirmed_session(
+                        resp,
+                        inner,
+                        user_data,
+                        winning_host=cluster_host,
+                        enable_cloud_token=enable_cloud_token,
+                    )
+                if status in ("expired", "refused"):
+                    return self._qr_error_result(
+                        step_completed=f"qr_{status}",
+                        qr_status=status,
+                        error_code=self._safe_int(inner.get("error_code")),
+                        error_message=f"qr_{status}",
+                    )
+                if status in priority and priority[status] >= priority.get(best_status, -1):
+                    best_status = status
+                elif not status:
+                    err_c = self._safe_int(inner.get("error_code") or raw.get("error_code"))
+                    if err_c and not best_err_code:
+                        best_err_code = err_c
+                        best_err_msg = str(inner.get("description") or raw.get("description") or raw.get("message") or resp.error or "")
+        finally:
+            self.sdk.client.timeout = prev_timeout
+        if best_challenge is not None:
+            return self._qr_error_result(
+                step_completed="challenge_required",
+                qr_status="error",
+                error_code=best_err_code,
+                error_message=best_err_msg,
+                challenge=best_challenge,
+            )
+        if best_status in ("scanned", "loading", "new"):
+            return self._qr_error_result(
+                step_completed=f"qr_{best_status}",
+                qr_status=best_status,
+                error_code=0,
+                error_message="",
+            )
+        return self._qr_error_result(
+            step_completed="qr_poll_failed",
+            qr_status="error",
+            error_code=best_err_code,
+            error_message=best_err_msg or "qr_poll_empty",
         )
 
     def prepare_scan_qrcode(self, token: str, *, host: str | None = None, ts: int | None = None) -> dict[str, Any]:

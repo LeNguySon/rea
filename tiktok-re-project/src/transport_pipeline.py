@@ -2204,9 +2204,9 @@ class PrimpBoringSSLTransport(TikTokTransportAdapter):
 
     def _session_for_timeout(self, timeout: float) -> Any:
         req_t = float(timeout or self.timeout)
-        if req_t <= self.timeout:
+        if self.timeout - 1.0 <= req_t <= self.timeout:
             return self.session
-        bucket = max(30, int((req_t + 14.9) // 15) * 15)
+        bucket = max(1, int(req_t + 0.99)) if req_t < self.timeout else max(30, int((req_t + 14.9) // 15) * 15)
         with self._lock:
             cached = self._timeout_sessions.get(bucket)
             if cached is not None:
