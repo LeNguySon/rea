@@ -805,12 +805,29 @@ public class WorkerIsolationProbe {
             )
             if comp.returncode != 0:
                 self.fail(f"javac failed:\n{comp.stderr}\n{comp.stdout}")
+            iso_tmp = Path(td) / "iso_tmp"
+            iso_tmp.mkdir()
+            env = {
+                **os.environ,
+                "TMPDIR": str(iso_tmp),
+                "TMP": str(iso_tmp),
+                "TEMP": str(iso_tmp),
+            }
             proc = subprocess.run(
-                ["java", f"-XX:ErrorFile={td}/hs_err.log", "-cp", f"{td};{jar_path}", "SdiProbe"],
+                [
+                    "java",
+                    f"-XX:ErrorFile={td}/hs_err.log",
+                    f"-Djava.io.tmpdir={iso_tmp}",
+                    f"-Djna.tmpdir={iso_tmp}",
+                    "-cp",
+                    f"{td};{jar_path}",
+                    "SdiProbe",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=30,
                 cwd=td,
+                env=env,
             )
             self.assertEqual(proc.returncode, 0, msg=f"java failed:\n{proc.stderr}\n{proc.stdout}")
             step_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("STEP1=")]
@@ -826,6 +843,12 @@ public class WorkerIsolationProbe {
             self.assertGreater(len(base64.b64decode(req["body_b64"])), 0)
             self.assertIn("CLEAN_AFTER_CLOSE=true", proc.stdout)
             self.assertEqual(list(Path(td).glob("hs_err*")), [])
+            leftovers = [
+                p.name
+                for p in iso_tmp.iterdir()
+                if p.name.startswith(("sdi-hs-", "jna", "nativelib-loader", "hs_err"))
+            ]
+            self.assertEqual(leftovers, [], msg=f"Temp files leaked after close: {leftovers}")
 
     def test_resolve_regional_host_routes_useast2_log_idc_to_log16_useast2a(self) -> None:
         from src.api_catalog import HOST_LOG_USEAST2A, resolve_regional_host

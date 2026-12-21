@@ -256,19 +256,29 @@ public final class SdiHandshakeManager implements AutoCloseable {
     }
 
     private static void deleteTreeQuietly(Path root) {
-        if (root == null) {
+        if (root == null || !Files.exists(root)) {
             return;
         }
-        try {
-            Files.walk(root, new FileVisitOption[0])
-                    .sorted(Comparator.reverseOrder())
-                    .forEach(p -> {
-                        try {
-                            Files.deleteIfExists(p);
-                        } catch (Exception ignored) {
-                        }
-                    });
-        } catch (Exception ignored) {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try (var walk = Files.walk(root, new FileVisitOption[0])) {
+                walk.sorted(Comparator.reverseOrder())
+                        .forEach(p -> {
+                            try {
+                                Files.deleteIfExists(p);
+                            } catch (Exception ignored) {
+                            }
+                        });
+            } catch (Exception ignored) {
+            }
+            if (!Files.exists(root)) {
+                return;
+            }
+            try {
+                Thread.sleep(25L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return;
+            }
         }
     }
 
@@ -333,19 +343,26 @@ public final class SdiHandshakeManager implements AutoCloseable {
         void startWorker() {
             try {
                 workDir = Files.createTempDirectory("sdi-hs-");
+                String workTmp = workDir.toString();
                 String javaExe = ProcessHandle.current().info().command().orElse("java");
                 String cp = System.getProperty("java.class.path", "app.jar");
                 ProcessBuilder pb = new ProcessBuilder(
                         javaExe,
                         "-Xmx256m",
                         "-XX:-CreateCoredumpOnCrash",
+                        "-Djava.io.tmpdir=" + workTmp,
+                        "-Djna.tmpdir=" + workTmp,
                         "-cp",
                         cp,
                         SdiHandshakeManager.class.getName(),
                         "--worker"
                 );
                 pb.redirectErrorStream(true);
-                pb.environment().remove("METASEC_INTERNAL_SECRET");
+                Map<String, String> env = pb.environment();
+                env.remove("METASEC_INTERNAL_SECRET");
+                env.put("TMPDIR", workTmp);
+                env.put("TMP", workTmp);
+                env.put("TEMP", workTmp);
                 process = pb.start();
                 childStdin = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
                 Map<String, Object> initMsg = new LinkedHashMap<>();
@@ -592,6 +609,13 @@ public final class SdiHandshakeManager implements AutoCloseable {
                         };
                     }
                 };
+                String osName = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+                String requestedBackend = System.getProperty("metasec.sdi.backend", "").trim().toLowerCase(java.util.Locale.ROOT);
+                boolean useUnicorn2 = "unicorn2".equals(requestedBackend)
+                        || (requestedBackend.isEmpty() && !osName.contains("win"));
+                if (useUnicorn2) {
+                    MetaSecEngine.tryAddBackendFactory(builder, "com.github.unidbg.arm.backend.Unicorn2Factory");
+                }
                 builder.setProcessName(profile.packageName);
                 AndroidEmulator emu = builder.build();
                 Memory memory = emu.getMemory();
@@ -666,6 +690,7 @@ public final class SdiHandshakeManager implements AutoCloseable {
                         .install(new SystemServicesJniTemplate())
                         .install(new MetaSecBridgeJniTemplate());
                 vm.setJni(router);
+                new NativeMemoryGuard(emu, vm);
                 new AndroidModule(emu, vm).register(memory);
                 new MediaNdkModule(emu, vm).register(memory);
                 new JniGraphics(emu, vm).register(memory);
@@ -702,7 +727,15 @@ public final class SdiHandshakeManager implements AutoCloseable {
             } catch (HandshakeAbortedException ignored) {
                 emitDone();
             } catch (Throwable err) {
-                emitError(err.getClass().getSimpleName() + ": " + err.getMessage());
+                Throwable root = err;
+                while (root.getCause() != null && root.getCause() != root) {
+                    root = root.getCause();
+                }
+                String detail = err.getClass().getSimpleName() + ": " + err.getMessage();
+                if (root != err) {
+                    detail += " (cause: " + root.getClass().getSimpleName() + ": " + root.getMessage() + ")";
+                }
+                emitError(detail);
             } finally {
                 deleteTreeQuietly(workDir);
                 System.out.flush();

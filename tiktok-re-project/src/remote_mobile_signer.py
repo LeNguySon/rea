@@ -701,7 +701,7 @@ class RemoteMobileSignerClient:
         last_exc: Exception | None = None
         for base_url in endpoints:
             try:
-                res = self._post_one(base_url, "/v1/mobile/sdi-handshake/start", payload, lease, timeout)
+                res = self._post_one(base_url, "/sdi-handshake/start", payload, lease, timeout)
                 res_copy = dict(res)
                 res_copy["endpoint_url"] = base_url
                 return res_copy
@@ -729,7 +729,7 @@ class RemoteMobileSignerClient:
             "body_b64": str(body_b64 or ""),
         }
         lease = self._read_lease_token()
-        res = self._post_one(endpoints[0], "/v1/mobile/sdi-handshake/continue", payload, lease, timeout)
+        res = self._post_one(endpoints[0], "/sdi-handshake/continue", payload, lease, timeout)
         res_copy = dict(res)
         res_copy["endpoint_url"] = endpoints[0]
         return res_copy

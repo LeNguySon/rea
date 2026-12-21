@@ -1198,7 +1198,6 @@ class RemoteMobileSignerTests(unittest.TestCase):
         from src.protocols import ApiResponse
         from src.sdk import TikTokSDK
 
-        cloud_root = self.base_url.rsplit("/v1/mobile", 1)[0]
         prof = generate_realistic_device(region="US", seed="cloud-sdi-test")
         reg = DeviceRegistrationResult(
             device_id="71234567892",
@@ -1226,7 +1225,7 @@ class RemoteMobileSignerTests(unittest.TestCase):
                 patch.dict(
                     os.environ,
                     {
-                        "TIKTOK_CLOUD_SIGN_URL": cloud_root,
+                        "TIKTOK_CLOUD_SIGN_URL": self.base_url,
                         "TIKTOK_CLOUD_ALLOW_HTTP": "1",
                         "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.test.lease",
                         "TIKTOK_REMOTE_SIGN_ONLY": "1",
