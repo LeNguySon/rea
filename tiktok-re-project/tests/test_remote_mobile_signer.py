@@ -209,6 +209,42 @@ class _MockCloudHandler(BaseHTTPRequestHandler):
                     "data": {"ok": True, "authorization": f"CLOUD-{kind}", "headers": {}},
                     "request_id": "req-6",
                 }
+        elif self.path == "/v1/mobile/sdi-handshake/start":
+            payload = {
+                "success": True,
+                "data": {
+                    "ok": True,
+                    "handshake_token": "v1.0.hs_cloud_01.sig",
+                    "done": False,
+                    "step": "/ms/get_seed",
+                    "request": {
+                        "method": "POST",
+                        "url": "https://mssdk-va.tiktokv.com/ms/get_seed?aid=1233",
+                        "path": "/ms/get_seed",
+                        "request_tag": "t=0;n=1",
+                        "body_b64": base64.b64encode(b"\x01\x02\x03").decode("ascii"),
+                    },
+                    "sec_device_token": "",
+                    "ri_report_sent": False,
+                    "steps_completed": 1,
+                },
+                "request_id": "req-sdi-start",
+            }
+        elif self.path == "/v1/mobile/sdi-handshake/continue":
+            payload = {
+                "success": True,
+                "data": {
+                    "ok": True,
+                    "handshake_token": str(body.get("handshake_token") or ""),
+                    "done": True,
+                    "step": "done",
+                    "request": None,
+                    "sec_device_token": "1_CLOUD_SDI_TOK_OK",
+                    "ri_report_sent": True,
+                    "steps_completed": 2,
+                },
+                "request_id": "req-sdi-cont",
+            }
         else:
             self.send_response(404)
             self.end_headers()
@@ -1153,6 +1189,119 @@ class RemoteMobileSignerTests(unittest.TestCase):
             last_env = _MockCloudHandler.seen_bodies[-1]
             self.assertEqual(last_env["mode"], "fast")
             self.assertNotIn("device_guard", last_env)
+
+    def test_sdi_handshake_routes_through_cloud_and_cloud_thin_override_forwards(self) -> None:
+        import importlib.util
+        import sys
+        from unittest.mock import MagicMock
+        from src.device_register import DeviceRegistrationResult, generate_realistic_device
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        cloud_root = self.base_url.rsplit("/v1/mobile", 1)[0]
+        prof = generate_realistic_device(region="US", seed="cloud-sdi-test")
+        reg = DeviceRegistrationResult(
+            device_id="71234567892",
+            install_id="71234567893",
+            cdid=prof.cdid,
+            openudid=prof.openudid,
+            new_user=False,
+            server_time=1700000000,
+            raw_response={},
+        )
+        sdk = TikTokSDK(profile=prof, registration=reg, use_unidbg=False)
+        try:
+            class _FakeTransport:
+                def send(
+                    self,
+                    method: str,
+                    url: str,
+                    headers: dict[str, str],
+                    body: bytes | None = None,
+                    timeout: float = 15.0,
+                ) -> ApiResponse:
+                    return ApiResponse(status_code=200, url=url, headers={}, body=b"\xaa\xbb")
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "TIKTOK_CLOUD_SIGN_URL": cloud_root,
+                        "TIKTOK_CLOUD_ALLOW_HTTP": "1",
+                        "TIKTOK_CLOUD_LEASE_TOKEN": "TUPCL1.test.lease",
+                        "TIKTOK_REMOTE_SIGN_ONLY": "1",
+                    },
+                    clear=False,
+                ),
+                patch.object(sdk.client, "transport", _FakeTransport()),
+            ):
+                tok = sdk.fetch_sec_device_token(force=True)
+            self.assertEqual(tok, "1_CLOUD_SDI_TOK_OK")
+            self.assertEqual(
+                _MockCloudHandler.seen_paths,
+                ["/v1/mobile/sdi-handshake/start", "/v1/mobile/sdi-handshake/continue"],
+            )
+            self.assertEqual(
+                _MockCloudHandler.seen_bodies[1]["handshake_token"],
+                "v1.0.hs_cloud_01.sig",
+            )
+            self.assertEqual(
+                base64.b64decode(str(_MockCloudHandler.seen_bodies[1]["body_b64"])),
+                b"\xaa\xbb",
+            )
+        finally:
+            if hasattr(sdk.client, "close"):
+                sdk.client.close()
+
+        repo_root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "src._test_signer_cloud_sdi",
+            str(repo_root / "cloud_thin_overrides" / "signer_cloud.py"),
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["src._test_signer_cloud_sdi"] = mod
+        try:
+            spec.loader.exec_module(mod)
+            fake_rms = MagicMock()
+            fake_rms.sdi_handshake_start.return_value = {"ok": True, "handshake_token": "tok1", "endpoint_url": "http://c"}
+            fake_rms.sdi_handshake_continue.return_value = {"ok": True, "done": True, "sec_device_token": "s1"}
+            with (
+                patch.object(mod, "is_cloud_mobile_signing_enabled", return_value=True),
+                patch.object(mod, "REMOTE_MOBILE_SIGNER", fake_rms),
+            ):
+                s_res = mod.sdi_handshake_start(
+                    device_id="7412",
+                    iid="9988",
+                    device_profile={"deviceId": "7412"},
+                    include_ri_report=False,
+                    timeout=9.0,
+                )
+                c_res = mod.sdi_handshake_continue(
+                    handshake_token="tok1",
+                    status_code=200,
+                    body_b64="AQID",
+                    endpoint_url="http://c",
+                    timeout=9.0,
+                )
+            self.assertEqual(s_res["handshake_token"], "tok1")
+            self.assertEqual(c_res["sec_device_token"], "s1")
+            fake_rms.sdi_handshake_start.assert_called_once_with(
+                device_id="7412",
+                iid="9988",
+                device_profile={"deviceId": "7412"},
+                include_ri_report=False,
+                timeout=9.0,
+            )
+            fake_rms.sdi_handshake_continue.assert_called_once_with(
+                handshake_token="tok1",
+                status_code=200,
+                body_b64="AQID",
+                endpoint_url="http://c",
+                timeout=9.0,
+            )
+        finally:
+            sys.modules.pop("src._test_signer_cloud_sdi", None)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@ package com.ide.tiktok.metasec.jni;
 import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.StringObject;
 import com.github.unidbg.linux.android.dvm.VM;
+import com.github.unidbg.linux.android.dvm.array.ArrayObject;
+import com.github.unidbg.linux.android.dvm.array.ByteArray;
 import com.github.unidbg.linux.android.dvm.wrapper.DvmBoolean;
 
 /**
@@ -54,14 +56,47 @@ public final class MetaSecBridgeJniTemplate implements JniMockTemplate {
                     if (opcode == 0x1000033) {
                         return JniDispatchResult.handled(null);
                     }
+                    if (opcode == 0x1000001b) {
+                        return JniDispatchResult.handled(vm.resolveClass("java/util/ArrayList").newObject(java.util.List.of()));
+                    }
+                    if (opcode == 0x30001) {
+                        JniMockContext.HttpRelayCallback relay = ctx.httpRelayCallback();
+                        if (relay == null) {
+                            return JniDispatchResult.handled(null);
+                        }
+                        String url = str == null ? "" : str.getValue();
+                        byte[] body = new byte[0];
+                        String reqTag = "";
+                        if (obj instanceof ArrayObject arr) {
+                            DvmObject<?>[] els = (DvmObject<?>[]) arr.getValue();
+                            if (els != null && els.length >= 1 && els[0] instanceof ByteArray ba) {
+                                body = ba.getValue() == null ? new byte[0] : ba.getValue();
+                            }
+                            if (els != null && els.length >= 2 && els[1] instanceof StringObject so) {
+                                reqTag = so.getValue() == null ? "" : so.getValue();
+                            }
+                        }
+                        JniMockContext.HttpRelayResponse resp = relay.post(url, body, reqTag);
+                        int code = resp == null ? 500 : resp.statusCode();
+                        byte[] respBytes = (resp == null || resp.body() == null) ? new byte[0] : resp.body();
+                        return JniDispatchResult.handled(new ArrayObject(
+                                new StringObject((VM) vm, String.valueOf(code)),
+                                new ByteArray((VM) vm, respBytes)));
+                    }
                     if (opcode == CB_GET_VERSION) {
                         return JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().appVersion));
+                    }
+                    if (opcode == 0x1000010) {
+                        return JniDispatchResult.handled(new StringObject((VM) vm, String.valueOf(ctx.profile().versionCode)));
                     }
                     if (opcode == CB_GET_APK_PATH) {
                         return JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().androidBaseApkPath()));
                     }
                     if (opcode == 0x10003) {
-                        return JniDispatchResult.handled(new StringObject((VM) vm, ""));
+                        if (ctx.httpRelayCallback() == null) {
+                            return JniDispatchResult.handled(new StringObject((VM) vm, ""));
+                        }
+                        return JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().androidFilesDir() + "/.msdata"));
                     }
                     if (opcode == 0x1000022) {
                         String key = obj instanceof StringObject ? ((StringObject) obj).getValue() : "";

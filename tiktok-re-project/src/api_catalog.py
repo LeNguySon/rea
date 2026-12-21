@@ -82,6 +82,7 @@ HOST_TNC_AMER_USEAST5: Final[str] = "https://tnc16-normal-useast5.tiktokv.us"
 HOST_MSSDK_APAC_ALISG: Final[str] = "https://mssdk22-normal-alisg.tiktokv.com"
 HOST_MSSDK_EU_NO1A: Final[str] = "https://mssdk16-normal-no1a.tiktokv.eu"
 HOST_MSSDK_AMER_USEAST5: Final[str] = "https://mssdk16-normal-useast5.tiktokv.us"
+HOST_MSSDK_GLOBAL_VA: Final[str] = "https://mssdk22-normal.tiktokv.com"
 
 _APAC_COUNTRIES: Final[frozenset[str]] = frozenset({
     "vn", "sg", "th", "id", "my", "ph", "jp", "kr", "tw", "hk",
@@ -110,6 +111,8 @@ def resolve_regional_host(region: str = "US", store_idc: str = "", host_type: st
     if ht == "log":
         if idc in _EU_IDCS:
             return HOST_LOG_EU_CLOVER_NO1A
+        if idc in _US_EAST2_IDCS:
+            return HOST_LOG_USEAST2A
         if idc in _US_ENCLAVE_IDCS:
             return HOST_US_ENCLAVE5
         if not idc and reg in _EMEA_COUNTRIES:
@@ -150,7 +153,9 @@ def resolve_regional_host(region: str = "US", store_idc: str = "", host_type: st
             return HOST_MSSDK_EU_NO1A
         if idc in _APAC_IDCS or (not idc and reg in _APAC_COUNTRIES):
             return HOST_MSSDK_APAC_ALISG
-        return HOST_MSSDK_AMER_USEAST5
+        if idc in _US_ENCLAVE_IDCS or (not idc and reg in _US_ENCLAVE_REGIONS):
+            return HOST_MSSDK_AMER_USEAST5
+        return HOST_MSSDK_GLOBAL_VA
 
     if idc in _EU_IDCS:
         return HOST_EU_CLOVER_NO1A
@@ -649,6 +654,9 @@ class Endpoints:
     CREATOR_VIOLATION_WEB = "/api/creator/violation/"
     CREATOR_ITEM_LIST_WEB = "/api/creator/item/list"
     TNC_GET_DOMAINS_V5 = "/get_domains/v5/"
+    MSSDK_GET_SEED = "/ms/get_seed"
+    MSSDK_SDI_GET_TOKEN = "/sdi/get_token"
+    MSSDK_COMMON_CONFIG = "/common_config/v1/info"
     MSSDK_RI_REPORT = "/ri/report"
 
 
@@ -657,6 +665,9 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         # --- 1. Device, Settings & AppLog ---
         ApiEndpointSpec("device_register", "device", "POST", Endpoints.DEVICE_REGISTER, "log", _TTDATA_CT, True, False, False, 0, dex_sources=("classes12.dex", "classes20.dex", "classes22.dex"), description="Register new Android device DNA and acquire DID/IID"),
         ApiEndpointSpec("tnc_get_domains_v5", "device", "GET", Endpoints.TNC_GET_DOMAINS_V5, "tnc", None, False, False, False, 0, description="TNC cold-start domain discovery (/get_domains/v5/)"),
+        ApiEndpointSpec("mssdk_get_seed", "device", "POST", Endpoints.MSSDK_GET_SEED, "mssdk", "application/octet-stream", False, False, False, 0, description="MetaSec seed bootstrap (/ms/get_seed, native white-box payload)"),
+        ApiEndpointSpec("mssdk_sdi_get_token", "device", "POST", Endpoints.MSSDK_SDI_GET_TOKEN, "mssdk", "application/octet-stream", False, False, False, 0, description="MetaSec sec_device_token exchange (/sdi/get_token, native white-box payload)"),
+        ApiEndpointSpec("mssdk_common_config", "device", "POST", Endpoints.MSSDK_COMMON_CONFIG, "mssdk", "application/octet-stream", False, False, False, 0, description="MetaSec common config exchange (/common_config/v1/info, native payload)"),
         ApiEndpointSpec("mssdk_ri_report", "device", "POST", Endpoints.MSSDK_RI_REPORT, "mssdk", "application/octet-stream", False, False, False, 0, description="MetaSec device telemetry report (/ri/report, requires authentic native ciphertext)"),
         ApiEndpointSpec("app_alert_check", "device", "GET", Endpoints.APP_ALERT_CHECK, "log", None, False, False, False, 0, dex_sources=("classes12.dex", "classes20.dex"), description="Activate newly registered device and keep-alive heartbeat"),
         ApiEndpointSpec("log_settings", "device", "GET", Endpoints.LOG_SETTINGS, "log", None, False, False, False, 1, dex_sources=("classes6.dex", "classes20.dex"), description="Fetch AppLog & BDTracker collection settings"),

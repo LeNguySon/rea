@@ -1,0 +1,453 @@
+package com.ide.tiktok.metasec.jni;
+
+import com.github.unidbg.linux.android.dvm.DvmClass;
+import com.github.unidbg.linux.android.dvm.DvmObject;
+import com.github.unidbg.linux.android.dvm.StringObject;
+import com.github.unidbg.linux.android.dvm.VM;
+import com.github.unidbg.linux.android.dvm.array.ArrayObject;
+import com.github.unidbg.linux.android.dvm.array.ByteArray;
+import com.github.unidbg.linux.android.dvm.array.FloatArray;
+import com.github.unidbg.linux.android.dvm.array.IntArray;
+import com.github.unidbg.linux.android.dvm.wrapper.DvmBoolean;
+import com.github.unidbg.linux.android.dvm.wrapper.DvmInteger;
+import com.github.unidbg.linux.android.dvm.wrapper.DvmLong;
+import com.ide.tiktok.metasec.DeviceProfileConfig;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.spec.ECGenParameterSpec;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Reusable r0env-style JNI Mock Template for Android System Services:
+ * Settings (Secure/Global/System), TelephonyManager, ConnectivityManager/NetworkInfo,
+ * WifiManager/WifiInfo, BatteryManager, PowerManager, AudioManager, WindowManager, SensorManager.
+ */
+public final class SystemServicesJniTemplate implements JniMockTemplate {
+    private static final String NAME = "SystemServicesJniTemplate";
+    private static volatile KeyPair cachedEcKeyPair;
+
+    private static KeyPair getOrCreateEcKeyPair() {
+        KeyPair kp = cachedEcKeyPair;
+        if (kp != null) {
+            return kp;
+        }
+        synchronized (SystemServicesJniTemplate.class) {
+            if (cachedEcKeyPair == null) {
+                try {
+                    KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+                    kpg.initialize(new ECGenParameterSpec("secp256r1"));
+                    cachedEcKeyPair = kpg.generateKeyPair();
+                } catch (Exception e) {
+                    throw new IllegalStateException("EC key generation failed", e);
+                }
+            }
+            return cachedEcKeyPair;
+        }
+    }
+
+    @Override
+    public String name() {
+        return NAME;
+    }
+
+    @Override
+    public void register(ModularJniRouter r, JniMockContext ctx) {
+        // android.provider.Settings$Secure / Global / System
+        r.onStaticObjectField(NAME, "android/provider/Settings$Secure->ANDROID_ID:Ljava/lang/String;",
+                (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, "android_id")));
+        Map<String, String> settingsFields = Map.ofEntries(
+                Map.entry("android/provider/Settings$System->SCREEN_BRIGHTNESS:Ljava/lang/String;", "screen_brightness"),
+                Map.entry("android/provider/Settings$System->SCREEN_BRIGHTNESS_MODE:Ljava/lang/String;", "screen_brightness_mode"),
+                Map.entry("android/provider/Settings$System->SCREEN_OFF_TIMEOUT:Ljava/lang/String;", "screen_off_timeout"),
+                Map.entry("android/provider/Settings$System->FONT_SCALE:Ljava/lang/String;", "font_scale"),
+                Map.entry("android/provider/Settings$System->ACCELEROMETER_ROTATION:Ljava/lang/String;", "accelerometer_rotation"),
+                Map.entry("android/provider/Settings$System->SOUND_EFFECTS_ENABLED:Ljava/lang/String;", "sound_effects_enabled"),
+                Map.entry("android/provider/Settings$System->HAPTIC_FEEDBACK_ENABLED:Ljava/lang/String;", "haptic_feedback_enabled"),
+                Map.entry("android/provider/Settings$System->TIME_12_24:Ljava/lang/String;", "time_12_24"),
+                Map.entry("android/provider/Settings$System->USER_ROTATION:Ljava/lang/String;", "user_rotation"),
+                Map.entry("android/provider/Settings$System->TEXT_SHOW_PASSWORD:Ljava/lang/String;", "show_password"),
+                Map.entry("android/provider/Settings$Global->ADB_ENABLED:Ljava/lang/String;", "adb_enabled"),
+                Map.entry("android/provider/Settings$Global->DEVELOPMENT_SETTINGS_ENABLED:Ljava/lang/String;", "development_settings_enabled"),
+                Map.entry("android/provider/Settings$Global->AIRPLANE_MODE_ON:Ljava/lang/String;", "airplane_mode_on"),
+                Map.entry("android/provider/Settings$Global->BOOT_COUNT:Ljava/lang/String;", "boot_count"),
+                Map.entry("android/provider/Settings$Global->DEVICE_NAME:Ljava/lang/String;", "device_name"),
+                Map.entry("android/provider/Settings$Global->DEVICE_PROVISIONED:Ljava/lang/String;", "device_provisioned"),
+                Map.entry("android/provider/Settings$Global->HTTP_PROXY:Ljava/lang/String;", "http_proxy"),
+                Map.entry("android/provider/Settings$Global->MOBILE_DATA:Ljava/lang/String;", "mobile_data"),
+                Map.entry("android/provider/Settings$Global->DATA_ROAMING:Ljava/lang/String;", "data_roaming"),
+                Map.entry("android/provider/Settings$Global->WAIT_FOR_DEBUGGER:Ljava/lang/String;", "wait_for_debugger"),
+                Map.entry("android/provider/Settings$Global->AUTO_TIME:Ljava/lang/String;", "auto_time"),
+                Map.entry("android/provider/Settings$Global->AUTO_TIME_ZONE:Ljava/lang/String;", "auto_time_zone"),
+                Map.entry("android/provider/Settings$Global->WIFI_ON:Ljava/lang/String;", "wifi_on"),
+                Map.entry("android/provider/Settings$Global->BLUETOOTH_ON:Ljava/lang/String;", "bluetooth_on"),
+                Map.entry("android/provider/Settings$Global->STAY_ON_WHILE_PLUGGED_IN:Ljava/lang/String;", "stay_on_while_plugged_in"),
+                Map.entry("android/provider/Settings$Secure->ADB_ENABLED:Ljava/lang/String;", "adb_enabled"),
+                Map.entry("android/provider/Settings$Secure->DEVELOPMENT_SETTINGS_ENABLED:Ljava/lang/String;", "development_settings_enabled"),
+                Map.entry("android/provider/Settings$Secure->LOCATION_MODE:Ljava/lang/String;", "location_mode"),
+                Map.entry("android/provider/Settings$Secure->ACCESSIBILITY_ENABLED:Ljava/lang/String;", "accessibility_enabled"),
+                Map.entry("android/provider/Settings$Secure->ENABLED_ACCESSIBILITY_SERVICES:Ljava/lang/String;", "enabled_accessibility_services"),
+                Map.entry("android/provider/Settings$Secure->TOUCH_EXPLORATION_ENABLED:Ljava/lang/String;", "touch_exploration_enabled"),
+                Map.entry("android/provider/Settings$Secure->ALLOW_MOCK_LOCATION:Ljava/lang/String;", "mock_location"),
+                Map.entry("android/provider/Settings$Secure->DEFAULT_INPUT_METHOD:Ljava/lang/String;", "default_input_method"),
+                Map.entry("android/provider/Settings$Secure->ENABLED_INPUT_METHODS:Ljava/lang/String;", "enabled_input_methods"),
+                Map.entry("android/provider/Settings$Secure->INSTALL_NON_MARKET_APPS:Ljava/lang/String;", "install_non_market_apps")
+        );
+        for (Map.Entry<String, String> sf : settingsFields.entrySet()) {
+            r.onStaticObjectField(NAME, sf.getKey(),
+                    (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, sf.getValue())));
+        }
+        r.onStaticIntMethodMatching(NAME, sig -> sig.startsWith("android/provider/Settings$Secure->getInt(")
+                        || sig.startsWith("android/provider/Settings$Global->getInt(")
+                        || sig.startsWith("android/provider/Settings$System->getInt("),
+                (vm, c, s, a) -> {
+                    String kName = a != null && a.getObjectArg(1) instanceof StringObject so ? so.getValue() : "";
+                    int val = switch (kName) {
+                        case "screen_brightness" -> 128;
+                        case "screen_brightness_mode", "auto_time", "auto_time_zone", "wifi_on", "accelerometer_rotation" -> 1;
+                        case "screen_off_timeout" -> 60000;
+                        default -> 0;
+                    };
+                    return JniDispatchResult.handled(val);
+                });
+
+        ModularJniRouter.StaticMethodHandler<DvmObject<?>> settingsGetString = (vm, c, s, a) -> {
+            DeviceProfileConfig p = ctx.profile();
+            DvmObject<?> keyObj = a.getObjectArg(1);
+            String key = keyObj == null ? "" : String.valueOf(keyObj.getValue());
+            if ("android_id".equalsIgnoreCase(key)) {
+                return JniDispatchResult.handled(new StringObject((VM) vm, p.androidId));
+            }
+            if ("adb_enabled".equalsIgnoreCase(key) || "development_settings_enabled".equalsIgnoreCase(key)) {
+                return JniDispatchResult.handled(new StringObject((VM) vm, "0"));
+            }
+            return JniDispatchResult.handled(new StringObject((VM) vm, ""));
+        };
+        r.onStaticObjectMethod(NAME, "android/provider/Settings$Secure->getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;", settingsGetString);
+        r.onStaticObjectMethod(NAME, "android/provider/Settings$System->getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;", settingsGetString);
+        r.onStaticObjectMethod(NAME, "android/provider/Settings$Global->getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;", settingsGetString);
+
+        // Context.getSystemService(String) router covering all major r0env Android services
+        r.onObjectMethodMatching(NAME, sig -> sig.endsWith("->getSystemService(Ljava/lang/String;)Ljava/lang/Object;"), (vm, o, s, a) -> {
+            DeviceProfileConfig p = ctx.profile();
+            DvmObject<?> svcNameObj = a != null ? a.getObjectArg(0) : null;
+            String svc = svcNameObj == null ? "" : String.valueOf(svcNameObj.getValue());
+            String clsName = switch (svc.toLowerCase()) {
+                case "phone" -> "android/telephony/TelephonyManager";
+                case "window" -> "android/view/WindowManager";
+                case "connectivity" -> "android/net/ConnectivityManager";
+                case "wifi" -> "android/net/wifi/WifiManager";
+                case "batterymanager" -> "android/os/BatteryManager";
+                case "power" -> "android/os/PowerManager";
+                case "audio" -> "android/media/AudioManager";
+                case "sensor" -> "android/hardware/SensorManager";
+                case "camera" -> "android/hardware/camera2/CameraManager";
+                default -> "java/lang/Object";
+            };
+            return JniDispatchResult.handled(vm.resolveClass(clsName, new DvmClass[0]).newObject(p));
+        });
+
+        // TelephonyManager
+        r.onIntMethod(NAME, "android/telephony/TelephonyManager->getSimState()I", (vm, o, s, a) -> JniDispatchResult.handled(5));
+        r.onIntMethod(NAME, "android/telephony/TelephonyManager->getPhoneType()I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().phoneType));
+        r.onIntMethod(NAME, "android/telephony/TelephonyManager->getNetworkType()I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().networkType));
+        r.onIntMethod(NAME, "android/telephony/TelephonyManager->getDataNetworkType()I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().networkType));
+        r.onObjectMethod(NAME, "android/telephony/TelephonyManager->getSimOperator()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().simOperator)));
+        r.onObjectMethod(NAME, "android/telephony/TelephonyManager->getNetworkOperator()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().simOperator)));
+        r.onObjectMethod(NAME, "android/telephony/TelephonyManager->getSimOperatorName()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().networkOperatorName)));
+        r.onObjectMethod(NAME, "android/telephony/TelephonyManager->getNetworkOperatorName()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().networkOperatorName)));
+        r.onObjectMethod(NAME, "android/telephony/TelephonyManager->getSimCountryIso()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().simCountryIso)));
+        r.onObjectMethod(NAME, "android/telephony/TelephonyManager->getNetworkCountryIso()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().simCountryIso)));
+        r.onObjectMethod(NAME, "android/telephony/TelephonyManager->getDeviceId()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().imei)));
+        r.onObjectMethod(NAME, "android/telephony/TelephonyManager->getImei()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().imei)));
+
+        // ConnectivityManager & NetworkInfo
+        r.onObjectMethod(NAME, "android/net/ConnectivityManager->getActiveNetworkInfo()Landroid/net/NetworkInfo;",
+                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/net/NetworkInfo", new DvmClass[0]).newObject(ctx.profile())));
+        r.onBooleanMethod(NAME, "android/net/NetworkInfo->isConnected()Z", (vm, o, s, a) -> JniDispatchResult.handled(true));
+        r.onBooleanMethod(NAME, "android/net/NetworkInfo->isAvailable()Z", (vm, o, s, a) -> JniDispatchResult.handled(true));
+        r.onIntMethod(NAME, "android/net/NetworkInfo->getType()I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().isCellularActive() ? 0 : 1));
+        r.onObjectMethod(NAME, "android/net/NetworkInfo->getTypeName()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().isCellularActive() ? "MOBILE" : "WIFI")));
+        registerNetworkCallbacksAndCapabilities(r, ctx);
+
+        // WifiManager & WifiInfo
+        r.onObjectMethod(NAME, "android/net/wifi/WifiManager->getConnectionInfo()Landroid/net/wifi/WifiInfo;",
+                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/net/wifi/WifiInfo", new DvmClass[0]).newObject(ctx.profile())));
+        r.onBooleanMethod(NAME, "android/net/wifi/WifiManager->isWifiEnabled()Z", (vm, o, s, a) -> JniDispatchResult.handled(!ctx.profile().isCellularActive()));
+        r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getSSID()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, "\"Home_5G\"")));
+        r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getBSSID()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, "02:00:00:00:00:00")));
+        r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getMacAddress()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, "02:00:00:00:00:00")));
+        r.onIntMethod(NAME, "android/net/wifi/WifiInfo->getRssi()I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().effectiveWifiRssi()));
+
+        // BatteryManager, PowerManager & AudioManager
+        r.onIntMethod(NAME, "android/os/BatteryManager->getIntProperty(I)I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().effectiveBatteryLevel()));
+        r.onBooleanMethod(NAME, "android/os/PowerManager->isInteractive()Z", (vm, o, s, a) -> JniDispatchResult.handled(true));
+        r.onBooleanMethod(NAME, "android/os/PowerManager->isScreenOn()Z", (vm, o, s, a) -> JniDispatchResult.handled(true));
+        r.onIntMethod(NAME, "android/media/AudioManager->getStreamVolume(I)I", (vm, o, s, a) -> JniDispatchResult.handled(7));
+        r.onIntMethod(NAME, "android/media/AudioManager->getStreamMaxVolume(I)I", (vm, o, s, a) -> JniDispatchResult.handled(15));
+        r.onStaticObjectField(NAME, "android/content/Context->CAMERA_SERVICE:Ljava/lang/String;",
+                (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, "camera")));
+        r.onObjectMethod(NAME, "android/hardware/camera2/CameraManager->getCameraIdList()[Ljava/lang/String;",
+                (vm, o, s, a) -> JniDispatchResult.handled(new ArrayObject(new StringObject((VM) vm, "0"), new StringObject((VM) vm, "1"))));
+        r.onObjectMethod(NAME, "android/hardware/camera2/CameraManager->getCameraCharacteristics(Ljava/lang/String;)Landroid/hardware/camera2/CameraCharacteristics;", (vm, o, s, a) -> {
+            DvmObject<?> idObj = a != null ? a.getObjectArg(0) : null;
+            String camId = idObj == null ? "0" : String.valueOf(idObj.getValue());
+            return JniDispatchResult.handled(vm.resolveClass("android/hardware/camera2/CameraCharacteristics").newObject(camId));
+        });
+        registerExtendedCamera(r);
+        registerMediaDrmAndKeystore(r, ctx);
+    }
+
+    private static void registerNetworkCallbacksAndCapabilities(ModularJniRouter r, JniMockContext ctx) {
+        Map<String, Integer> ncInts = Map.of(
+                "TRANSPORT_CELLULAR", 0,
+                "TRANSPORT_WIFI", 1,
+                "TRANSPORT_VPN", 4,
+                "NET_CAPABILITY_INTERNET", 12,
+                "NET_CAPABILITY_NOT_VPN", 15,
+                "NET_CAPABILITY_VALIDATED", 16
+        );
+        for (Map.Entry<String, Integer> nc : ncInts.entrySet()) {
+            r.onStaticIntField(NAME, "android/net/NetworkCapabilities->" + nc.getKey() + ":I",
+                    (vm, c, s) -> JniDispatchResult.handled(nc.getValue()));
+        }
+        r.onNewObject(NAME, "android/net/NetworkRequest$Builder-><init>()V",
+                (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/net/NetworkRequest$Builder").newObject("nrb")));
+        r.onObjectMethodMatching(NAME, sig -> sig.startsWith("android/net/NetworkRequest$Builder->")
+                        && sig.endsWith(")Landroid/net/NetworkRequest$Builder;"),
+                (vm, o, s, a) -> JniDispatchResult.handled(o));
+        r.onObjectMethod(NAME, "android/net/NetworkRequest$Builder->build()Landroid/net/NetworkRequest;",
+                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/net/NetworkRequest").newObject("nr")));
+        r.onObjectMethod(NAME, "android/net/ConnectivityManager->getActiveNetwork()Landroid/net/Network;",
+                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/net/Network").newObject("net0")));
+        r.onObjectMethod(NAME, "android/net/ConnectivityManager->getAllNetworks()[Landroid/net/Network;",
+                (vm, o, s, a) -> JniDispatchResult.handled(new ArrayObject(vm.resolveClass("android/net/Network").newObject("net0"))));
+        r.onObjectMethod(NAME, "android/net/ConnectivityManager->getNetworkCapabilities(Landroid/net/Network;)Landroid/net/NetworkCapabilities;",
+                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/net/NetworkCapabilities").newObject(ctx.profile())));
+        r.onBooleanMethod(NAME, "android/net/NetworkCapabilities->hasTransport(I)Z", (vm, o, s, a) -> {
+            int tr = a != null ? a.getIntArg(0) : -1;
+            boolean cell = ctx.profile().isCellularActive();
+            return JniDispatchResult.handled((cell && tr == 0) || (!cell && tr == 1));
+        });
+        r.onBooleanMethod(NAME, "android/net/NetworkCapabilities->hasCapability(I)Z", (vm, o, s, a) -> {
+            int cap = a != null ? a.getIntArg(0) : -1;
+            return JniDispatchResult.handled(cap == 12 || cap == 15 || cap == 16);
+        });
+        r.onVoidMethodMatching(NAME, sig -> sig.startsWith("android/net/ConnectivityManager->") && sig.endsWith(")V"),
+                (vm, c, s, a) -> JniDispatchResult.handled(null));
+    }
+
+    private static void registerExtendedCamera(ModularJniRouter r) {
+        for (String camKey : new String[] {
+                "LENS_FACING",
+                "REQUEST_AVAILABLE_CAPABILITIES",
+                "REQUEST_MAX_NUM_OUTPUT_PROC",
+                "INFO_SUPPORTED_HARDWARE_LEVEL",
+                "SENSOR_INFO_SENSITIVITY_RANGE",
+                "SENSOR_INFO_EXPOSURE_TIME_RANGE",
+                "SENSOR_INFO_PHYSICAL_SIZE",
+                "SENSOR_INFO_PIXEL_ARRAY_SIZE",
+                "SENSOR_INFO_ACTIVE_ARRAY_SIZE",
+                "SENSOR_ORIENTATION",
+                "FLASH_INFO_AVAILABLE",
+                "LENS_INFO_AVAILABLE_FOCAL_LENGTHS",
+                "LENS_INFO_AVAILABLE_APERTURES",
+                "CONTROL_AF_AVAILABLE_MODES",
+                "CONTROL_AE_AVAILABLE_MODES",
+                "CONTROL_AWB_AVAILABLE_MODES",
+                "STATISTICS_INFO_MAX_FACE_COUNT",
+                "SCALER_STREAM_CONFIGURATION_MAP",
+                "SCALER_AVAILABLE_MAX_DIGITAL_ZOOM"
+        }) {
+            r.onStaticObjectField(NAME, "android/hardware/camera2/CameraCharacteristics->" + camKey + ":Landroid/hardware/camera2/CameraCharacteristics$Key;",
+                    (vm, c, s) -> JniDispatchResult.handled(vm.resolveClass("android/hardware/camera2/CameraCharacteristics$Key").newObject(camKey)));
+        }
+        r.onObjectMethod(NAME, "android/hardware/camera2/CameraCharacteristics->get(Landroid/hardware/camera2/CameraCharacteristics$Key;)Ljava/lang/Object;", (vm, o, s, a) -> {
+            DvmObject<?> keyObj = a != null ? a.getObjectArg(0) : null;
+            String key = keyObj == null ? "" : String.valueOf(keyObj.getValue());
+            String camId = o != null && o.getValue() != null ? String.valueOf(o.getValue()) : "0";
+            return switch (key) {
+                case "LENS_FACING" -> JniDispatchResult.handled(DvmInteger.valueOf((VM) vm, "1".equals(camId) ? 0 : 1));
+                case "REQUEST_AVAILABLE_CAPABILITIES" -> JniDispatchResult.handled(new IntArray((VM) vm, new int[] { 0 }));
+                case "REQUEST_MAX_NUM_OUTPUT_PROC" -> JniDispatchResult.handled(DvmInteger.valueOf((VM) vm, 3));
+                case "INFO_SUPPORTED_HARDWARE_LEVEL" -> JniDispatchResult.handled(DvmInteger.valueOf((VM) vm, 1));
+                case "FLASH_INFO_AVAILABLE" -> JniDispatchResult.handled(DvmBoolean.valueOf((VM) vm, !"1".equals(camId)));
+                case "SENSOR_ORIENTATION" -> JniDispatchResult.handled(DvmInteger.valueOf((VM) vm, "1".equals(camId) ? 270 : 90));
+                case "SENSOR_INFO_SENSITIVITY_RANGE" -> JniDispatchResult.handled(vm.resolveClass("android/util/Range").newObject(new int[] { 100, 6400 }));
+                case "SENSOR_INFO_EXPOSURE_TIME_RANGE" -> JniDispatchResult.handled(vm.resolveClass("android/util/Range").newObject(new long[] { 100_000L, 1_000_000_000L }));
+                case "SENSOR_INFO_PHYSICAL_SIZE" -> JniDispatchResult.handled(vm.resolveClass("android/util/SizeF").newObject(new float[] { 5.6f, 4.2f }));
+                case "SENSOR_INFO_PIXEL_ARRAY_SIZE" -> JniDispatchResult.handled(vm.resolveClass("android/util/Size").newObject(new int[] { 4000, 3000 }));
+                case "LENS_INFO_AVAILABLE_FOCAL_LENGTHS" -> JniDispatchResult.handled(new FloatArray((VM) vm, new float[] { 4.7f }));
+                case "LENS_INFO_AVAILABLE_APERTURES" -> JniDispatchResult.handled(new FloatArray((VM) vm, new float[] { 1.8f }));
+                case "CONTROL_AF_AVAILABLE_MODES" -> JniDispatchResult.handled(new IntArray((VM) vm, new int[] { 0, 1, 3, 4 }));
+                case "CONTROL_AE_AVAILABLE_MODES" -> JniDispatchResult.handled(new IntArray((VM) vm, new int[] { 0, 1, 2, 3 }));
+                case "CONTROL_AWB_AVAILABLE_MODES" -> JniDispatchResult.handled(new IntArray((VM) vm, new int[] { 0, 1 }));
+                case "STATISTICS_INFO_MAX_FACE_COUNT" -> JniDispatchResult.handled(DvmInteger.valueOf((VM) vm, 10));
+                case "SCALER_STREAM_CONFIGURATION_MAP" -> JniDispatchResult.handled(vm.resolveClass("android/hardware/camera2/params/StreamConfigurationMap").newObject("map"));
+                default -> JniDispatchResult.handled(null);
+            };
+        });
+        Map<String, Integer> camMetaInts = Map.ofEntries(
+                Map.entry("INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED", 0),
+                Map.entry("INFO_SUPPORTED_HARDWARE_LEVEL_FULL", 1),
+                Map.entry("INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY", 2),
+                Map.entry("INFO_SUPPORTED_HARDWARE_LEVEL_3", 3),
+                Map.entry("INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL", 4),
+                Map.entry("LENS_FACING_FRONT", 0),
+                Map.entry("LENS_FACING_BACK", 1),
+                Map.entry("LENS_FACING_EXTERNAL", 2),
+                Map.entry("REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE", 0),
+                Map.entry("REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR", 1),
+                Map.entry("REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING", 2),
+                Map.entry("REQUEST_AVAILABLE_CAPABILITIES_RAW", 3)
+        );
+        for (Map.Entry<String, Integer> ce : camMetaInts.entrySet()) {
+            r.onStaticIntField(NAME, "android/hardware/camera2/CameraMetadata->" + ce.getKey() + ":I",
+                    (vm, c, s) -> JniDispatchResult.handled(ce.getValue()));
+            r.onStaticIntField(NAME, "android/hardware/camera2/CameraCharacteristics->" + ce.getKey() + ":I",
+                    (vm, c, s) -> JniDispatchResult.handled(ce.getValue()));
+        }
+        r.onStaticIntField(NAME, "android/graphics/ImageFormat->JPEG:I", (vm, c, s) -> JniDispatchResult.handled(256));
+        r.onStaticIntField(NAME, "android/graphics/ImageFormat->YUV_420_888:I", (vm, c, s) -> JniDispatchResult.handled(35));
+        r.onObjectMethod(NAME, "android/hardware/camera2/params/StreamConfigurationMap->getOutputSizes(I)[Landroid/util/Size;", (vm, o, s, a) -> {
+            DvmClass szCls = vm.resolveClass("android/util/Size");
+            return JniDispatchResult.handled(new ArrayObject(
+                    szCls.newObject(new int[] { 4000, 3000 }),
+                    szCls.newObject(new int[] { 1920, 1080 }),
+                    szCls.newObject(new int[] { 1280, 720 })));
+        });
+        r.onObjectMethod(NAME, "android/hardware/camera2/params/StreamConfigurationMap->getOutputSizes(Ljava/lang/Class;)[Landroid/util/Size;", (vm, o, s, a) -> {
+            DvmClass szCls = vm.resolveClass("android/util/Size");
+            return JniDispatchResult.handled(new ArrayObject(
+                    szCls.newObject(new int[] { 4000, 3000 }),
+                    szCls.newObject(new int[] { 1920, 1080 })));
+        });
+        r.onObjectMethod(NAME, "android/util/Range->getLower()Ljava/lang/Comparable;", (vm, o, s, a) -> {
+            Object v = o == null ? null : o.getValue();
+            if (v instanceof int[] ia) return JniDispatchResult.handled(DvmInteger.valueOf((VM) vm, ia[0]));
+            if (v instanceof long[] la) return JniDispatchResult.handled(DvmLong.valueOf((VM) vm, la[0]));
+            return JniDispatchResult.handled(null);
+        });
+        r.onObjectMethod(NAME, "android/util/Range->getUpper()Ljava/lang/Comparable;", (vm, o, s, a) -> {
+            Object v = o == null ? null : o.getValue();
+            if (v instanceof int[] ia) return JniDispatchResult.handled(DvmInteger.valueOf((VM) vm, ia[1]));
+            if (v instanceof long[] la) return JniDispatchResult.handled(DvmLong.valueOf((VM) vm, la[1]));
+            return JniDispatchResult.handled(null);
+        });
+        r.onIntMethod(NAME, "android/util/Size->getWidth()I",
+                (vm, o, s, a) -> JniDispatchResult.handled(o != null && o.getValue() instanceof int[] ia ? ia[0] : 0));
+        r.onIntMethod(NAME, "android/util/Size->getHeight()I",
+                (vm, o, s, a) -> JniDispatchResult.handled(o != null && o.getValue() instanceof int[] ia ? ia[1] : 0));
+        r.onFloatMethod(NAME, "android/util/SizeF->getWidth()F",
+                (vm, o, s, a) -> JniDispatchResult.handled(o != null && o.getValue() instanceof float[] fa ? fa[0] : 0.0f));
+        r.onFloatMethod(NAME, "android/util/SizeF->getHeight()F",
+                (vm, o, s, a) -> JniDispatchResult.handled(o != null && o.getValue() instanceof float[] fa ? fa[1] : 0.0f));
+    }
+
+    private static void registerMediaDrmAndKeystore(ModularJniRouter r, JniMockContext ctx) {
+        r.onNewObject(NAME, "android/media/MediaDrm-><init>(Ljava/util/UUID;)V", (vm, c, s, a) -> {
+            DvmObject<?> uObj = a != null ? a.getObjectArg(0) : null;
+            return JniDispatchResult.handled(vm.resolveClass("android/media/MediaDrm").newObject(uObj == null ? null : uObj.getValue()));
+        });
+        for (String[] mp : new String[][] {
+                { "PROPERTY_DEVICE_UNIQUE_ID", "deviceUniqueId" },
+                { "PROPERTY_VENDOR", "vendor" },
+                { "PROPERTY_VERSION", "version" },
+                { "PROPERTY_DESCRIPTION", "description" },
+                { "PROPERTY_ALGORITHMS", "algorithms" }
+        }) {
+            r.onStaticObjectField(NAME, "android/media/MediaDrm->" + mp[0] + ":Ljava/lang/String;",
+                    (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, mp[1])));
+        }
+        r.onStaticBooleanMethod(NAME, "android/media/MediaDrm->isCryptoSchemeSupported(Ljava/util/UUID;)Z",
+                (vm, c, s, a) -> JniDispatchResult.handled(true));
+        r.onObjectMethod(NAME, "android/media/MediaDrm->getPropertyByteArray(Ljava/lang/String;)[B", (vm, o, s, a) -> {
+            String prop = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
+            byte[] val = new byte[32];
+            try {
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                val = md.digest((ctx.profile().androidId + ":" + ctx.profile().board + ":" + prop).getBytes(StandardCharsets.UTF_8));
+            } catch (Exception ignored) {
+            }
+            return JniDispatchResult.handled(new ByteArray((VM) vm, val));
+        });
+        r.onObjectMethod(NAME, "android/media/MediaDrm->getPropertyString(Ljava/lang/String;)Ljava/lang/String;", (vm, o, s, a) -> {
+            String prop = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
+            String v = switch (prop) {
+                case "vendor" -> "Google";
+                case "version" -> "17.0.0";
+                case "description" -> "Widevine CDM";
+                case "algorithms" -> "AES/CBC/NoPadding,HmacSHA256";
+                case "securityLevel" -> "L1";
+                case "systemId" -> "22590";
+                default -> "";
+            };
+            return JniDispatchResult.handled(new StringObject((VM) vm, v));
+        });
+        r.onVoidMethodMatching(NAME, sig -> "android/media/MediaDrm->close()V".equals(sig) || "android/media/MediaDrm->release()V".equals(sig),
+                (vm, c, s, a) -> JniDispatchResult.handled(null));
+
+        Map<String, String> keyPropStrs = Map.of(
+                "KEY_ALGORITHM_EC", "EC",
+                "KEY_ALGORITHM_RSA", "RSA",
+                "KEY_ALGORITHM_AES", "AES",
+                "KEY_ALGORITHM_HMAC_SHA256", "HmacSHA256",
+                "DIGEST_SHA256", "SHA-256",
+                "DIGEST_SHA512", "SHA-512",
+                "DIGEST_SHA1", "SHA-1",
+                "DIGEST_NONE", "NONE"
+        );
+        for (Map.Entry<String, String> kp : keyPropStrs.entrySet()) {
+            r.onStaticObjectField(NAME, "android/security/keystore/KeyProperties->" + kp.getKey() + ":Ljava/lang/String;",
+                    (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, kp.getValue())));
+        }
+        Map<String, Integer> keyPropInts = Map.of(
+                "PURPOSE_ENCRYPT", 1,
+                "PURPOSE_DECRYPT", 2,
+                "PURPOSE_SIGN", 4,
+                "PURPOSE_VERIFY", 8
+        );
+        for (Map.Entry<String, Integer> kp : keyPropInts.entrySet()) {
+            r.onStaticIntField(NAME, "android/security/keystore/KeyProperties->" + kp.getKey() + ":I",
+                    (vm, c, s) -> JniDispatchResult.handled(kp.getValue()));
+        }
+        r.onNewObject(NAME, "android/security/keystore/KeyGenParameterSpec$Builder-><init>(Ljava/lang/String;I)V",
+                (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/security/keystore/KeyGenParameterSpec$Builder").newObject("builder")));
+        r.onNewObject(NAME, "java/security/spec/ECGenParameterSpec-><init>(Ljava/lang/String;)V", (vm, c, s, a) -> {
+            String curve = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "secp256r1";
+            return JniDispatchResult.handled(vm.resolveClass("java/security/spec/ECGenParameterSpec").newObject(curve));
+        });
+        r.onObjectMethodMatching(NAME, sig -> sig.startsWith("android/security/keystore/KeyGenParameterSpec$Builder->set")
+                        && sig.endsWith(")Landroid/security/keystore/KeyGenParameterSpec$Builder;"),
+                (vm, o, s, a) -> JniDispatchResult.handled(o));
+        r.onObjectMethod(NAME, "android/security/keystore/KeyGenParameterSpec$Builder->build()Landroid/security/keystore/KeyGenParameterSpec;",
+                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/security/keystore/KeyGenParameterSpec").newObject("spec")));
+        r.onStaticObjectMethod(NAME, "java/security/KeyStore->getInstance(Ljava/lang/String;)Ljava/security/KeyStore;",
+                (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/KeyStore").newObject("AndroidKeyStore")));
+        r.onVoidMethodMatching(NAME, sig -> sig.startsWith("java/security/KeyStore->") && sig.endsWith(")V"),
+                (vm, c, s, a) -> JniDispatchResult.handled(null));
+        r.onBooleanMethod(NAME, "java/security/KeyStore->containsAlias(Ljava/lang/String;)Z",
+                (vm, o, s, a) -> JniDispatchResult.handled(false));
+        r.onObjectMethod(NAME, "java/security/KeyStore->getCertificateChain(Ljava/lang/String;)[Ljava/security/cert/Certificate;", (vm, o, s, a) -> {
+            DvmObject<?> cObj = vm.resolveClass("java/security/cert/X509Certificate").newObject(getOrCreateEcKeyPair().getPublic());
+            return JniDispatchResult.handled(new ArrayObject(cObj));
+        });
+        r.onStaticObjectMethod(NAME, "java/security/KeyPairGenerator->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyPairGenerator;",
+                (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/KeyPairGenerator").newObject("kpg")));
+        r.onVoidMethodMatching(NAME, sig -> sig.startsWith("java/security/KeyPairGenerator->") && sig.endsWith(")V"),
+                (vm, c, s, a) -> JniDispatchResult.handled(null));
+        r.onObjectMethod(NAME, "java/security/KeyPairGenerator->generateKeyPair()Ljava/security/KeyPair;",
+                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/KeyPair").newObject(getOrCreateEcKeyPair())));
+        r.onObjectMethod(NAME, "java/security/KeyPair->getPublic()Ljava/security/PublicKey;",
+                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/PublicKey").newObject(getOrCreateEcKeyPair().getPublic())));
+        r.onObjectMethod(NAME, "java/security/KeyPair->getPrivate()Ljava/security/PrivateKey;",
+                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/PrivateKey").newObject(getOrCreateEcKeyPair().getPrivate())));
+        r.onObjectMethodMatching(NAME, sig -> "java/security/PublicKey->getEncoded()[B".equals(sig)
+                        || "java/security/Key->getEncoded()[B".equals(sig)
+                        || "java/security/cert/Certificate->getEncoded()[B".equals(sig)
+                        || "java/security/cert/X509Certificate->getEncoded()[B".equals(sig),
+                (vm, o, s, a) -> JniDispatchResult.handled(new ByteArray((VM) vm, getOrCreateEcKeyPair().getPublic().getEncoded())));
+    }
+}

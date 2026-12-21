@@ -5,6 +5,7 @@ import com.github.unidbg.arm.backend.Backend;
 import com.github.unidbg.arm.backend.EventMemHook;
 import com.github.unidbg.arm.backend.UnHook;
 import com.github.unidbg.linux.android.dvm.BaseVM;
+import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.VM;
 import com.github.unidbg.memory.Memory;
 import com.github.unidbg.memory.MemoryBlock;
@@ -30,6 +31,7 @@ public final class NativeMemoryGuard implements AutoCloseable {
     private static final int MAX_GUARD_PAGES_PER_WORKER = 64;
     private static Method DELETE_LOCAL_REFS_METHOD;
     private static Field LOCAL_OBJECT_MAP_FIELD;
+    private static Field GLOBAL_OBJECT_MAP_FIELD;
 
     static {
         try {
@@ -40,6 +42,11 @@ public final class NativeMemoryGuard implements AutoCloseable {
         try {
             LOCAL_OBJECT_MAP_FIELD = BaseVM.class.getDeclaredField("localObjectMap");
             LOCAL_OBJECT_MAP_FIELD.setAccessible(true);
+        } catch (Throwable ignored) {
+        }
+        try {
+            GLOBAL_OBJECT_MAP_FIELD = BaseVM.class.getDeclaredField("globalObjectMap");
+            GLOBAL_OBJECT_MAP_FIELD.setAccessible(true);
         } catch (Throwable ignored) {
         }
     }
@@ -341,6 +348,33 @@ public final class NativeMemoryGuard implements AutoCloseable {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    public void removeGlobalObject(DvmObject<?> obj) {
+        if (obj == null || !(this.vm instanceof BaseVM) || GLOBAL_OBJECT_MAP_FIELD == null) {
+            return;
+        }
+        try {
+            Object mapObj = GLOBAL_OBJECT_MAP_FIELD.get(this.vm);
+            if (mapObj instanceof Map<?, ?> m) {
+                m.remove(Integer.valueOf(obj.hashCode()));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public int getGlobalObjectCount() {
+        if (!(this.vm instanceof BaseVM) || GLOBAL_OBJECT_MAP_FIELD == null) {
+            return -1;
+        }
+        try {
+            Object mapObj = GLOBAL_OBJECT_MAP_FIELD.get(this.vm);
+            if (mapObj instanceof Map<?, ?> m) {
+                return m.size();
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
     }
 
     public long getSigsegvRecoveryCount() {

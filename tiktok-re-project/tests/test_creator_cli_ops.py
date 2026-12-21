@@ -638,6 +638,10 @@ def test_tiktok_interact_like_comment_follow_proxy_dry_run_and_status_checks() -
             calls.append(("live_follow", {"user_id": user_id, "sec_user_id": sec_user_id, "follow_type": str(follow_type)}))
             return SimpleNamespace(status_code=200, json_data={"status_code": 0, "follow_status": 1})
 
+        def run_interaction_precondition(self, action: str, aweme_id: str, *, comment_id: str = "", reply_id: str = "", reply_to_reply_id: str = ""):
+            calls.append(("precondition", {"action": action, "aweme_id": aweme_id}))
+            return reply_id, reply_to_reply_id
+
         def like_video(self, aweme_id: str, *, digg_type: int = 1):
             calls.append(("live_like", {"aweme_id": aweme_id}))
             return SimpleNamespace(status_code=200, json_data={"status_code": 8, "status_msg": "login expired"})

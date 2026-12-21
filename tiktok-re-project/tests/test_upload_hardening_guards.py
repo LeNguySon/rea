@@ -253,6 +253,8 @@ class UploadHardeningGuardsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             proxy_file = Path(tmpdir) / "proxy.txt"
             proxy_file.write_text("http://user:pass@127.0.0.1:8888", encoding="utf-8")
+            video_file = Path(tmpdir) / "dummy.mp4"
+            video_file.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
 
             mock_sdk = SimpleNamespace(
                 client=SimpleNamespace(timeout=15.0, transport=SimpleNamespace(timeout=15.0)),
@@ -271,7 +273,7 @@ class UploadHardeningGuardsTest(unittest.TestCase):
                 proxy_file=str(proxy_file),
                 cookie_file=None,
                 studio_web=False,
-                video="dummy.mp4",
+                video=str(video_file),
                 caption="",
                 tags="",
                 privacy=0,

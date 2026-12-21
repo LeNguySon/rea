@@ -79,6 +79,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
     public static final int OP_SET_INSTALL_ID = 0x2000003;
     public static final int OP_SET_SESSION_ID = 0x2000004;
     public static final int OP_SET_CHANNEL = OP_SET_SESSION_ID;
+    public static final int OP_GET_SEC_DEVICE_TOKEN = 0x2000007;
     public static final int OP_SET_COLLECT_MODE = 0x2000009;
     public static final int OP_FRAME_SIGN = 0x200000a;
     public static final int OP_UPDATE_MS_SETTINGS = 0x200000b;
@@ -93,14 +94,24 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
     private static final long METASEC_WRITE_VADDR = 0x1dcc98L;
     private static final long METASEC_BSS_SIGN_SEQ_OFF = 0x1f8120L;
     private static final long METASEC_BSS_INIT_TS_OFF = 0x1f8b50L;
+    private static final long METASEC_DATA_EMUTLS_VARS_OFF = 0x1f7d00L;
+    private static final int METASEC_DATA_EMUTLS_VARS_LEN = 0x40;
+    private static final long METASEC_BSS_JNI_TLS_OFF = 0x200cc0L;
+    private static final int METASEC_BSS_JNI_TLS_LEN = 0x08;
+    private static final long METASEC_BSS_EMUTLS_CTRL_OFF = 0x202380L;
+    private static final int METASEC_BSS_EMUTLS_CTRL_LEN = 0x40;
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
 
     private final AndroidEmulator emulator;
     private final VM vm;
     private final Module module;
     private final DvmClass nativeBridge;
+    private final DvmClass appContextClass;
     private final Path workDir;
-    private final DvmObject<?> appContext;
+    private volatile DvmObject<?> appContext;
+    private byte[] emutlsVarsSnapshot;
+    private byte[] jniTlsSnapshot;
+    private byte[] emutlsCtrlSnapshot;
     private final Map<String, String> prefStore = new LinkedHashMap<>();
     private final Map<String, String> goldenPrefStore = new LinkedHashMap<>();
     private final Supplier<DeviceProfileConfig> defaultProfileSupplier;
@@ -189,12 +200,13 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         } else {
             this.vm = this.emulator.createDalvikVM();
         }
+        ModularJniRouter.ensureClassHierarchies(this.vm);
 
-        this.appContext = this.vm.resolveClass(
+        this.appContextClass = this.vm.resolveClass(
                 "android/app/Application",
                 new DvmClass[] { this.vm.resolveClass("android/content/ContextWrapper",
-                        new DvmClass[] { this.vm.resolveClass("android/content/Context", new DvmClass[0]) }) })
-                .newObject(null);
+                        new DvmClass[] { this.vm.resolveClass("android/content/Context", new DvmClass[0]) }) });
+        this.appContext = this.appContextClass.newObject(null);
 
         // Phase 3.1: Composable Modular JNI Mock Templates Router
         JniMockContext jniCtx = new JniMockContext(
@@ -250,6 +262,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         this.memoryGuard.captureGoldenMemorySnapshot(this.module.base + METASEC_WRITE_VADDR, writableLen);
         this.capturePreBootstrapArenaSnapshot();
         this.bootstrapSdk(this.activeProfile.appId, this.deviceId, this.installId);
+        this.capturePersistentTlsDescriptors();
         this.ready = true;
         if (dynarmicAttached) {
             try {
@@ -283,7 +296,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         this.invocationCount.set(0L);
     }
 
-    private static boolean tryAddBackendFactory(AndroidEmulatorBuilder builder, String className) {
+    public static boolean tryAddBackendFactory(AndroidEmulatorBuilder builder, String className) {
         try {
             Class<?> cls = Class.forName(className);
             Object instance = cls.getConstructor(boolean.class).newInstance(Boolean.TRUE);
@@ -355,6 +368,79 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         }
     }
 
+    private void capturePersistentTlsDescriptors() {
+        if (this.module == null || this.module.size < 0x204000L) {
+            return;
+        }
+        try {
+            var be = this.emulator.getBackend();
+            if (this.jniTlsSnapshot == null) {
+                byte[] jniTls = be.mem_read(this.module.base + METASEC_BSS_JNI_TLS_OFF, METASEC_BSS_JNI_TLS_LEN);
+                if (jniTls != null && jniTls.length == METASEC_BSS_JNI_TLS_LEN) {
+                    int onceVal = ByteBuffer.wrap(jniTls).order(ByteOrder.LITTLE_ENDIAN).getInt(0);
+                    if (onceVal != 0) {
+                        this.jniTlsSnapshot = jniTls;
+                    }
+                }
+            }
+            if (this.emutlsCtrlSnapshot == null || this.emutlsVarsSnapshot == null) {
+                byte[] ctrl = be.mem_read(this.module.base + METASEC_BSS_EMUTLS_CTRL_OFF, METASEC_BSS_EMUTLS_CTRL_LEN);
+                if (ctrl != null && ctrl.length == METASEC_BSS_EMUTLS_CTRL_LEN) {
+                    ByteBuffer bb = ByteBuffer.wrap(ctrl).order(ByteOrder.LITTLE_ENDIAN);
+                    int keyCreated = bb.getInt(4);
+                    int onceVal = bb.getInt(8);
+                    if (keyCreated != 0 && onceVal != 0) {
+                        this.emutlsCtrlSnapshot = ctrl;
+                        byte[] vars = be.mem_read(
+                                this.module.base + METASEC_DATA_EMUTLS_VARS_OFF,
+                                METASEC_DATA_EMUTLS_VARS_LEN);
+                        if (vars != null && vars.length == METASEC_DATA_EMUTLS_VARS_LEN) {
+                            this.emutlsVarsSnapshot = vars;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void restorePersistentTlsDescriptors() {
+        if (this.module == null || this.module.size < 0x204000L) {
+            return;
+        }
+        try {
+            var be = this.emulator.getBackend();
+            if (this.jniTlsSnapshot != null) {
+                be.mem_write(this.module.base + METASEC_BSS_JNI_TLS_OFF, this.jniTlsSnapshot);
+            }
+            if (this.emutlsCtrlSnapshot != null) {
+                be.mem_write(this.module.base + METASEC_BSS_EMUTLS_CTRL_OFF, this.emutlsCtrlSnapshot);
+            }
+            if (this.emutlsVarsSnapshot != null) {
+                be.mem_write(this.module.base + METASEC_DATA_EMUTLS_VARS_OFF, this.emutlsVarsSnapshot);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void refreshAppContextForBootstrap() {
+        DvmObject<?> previous = this.appContext;
+        if (previous != null) {
+            this.memoryGuard.removeGlobalObject(previous);
+        }
+        this.appContext = this.appContextClass.newObject(null);
+    }
+
+    private long restorePreBootstrapArenaAndTls() {
+        this.capturePersistentTlsDescriptors();
+        long restoredUs = this.memoryGuard.restorePreBootstrapArenaMicros();
+        if (restoredUs > 0L) {
+            this.restorePersistentTlsDescriptors();
+            this.refreshAppContextForBootstrap();
+        }
+        return restoredUs;
+    }
+
     private void restorePrefStoreFromGolden(DeviceProfileConfig p) {
         this.prefStore.clear();
         this.prefStore.putAll(this.goldenPrefStore);
@@ -362,7 +448,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
     }
 
     public synchronized Map<String, Object> restoreCoWSnapshot() {
-        long elapsedUs = this.memoryGuard.restorePreBootstrapArenaMicros();
+        long elapsedUs = this.restorePreBootstrapArenaAndTls();
         this.memoryGuard.cleanupAfterRequest();
         this.syncBaseProfileFromSupplier();
         this.activeProfile = this.baseProfile.copy();
@@ -408,7 +494,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         if (this.getSessionHandle() == 0L || !targetKey.equals(this.boundSessionIdentityKey)) {
             this.memoryGuard.cleanupAfterRequest();
             if (this.getSessionHandle() != 0L) {
-                if (this.memoryGuard.restorePreBootstrapArenaMicros() <= 0L) {
+                if (this.restorePreBootstrapArenaAndTls() <= 0L) {
                     this.ready = false;
                     throw new IllegalStateException("CoW arena restore failed during profile switch");
                 }
@@ -429,7 +515,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
 
     public synchronized boolean resetAfterRequest() {
         this.memoryGuard.cleanupAfterRequest();
-        long restoredUs = this.memoryGuard.restorePreBootstrapArenaMicros();
+        long restoredUs = this.restorePreBootstrapArenaAndTls();
         if (restoredUs <= 0L) {
             this.ready = false;
             return false;
@@ -675,6 +761,26 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         } finally {
             this.memoryGuard.cleanupAfterRequest();
         }
+    }
+
+    public synchronized String resolveSecDeviceToken() {
+        long handle = this.getSessionHandle();
+        if (!this.ready || handle == 0L) {
+            return "";
+        }
+        try {
+            DvmObject<?> res = this.callNative(OP_GET_SEC_DEVICE_TOKEN, 0, handle, null, null);
+            if (res instanceof StringObject so && so.getValue() != null) {
+                String trimmed = so.getValue().trim();
+                if (!trimmed.isEmpty() && trimmed.length() <= 512) {
+                    return trimmed;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            this.memoryGuard.cleanupAfterRequest();
+        }
+        return "";
     }
 
     public Module getModule() {

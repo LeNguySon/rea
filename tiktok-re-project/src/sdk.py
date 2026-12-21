@@ -4851,6 +4851,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         choices=("get", "poll"),
         help="QR login sub-action when --method qr (get: fetch QR image/token, poll: check scan/confirm status across clusters)",
     )
+    p_login.add_argument(
+        "--passkey-action",
+        default="",
+        choices=("", "begin", "finish"),
+        help="Passkey sub-action when --method passkey (begin: fetch FIDO2 options, finish: submit assertion from --ticket-file)",
+    )
     p_login.add_argument("--otp-code-file", default=None, help="DACL ephemeral file containing caller-supplied OTP or TOTP code")
     p_login.add_argument("--ticket-file", default=None, help="DACL ephemeral JSON file for ticket/token/oauth/oidc/passkey payloads")
     p_login.add_argument("--enable-cloud-token", action="store_true", help="Enable cloud_token one-click login after successful native auth")
@@ -5976,23 +5982,46 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                             str(ticket_payload.get("id_token") or ""),
                             str(ticket_payload.get("device_secret") or sdk._oidc_device_secret or ""),
                         )
+                    elif login_method == "passkey":
+                        pk_action = str(getattr(args, "passkey_action", "") or "").strip().lower()
+                        assertion_raw = ticket_payload.get("assertion")
+                        if not pk_action:
+                            pk_action = "finish" if assertion_raw is not None else "begin"
+                        if pk_action == "finish":
+                            if not isinstance(assertion_raw, dict) or not assertion_raw:
+                                raise ValueError("Missing non-empty 'assertion' object in --ticket-file for passkey finish")
+                            has_fido_field = any(k in assertion_raw for k in ("id", "rawId", "response", "credential_id", "assertion"))
+                            if not has_fido_field:
+                                raise ValueError("Invalid passkey assertion payload: missing WebAuthn assertion fields")
+                            req_m = sdk.native_auth.prepare_fido2_finish_login(assertion_raw)
+                            is_passkey_begin = False
+                        else:
+                            req_m = sdk.native_auth.prepare_fido2_begin_login()
+                            is_passkey_begin = True
                     else:
+                        is_passkey_begin = False
                         req_m = sdk.native_auth.prepare_fido2_begin_login()
+                    if login_method != "passkey":
+                        is_passkey_begin = False
+                    passkey_options_out: dict[str, Any] | None = None
                     if login_method not in ("cloud-token", "device-one-login"):
                         resp_m = sdk.client.execute(req_m)
                         res_m = sdk.passport_suite._parse_auth_resp(resp_m, f"{login_method}_login")
-                    is_non_terminal = login_method == "passkey"
+                    is_non_terminal = is_passkey_begin
                     terminal_ok = res_m.success and not is_non_terminal
                     persisted_m = bool(terminal_ok and sdk.store is not None and sdk.device_id)
                     raw_m = res_m.raw_response if isinstance(res_m.raw_response, dict) else {}
                     inner_m = raw_m.get("data") if isinstance(raw_m.get("data"), dict) else {}
+                    if is_passkey_begin and res_m.success:
+                        passkey_options_out = inner_m if inner_m else None
                     from .cookie_bridge import _parse_passport_app_id
 
                     origin_m = "mobile_native" if (terminal_ok and _parse_passport_app_id(inner_m.get("app_id")) != 1459) else ""
+                    step_out = "passkey_begin_ready" if (is_passkey_begin and res_m.success) else res_m.step
                     out_m: dict[str, Any] = {
                         "success": res_m.success,
                         "login_mode": effective_mode,
-                        "step_completed": res_m.step,
+                        "step_completed": step_out,
                         "account_id": res_m.user_id,
                         "username": res_m.username,
                         "sec_user_id": res_m.sec_user_id,
@@ -6017,6 +6046,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                         "csrf_retried": bool(meta_m.get("csrf_retried", False)),
                         "deprecated_endpoint": bool(meta_m.get("deprecated_endpoint", False)),
                     }
+                    if passkey_options_out is not None:
+                        out_m["passkey_options"] = passkey_options_out
                     print(json.dumps(out_m, indent=2, ensure_ascii=False))
                     return 0 if res_m.success else 1
                 print(
@@ -6223,7 +6254,6 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 if login_res.success and login_res.sec_user_id and login_res.session_origin == "mobile_native":
                     try:
                         from urllib.parse import urlparse as _urlparse
-                        from .api_catalog import validate_tiktok_https_base_url
 
                         raw_dom = (sdk._ttp_redirect_host or sdk.client.api_host or "").strip()
                         if raw_dom:
@@ -6299,6 +6329,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         print(json.dumps(safe_plan, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "upload-video":
+        raw_upload_proxy = resolve_secret_cli_arg(None, args.proxy_file) if args.proxy_file else args.proxy
+        upload_proxy = _require_proxy_if_enforced(raw_upload_proxy, args) if args.live else raw_upload_proxy
         if args.live:
             live_video_raw = str(getattr(args, "video", "") or "").strip()
             live_video_path = Path(live_video_raw) if live_video_raw else None
@@ -6329,8 +6361,6 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             }
             print(json.dumps(err_out, indent=2, ensure_ascii=False))
             return 1
-        raw_upload_proxy = resolve_secret_cli_arg(None, args.proxy_file) if args.proxy_file else args.proxy
-        upload_proxy = _require_proxy_if_enforced(raw_upload_proxy, args) if args.live else raw_upload_proxy
         sdk_region = (args.country or args.region).upper() if args.country else args.region
         sdk = TikTokSDK.from_store(
             region=sdk_region,

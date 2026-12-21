@@ -52,6 +52,22 @@ class TestTncAndPassiveWarmup(unittest.TestCase):
                 "mssdk": "https://mssdk22-normal-alisg.tiktokv.com",
             },
         )
+        strategy_payload = {
+            "data": {
+                "ttnet_dispatch_actions": [
+                    {
+                        "param": {
+                            "host_group": ["mssdk-sg.tiktokv.com", "mssdk-va.tiktokv.com"],
+                            "strategy_info": {"mssdk-va.tiktokv.com": "mssdk22-normal.tiktokv.com"},
+                        }
+                    }
+                ]
+            }
+        }
+        self.assertEqual(
+            TikTokSDK._extract_safe_tnc_hosts(strategy_payload),
+            {"mssdk": "https://mssdk22-normal.tiktokv.com"},
+        )
 
     def test_discover_tnc_updates_effective_host_and_bootstrap_tolerates_tnc_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

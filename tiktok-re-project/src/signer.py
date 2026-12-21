@@ -1108,3 +1108,86 @@ class PurePythonSigner:
             device_profile=device_profile,
             sec_device_token=sec_device_token,
         )
+
+
+def sdi_handshake_start(
+    *,
+    device_id: str,
+    iid: str,
+    device_profile: dict[str, Any] | None = None,
+    include_ri_report: bool = True,
+    sign_server: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    if is_cloud_mobile_signing_enabled():
+        return REMOTE_MOBILE_SIGNER.sdi_handshake_start(
+            device_id=device_id,
+            iid=iid,
+            device_profile=device_profile,
+            include_ri_report=include_ri_report,
+            timeout=timeout,
+        )
+    payload: dict[str, Any] = {
+        "device_id": str(device_id or "").strip(),
+        "iid": str(iid or "").strip(),
+        "include_ri_report": bool(include_ri_report),
+    }
+    if device_profile is not None:
+        payload["device_profile"] = device_profile
+    endpoints = resolve_unidbg_endpoints(sign_server, suffix="/sdi/handshake/start")
+    last_err: Exception | None = None
+    for idx, ep in enumerate(endpoints):
+        try:
+            res = UNIDBG_KEEPALIVE_POOL.request_json("POST", ep, payload, timeout=timeout)
+            if not res.get("ok"):
+                raise RuntimeError(redact_lease_tokens(f"Unidbg /sdi/handshake/start error on {ep}: {res}"))
+            out = dict(res)
+            out["handshake_token"] = str(res.get("handshake_token") or res.get("handshake_id") or "").strip()
+            out["endpoint_url"] = (
+                ep[: -len("/sdi/handshake/start")]
+                if ep.endswith("/sdi/handshake/start")
+                else ep.rsplit("/", 1)[0]
+            )
+            return out
+        except Exception as exc:
+            last_err = exc
+            if idx + 1 < len(endpoints):
+                _SIGNER_LOGGER.warning("Unidbg /sdi/handshake/start failed on %s (%s); failing over", ep, redact_lease_tokens(str(exc)))
+    raise RuntimeError(redact_lease_tokens(f"Unidbg /sdi/handshake/start failed on all nodes: {last_err}")) from last_err
+
+
+def sdi_handshake_continue(
+    *,
+    handshake_token: str,
+    status_code: int,
+    body_b64: str,
+    endpoint_url: str = "",
+    sign_server: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    if is_cloud_mobile_signing_enabled():
+        return REMOTE_MOBILE_SIGNER.sdi_handshake_continue(
+            handshake_token=handshake_token,
+            status_code=status_code,
+            body_b64=body_b64,
+            endpoint_url=endpoint_url,
+            timeout=timeout,
+        )
+    base = endpoint_url.strip().rstrip("/")
+    if base:
+        url = f"{base}/sdi/handshake/continue"
+    else:
+        url = resolve_unidbg_endpoints(sign_server, suffix="/sdi/handshake/continue")[0]
+        base = url[: -len("/sdi/handshake/continue")] if url.endswith("/sdi/handshake/continue") else url.rsplit("/", 1)[0]
+    payload = {
+        "handshake_id": str(handshake_token or "").strip(),
+        "status_code": int(status_code),
+        "body_b64": str(body_b64 or ""),
+    }
+    res = UNIDBG_KEEPALIVE_POOL.request_json("POST", url, payload, timeout=timeout)
+    if not res.get("ok"):
+        raise RuntimeError(redact_lease_tokens(f"Unidbg /sdi/handshake/continue error on {url}: {res}"))
+    out = dict(res)
+    out["handshake_token"] = str(res.get("handshake_token") or res.get("handshake_id") or handshake_token).strip()
+    out["endpoint_url"] = base
+    return out

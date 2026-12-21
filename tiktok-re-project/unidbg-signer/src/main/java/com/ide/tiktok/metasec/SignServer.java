@@ -45,7 +45,7 @@ public final class SignServer {
     }
 
     private static void markEngineHealthy(MetaSecEngine engine) {
-        if (engine != null && !cachedReady && engine.isReady()) {
+        if (engine != null && engine.isReady()) {
             updateCachedHealth(engine);
         }
     }
@@ -142,6 +142,9 @@ public final class SignServer {
             System.out.println("[encryptor] warning: disabled (" + t + ")");
         }
         final UnidbgWorkerPool<EncryptorEngine> encPoolRef = encryptorPool;
+        final SdiHandshakeManager sdiManager = new SdiHandshakeManager(
+                () -> defaultProfile,
+                cfg -> resolveTokenViaPool(metaSecPool, cfg));
 
         String bind = System.getProperty("metasec.bind", "127.0.0.1").trim();
         if (bind.isEmpty()) {
@@ -149,12 +152,12 @@ public final class SignServer {
         }
 
         int workerThreads = Math.max(8, maxActive * 2);
-        BlockingHandler blockingApiHandler = new BlockingHandler(ex -> route(ex, metaSecPool, encPoolRef));
+        BlockingHandler blockingApiHandler = new BlockingHandler(ex -> route(ex, metaSecPool, encPoolRef, sdiManager));
         Undertow server = Undertow.builder()
                 .addHttpListener(port, bind)
                 .setServerOption(UndertowOptions.ENABLE_HTTP2, true)
-                .setServerOption(UndertowOptions.IDLE_TIMEOUT, 30_000)
-                .setServerOption(UndertowOptions.NO_REQUEST_TIMEOUT, 15_000)
+                .setServerOption(UndertowOptions.IDLE_TIMEOUT, 60_000)
+                .setServerOption(UndertowOptions.NO_REQUEST_TIMEOUT, 30_000)
                 .setIoThreads(Math.max(2, Runtime.getRuntime().availableProcessors()))
                 .setWorkerThreads(workerThreads)
                 .setHandler(ex -> {
@@ -170,6 +173,7 @@ public final class SignServer {
         System.out.println("[metasec] Undertow Unidbg Pipeline listening on http://" + bind + ":" + port);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop();
+            sdiManager.close();
             metaSecPool.close();
             if (encPoolRef != null) {
                 encPoolRef.close();
@@ -180,7 +184,8 @@ public final class SignServer {
     private static void route(
             HttpServerExchange ex,
             UnidbgWorkerPool<MetaSecEngine> metaSecPool,
-            UnidbgWorkerPool<EncryptorEngine> encPool
+            UnidbgWorkerPool<EncryptorEngine> encPool,
+            SdiHandshakeManager sdiManager
     ) throws Exception {
         String path = ex.getRequestPath();
         if ("/health".equals(path)) {
@@ -199,6 +204,8 @@ public final class SignServer {
             case "/frame-sign" -> handleFrameSign(ex, metaSecPool);
             case "/ttencrypt" -> handleTtEncrypt(ex, encPool);
             case "/sign-envelope" -> handleSignEnvelope(ex, metaSecPool, encPool);
+            case "/sdi/handshake/start" -> handleSdiHandshakeStart(ex, sdiManager);
+            case "/sdi/handshake/continue" -> handleSdiHandshakeContinue(ex, sdiManager);
             default -> writeJson(ex, 404, Map.of("ok", false, "success", false, "error", "Not found"));
         }
     }
@@ -322,6 +329,9 @@ public final class SignServer {
             DeviceProfileConfig updated = defaultProfile.copy();
             updated.applyOverrides(profObj);
             defaultProfile = updated;
+            LinkedHashMap<String, Object> nextTelemetry = new LinkedHashMap<>(cachedWorkerTelemetry);
+            nextTelemetry.put("active_profile_model", updated.model);
+            cachedWorkerTelemetry = nextTelemetry;
             writeJson(ex, 200, Map.of("ok", true, "profile", defaultProfile.toJsonObject()));
         } catch (BodyTooLargeException tooLarge) {
             writeJson(ex, 413, Map.of("ok", false, "error", tooLarge.getMessage()));
@@ -803,6 +813,93 @@ public final class SignServer {
                     metaSecPool.invalidateObject(engine);
                 } else {
                     metaSecPool.returnObject(engine);
+                }
+            }
+        }
+    }
+
+    private static void handleSdiHandshakeStart(HttpServerExchange ex, SdiHandshakeManager sdiManager) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
+            writeJson(ex, 405, Map.of("ok", false, "error", "POST required"));
+            return;
+        }
+        try {
+            JsonNode req = parseJsonBody(ex);
+            String did = textOrDefault(req, "device_id", "");
+            String iid = textOrDefault(req, "iid", textOrDefault(req, "install_id", ""));
+            if (did.length() > 64 || iid.length() > 64 || hasControlChars(did) || hasControlChars(iid)) {
+                writeJson(ex, 400, Map.of("ok", false, "error", "Invalid device_id or iid"));
+                return;
+            }
+            boolean includeRiReport = req.has("include_ri_report") && req.get("include_ri_report").asBoolean(false);
+            DeviceProfileConfig reqProfile = defaultProfile.copy();
+            if (req.has("device_profile") && req.get("device_profile").isObject()) {
+                reqProfile.applyOverrides(req.get("device_profile"));
+            }
+            Map<String, Object> res = sdiManager.start(reqProfile, did, iid, includeRiReport);
+            writeJson(ex, 200, res);
+        } catch (BodyTooLargeException tooLarge) {
+            writeJson(ex, 413, Map.of("ok", false, "error", tooLarge.getMessage()));
+        } catch (SdiHandshakeManager.BusyException busy) {
+            writeBusy(ex, busy.getMessage());
+        } catch (IllegalArgumentException bad) {
+            writeJson(ex, 400, Map.of("ok", false, "error", bad.getMessage()));
+        } catch (Exception e) {
+            writeJson(ex, 500, Map.of("ok", false, "error", "SDI handshake start failed"));
+        }
+    }
+
+    private static void handleSdiHandshakeContinue(HttpServerExchange ex, SdiHandshakeManager sdiManager) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
+            writeJson(ex, 405, Map.of("ok", false, "error", "POST required"));
+            return;
+        }
+        try {
+            JsonNode req = parseJsonBody(ex);
+            String handshakeId = textOrDefault(req, "handshake_id", "");
+            int statusCode = req.has("status_code") ? req.get("status_code").asInt(200) : 200;
+            String bodyB64 = textOrDefault(req, "body_b64", "");
+            if (bodyB64.length() > 96 * 1024) {
+                writeJson(ex, 400, Map.of("ok", false, "error", "body_b64 exceeds limit"));
+                return;
+            }
+            byte[] rawBody = bodyB64.isEmpty() ? new byte[0] : Base64.getDecoder().decode(bodyB64);
+            Map<String, Object> res = sdiManager.continueStep(handshakeId, statusCode, rawBody);
+            writeJson(ex, 200, res);
+        } catch (BodyTooLargeException tooLarge) {
+            writeJson(ex, 413, Map.of("ok", false, "error", tooLarge.getMessage()));
+        } catch (SdiHandshakeManager.NotFoundException notFound) {
+            writeJson(ex, 404, Map.of("ok", false, "error", notFound.getMessage()));
+        } catch (IllegalArgumentException bad) {
+            writeJson(ex, 400, Map.of("ok", false, "error", "Invalid handshake continue payload"));
+        } catch (Exception e) {
+            writeJson(ex, 500, Map.of("ok", false, "error", "SDI handshake continue failed"));
+        }
+    }
+
+    private static String resolveTokenViaPool(UnidbgWorkerPool<MetaSecEngine> pool, DeviceProfileConfig cfg) {
+        if (pool == null || cfg == null) {
+            return "";
+        }
+        MetaSecEngine engine = null;
+        boolean invalidate = false;
+        try {
+            engine = pool.borrowObject();
+            engine.applyStatelessRequestProfile(cfg, cfg.deviceId, cfg.installId);
+            String resolved = engine.resolveSecDeviceToken();
+            markEngineHealthy(engine);
+            return resolved == null ? "" : resolved;
+        } catch (Exception e) {
+            if (!isBorrowTimeout(e)) {
+                invalidate = true;
+            }
+            return "";
+        } finally {
+            if (engine != null) {
+                if (invalidate) {
+                    pool.invalidateObject(engine);
+                } else {
+                    pool.returnObject(engine);
                 }
             }
         }

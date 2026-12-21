@@ -408,6 +408,7 @@ public class WorkerIsolationProbe {
                 new String[] { "cookie", "sessionid=aaa" }
             );
             System.out.println("OUT_A=" + outA.getOrDefault("X-Argus", outA.getOrDefault("x-argus", "")));
+            System.out.println("TOK_A=" + worker.resolveSecDeviceToken());
             worker.resetAfterRequest();
 
             DeviceProfileConfig devB = DeviceProfileConfig.fromJson(mapper.readTree(
@@ -422,12 +423,13 @@ public class WorkerIsolationProbe {
                 new String[] { "cookie", "sessionid=bbb", "x-ss-stub", "D41D8CD98F00B204E9800998ECF8427E" }
             );
             System.out.println("OUT_B=" + outB.getOrDefault("X-Argus", outB.getOrDefault("x-argus", "")));
+            System.out.println("TOK_B=" + worker.resolveSecDeviceToken());
             worker.resetAfterRequest();
 
             DeviceProfileConfig devC = DeviceProfileConfig.fromJson(mapper.readTree(
                 "{\\"deviceId\\":\\"7733333333333333333\\",\\"installId\\":\\"7733333333333333334\\","
                 + "\\"model\\":\\"SM-S928B\\",\\"appVersion\\":\\"36.5.4\\","
-                + "\\"secDeviceToken\\":\\"\\",\\"signSeq\\":1,"
+                + "\\"secDeviceToken\\":\\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\",\\"signSeq\\":1,"
                 + "\\"firstInstallTimeMs\\":1782000000000}"
             ));
             worker.applyStatelessRequestProfile(devC, devC.deviceId, devC.installId);
@@ -436,6 +438,7 @@ public class WorkerIsolationProbe {
                 new String[] { "cookie", "sessionid=ccc" }
             );
             System.out.println("OUT_C=" + outC.getOrDefault("X-Argus", outC.getOrDefault("x-argus", "")));
+            System.out.println("TOK_C=" + worker.resolveSecDeviceToken());
         }
     }
 }
@@ -460,9 +463,13 @@ public class WorkerIsolationProbe {
             )
             tokens: dict[str, str] = {}
             for line in proc.stdout.splitlines():
-                if line.startswith(("OUT_A=", "OUT_B=", "OUT_C=")):
+                if line.startswith(("OUT_A=", "OUT_B=", "OUT_C=", "TOK_A=", "TOK_B=", "TOK_C=")):
                     k, v = line.split("=", 1)
                     tokens[k] = v.strip()
+
+            self.assertEqual(tokens.get("TOK_A"), "1_MS_SEC_TOK_DEV_A_111_OK")
+            self.assertEqual(tokens.get("TOK_B"), "1_MS_SEC_TOK_DEV_B_222_OK")
+            self.assertEqual(tokens.get("TOK_C"), "")
 
             pb_a = decrypt_argus_protobuf(tokens["OUT_A"])
             self.assertEqual(pb_a[5][0][1], b"7711111111111111111")
@@ -491,6 +498,431 @@ public class WorkerIsolationProbe {
             self.assertEqual(f16_c, b"")
             f23_c = decode_pb(pb_c[23][0][1])  # type: ignore[arg-type]
             self.assertEqual(f23_c[1][0][1], b"SM-S928B")
+
+    def test_ws5_fetch_sec_device_token_multi_step_local_unidbg_regional_rewrite_and_persist(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            store = DeviceStore(Path(td) / "devices.sqlite")
+            prof = generate_realistic_device("VN")
+            reg = DeviceRegistrationResult(
+                device_id="7744444444444444444",
+                install_id="7744444444444444445",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+                store_idc="alisg",
+                store_country="vn",
+            )
+            store.save(prof, reg)
+            sdk = TikTokSDK(profile=prof, store=store, persisted_state=store.get(reg.device_id), use_unidbg=True)
+            sdk.client.device_id = reg.device_id
+            sdk.client.iid = reg.install_id
+            sdk._store_idc = "alisg"
+            sdk.cookie_jar.set_cookie("sid_ucp_v1", "web_only_should_strip")
+            sdk.cookie_jar.set_cookie("ttwid", "web_only_ttwid")
+            sdk.cookie_jar.set_cookie("store-idc", "alisg")
+            try:
+                signer_calls: list[tuple[str, str, dict]] = []
+                relay_calls: list[tuple[str, str, dict[str, str], bytes | None]] = []
+
+                def fake_request_json(method: str, url: str, payload: dict, timeout: float = 15.0) -> dict:
+                    signer_calls.append((method, url, payload))
+                    if url.endswith("/sdi/handshake/start"):
+                        self.assertTrue(payload["include_ri_report"])
+                        return {
+                            "ok": True,
+                            "handshake_id": "hs-001",
+                            "done": False,
+                            "step": "/ms/get_seed",
+                            "request": {
+                                "method": "POST",
+                                "url": "https://mssdk-va.tiktokv.com/ms/get_seed?aid=1233&mode=2",
+                                "path": "/ms/get_seed",
+                                "request_tag": "t=0;n=1",
+                                "body_b64": base64.b64encode(b"\x01\x02\x03").decode("ascii"),
+                            },
+                            "sec_device_token": "",
+                            "ri_report_sent": False,
+                            "steps_completed": 1,
+                        }
+                    if url.endswith("/sdi/handshake/continue"):
+                        self.assertEqual(payload["handshake_id"], "hs-001")
+                        self.assertEqual(payload["status_code"], 200)
+                        step_no = sum(1 for _, u, _ in signer_calls if u.endswith("/sdi/handshake/continue"))
+                        if step_no == 1:
+                            self.assertEqual(base64.b64decode(payload["body_b64"]), b"\x11\x22")
+                            return {
+                                "ok": True,
+                                "handshake_id": "hs-001",
+                                "done": False,
+                                "step": "/sdi/get_token",
+                                "request": {
+                                    "method": "POST",
+                                    "url": "https://mssdk-va.tiktokv.com/sdi/get_token?aid=1233&mode=2",
+                                    "path": "/sdi/get_token",
+                                    "request_tag": "t=0;n=1",
+                                    "body_b64": base64.b64encode(b"\x04\x05").decode("ascii"),
+                                },
+                                "sec_device_token": "",
+                                "ri_report_sent": False,
+                                "steps_completed": 2,
+                            }
+                        if step_no == 2:
+                            self.assertEqual(base64.b64decode(payload["body_b64"]), b"\x33\x44")
+                            return {
+                                "ok": True,
+                                "handshake_id": "hs-001",
+                                "done": False,
+                                "step": "/ri/report",
+                                "request": {
+                                    "method": "POST",
+                                    "url": "https://mssdk-va.tiktokv.com/ri/report?aid=1233&mode=2",
+                                    "path": "/ri/report",
+                                    "request_tag": "t=0;n=1",
+                                    "body_b64": base64.b64encode(b"\x06\x07").decode("ascii"),
+                                },
+                                "sec_device_token": "1_SDI_ACTIVE_TOKEN_OK",
+                                "ri_report_sent": False,
+                                "steps_completed": 3,
+                            }
+                        self.assertEqual(base64.b64decode(payload["body_b64"]), b"\x55\x66")
+                        return {
+                            "ok": True,
+                            "handshake_id": "hs-001",
+                            "done": True,
+                            "step": "done",
+                            "request": None,
+                            "sec_device_token": "1_SDI_ACTIVE_TOKEN_OK",
+                            "ri_report_sent": True,
+                            "steps_completed": 3,
+                        }
+                    raise AssertionError(f"Unexpected URL: {url}")
+
+                relay_bodies = [b"\x11\x22", b"\x33\x44", b"\x55\x66"]
+
+                class FakeTransport:
+                    def send(
+                        self,
+                        method: str,
+                        url: str,
+                        headers: dict[str, str],
+                        body: bytes | None = None,
+                        timeout: float = 15.0,
+                    ) -> ApiResponse:
+                        idx = len(relay_calls)
+                        relay_calls.append((method, url, dict(headers), body))
+                        return ApiResponse(status_code=200, url=url, headers={}, body=relay_bodies[idx])
+
+                with (
+                    mock.patch.dict(os.environ, {"TIKTOK_CLOUD_SIGN_URL": "", "TIKTOK_REMOTE_SIGN_ONLY": ""}, clear=False),
+                    mock.patch("src.signer.UNIDBG_KEEPALIVE_POOL.request_json", side_effect=fake_request_json),
+                    mock.patch.object(sdk.client, "transport", FakeTransport()),
+                ):
+                    tok = sdk.fetch_sec_device_token(force=True)
+
+                self.assertEqual(tok, "1_SDI_ACTIVE_TOKEN_OK")
+                self.assertEqual(sdk._sec_device_token, "1_SDI_ACTIVE_TOKEN_OK")
+                self.assertEqual(len(signer_calls), 4)
+                self.assertEqual(len(relay_calls), 3)
+                self.assertEqual(relay_calls[0][1], "https://mssdk22-normal-alisg.tiktokv.com/ms/get_seed?aid=1233&mode=2")
+                self.assertEqual(relay_calls[1][1], "https://mssdk22-normal-alisg.tiktokv.com/sdi/get_token?aid=1233&mode=2")
+                self.assertEqual(relay_calls[2][1], "https://mssdk22-normal-alisg.tiktokv.com/ri/report?aid=1233&mode=2")
+                for _, _, hdrs, _ in relay_calls:
+                    self.assertEqual(hdrs.get("x-tt-request-tag"), "t=0;n=1")
+                    self.assertEqual(hdrs.get("content-type"), "application/octet-stream")
+                    self.assertNotIn("cookie", hdrs)
+                reloaded = store.get(reg.device_id)
+                assert reloaded is not None
+                self.assertEqual(reloaded.sec_device_token, "1_SDI_ACTIVE_TOKEN_OK")
+                self.assertEqual(sdk.build_signing_device_profile()["secDeviceToken"], "1_SDI_ACTIVE_TOKEN_OK")
+            finally:
+                if hasattr(sdk.client, "close"):
+                    sdk.client.close()
+
+    def test_ws5_fetch_sec_device_token_ssrf_caps_failure_preservation_and_bootstrap_redaction(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            store = DeviceStore(Path(td) / "devices.sqlite")
+            prof = generate_realistic_device("US")
+            reg = DeviceRegistrationResult(
+                device_id="7744444444444444451",
+                install_id="7744444444444444452",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+                store_idc="useast5",
+                store_country="us",
+            )
+            store.save(prof, reg)
+            sdk = TikTokSDK(profile=prof, store=store, persisted_state=store.get(reg.device_id), use_unidbg=True)
+            sdk.client.device_id = reg.device_id
+            sdk.client.iid = reg.install_id
+            try:
+                with mock.patch.dict(os.environ, {"TIKTOK_CLOUD_SIGN_URL": "", "TIKTOK_REMOTE_SIGN_ONLY": ""}, clear=False):
+                    with self.assertRaises(ValueError):
+                        sdk._relay_sdi_http_request({"method": "POST", "url": "https://evil.example.com/ms/get_seed"})
+                    with self.assertRaises(ValueError):
+                        sdk._relay_sdi_http_request({"method": "POST", "url": "https://mssdk-va.tiktokv.com/aweme/v1/feed/"})
+                    with self.assertRaises(ValueError):
+                        sdk._relay_sdi_http_request({"method": "POST", "url": "https://mssdk-va.tiktokv.com/ms/dyn/task"})
+                    with mock.patch.object(sdk.client, "transport", mock.MagicMock(send=lambda m, u, h, body=None, timeout=15.0: ApiResponse(status_code=200, url=u, headers={}, body=b"ok"))):
+                        cfg_resp = sdk._relay_sdi_http_request({"method": "POST", "url": "https://mssdk-va.tiktokv.com/common_config/v1/info?aid=1233", "body_b64": "AQID"})
+                        self.assertEqual(cfg_resp.status_code, 200)
+                        self.assertIn("/common_config/v1/info", cfg_resp.url)
+
+                    seen_continue_bodies: list[bytes] = []
+
+                    def fake_oversized(method: str, url: str, payload: dict, timeout: float = 15.0) -> dict:
+                        if url.endswith("/sdi/handshake/start"):
+                            return {
+                                "ok": True,
+                                "handshake_id": "hs-cap",
+                                "done": False,
+                                "step": "/ms/get_seed",
+                                "request": {
+                                    "method": "POST",
+                                    "url": "https://mssdk-va.tiktokv.com/ms/get_seed?aid=1233",
+                                    "path": "/ms/get_seed",
+                                    "request_tag": "t=0;n=1",
+                                    "body_b64": "AQID",
+                                },
+                                "sec_device_token": "",
+                            }
+                        seen_continue_bodies.append(base64.b64decode(payload["body_b64"]))
+                        return {"ok": True, "handshake_id": "hs-cap", "done": True, "step": "done", "request": None, "sec_device_token": "1_CAP_OK"}
+
+                    big_resp = ApiResponse(status_code=200, url="https://example.invalid", headers={}, body=b"Z" * 80_000)
+
+                    class _CapTransport:
+                        def send(self, *args: object, **kwargs: object) -> ApiResponse:
+                            return big_resp
+
+                    with (
+                        mock.patch("src.signer.UNIDBG_KEEPALIVE_POOL.request_json", side_effect=fake_oversized),
+                        mock.patch.object(sdk.client, "transport", _CapTransport()),
+                    ):
+                        self.assertEqual(sdk.fetch_sec_device_token(force=True), "1_CAP_OK")
+                    self.assertEqual(len(seen_continue_bodies), 1)
+                    self.assertEqual(len(seen_continue_bodies[0]), 65_536)
+
+                    continue_calls: list[dict] = []
+
+                    def fake_status_zero(method: str, url: str, payload: dict, timeout: float = 15.0) -> dict:
+                        if url.endswith("/sdi/handshake/start"):
+                            return {
+                                "ok": True,
+                                "handshake_id": "hs-zero",
+                                "done": False,
+                                "step": "/ms/get_seed",
+                                "request": {
+                                    "method": "POST",
+                                    "url": "https://mssdk-va.tiktokv.com/ms/get_seed?aid=1233",
+                                    "path": "/ms/get_seed",
+                                    "request_tag": "t=0;n=1",
+                                    "body_b64": "AQID",
+                                },
+                                "sec_device_token": "",
+                            }
+                        continue_calls.append(payload)
+                        return {"ok": True, "handshake_id": "hs-zero", "done": True, "sec_device_token": "BAD_OVERWRITE"}
+
+                    class _ZeroTransport:
+                        def send(self, *args: object, **kwargs: object) -> ApiResponse:
+                            return ApiResponse(status_code=0, url="https://example.invalid", headers={}, body=b"")
+
+                    with (
+                        mock.patch("src.signer.UNIDBG_KEEPALIVE_POOL.request_json", side_effect=fake_status_zero),
+                        mock.patch.object(sdk.client, "transport", _ZeroTransport()),
+                    ):
+                        preserved = sdk.fetch_sec_device_token(force=True)
+                    self.assertEqual(preserved, "1_CAP_OK")
+                    self.assertEqual(sdk._sec_device_token, "1_CAP_OK")
+                    self.assertEqual(continue_calls, [])
+
+                    sdk.client.use_unidbg = False
+                    with mock.patch("src.signer.sdi_handshake_start") as mock_start:
+                        self.assertEqual(sdk.fetch_sec_device_token(force=True), "1_CAP_OK")
+                    mock_start.assert_not_called()
+
+                    sdk.client.use_unidbg = True
+                    sdk._sec_device_token = ""
+                    order: list[str] = []
+                    ok_resp = ApiResponse(status_code=200, url="https://example.invalid", headers={}, body=b"{}", json_data={})
+
+                    def fake_tnc() -> dict[str, object]:
+                        order.append("tnc")
+                        return {"status_code": 200}
+
+                    def fake_fetch() -> str:
+                        order.append("sdi")
+                        raise RuntimeError("proxy socks5://uName:sSecret99@198.51.100.9:8080 TUPCL1.secret.lease")
+
+                    with (
+                        mock.patch.object(sdk, "discover_tnc_domains", side_effect=fake_tnc),
+                        mock.patch.object(sdk, "fetch_sec_device_token", side_effect=fake_fetch),
+                        mock.patch.object(sdk, "call_catalog", return_value=ok_resp),
+                        mock.patch.object(sdk, "log_settings", return_value=ok_resp),
+                        mock.patch.object(sdk, "compliance_settings", return_value=ok_resp),
+                        mock.patch.object(sdk, "send_device_sdk_stats", return_value=ok_resp),
+                        mock.patch.object(sdk, "send_browsing_precondition", return_value=ok_resp),
+                        self.assertLogs("src.sdk", level="DEBUG") as cm,
+                    ):
+                        boot = sdk.bootstrap_initial_trust()
+                    self.assertEqual(order, ["tnc", "sdi"])
+                    self.assertFalse(boot["steps"]["sdi_get_token"])
+                    self.assertFalse(any("sSecret99" in line for line in cm.output))
+                    self.assertFalse(any("TUPCL1.secret.lease" in line for line in cm.output))
+            finally:
+                if hasattr(sdk.client, "close"):
+                    sdk.client.close()
+
+    def test_ws5_unidbg_app_jar_sdi_handshake_manager_emits_real_get_seed(self) -> None:
+        jar_path = _UNIDBG_DIR / "app.jar"
+        if not jar_path.is_file():
+            self.skipTest("unidbg-signer/app.jar not present")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = Path(td) / "SdiProbe.java"
+            src.write_text(
+                "import com.fasterxml.jackson.databind.ObjectMapper;\n"
+                "import com.ide.tiktok.metasec.DeviceProfileConfig;\n"
+                "import com.ide.tiktok.metasec.SdiHandshakeManager;\n"
+                "import java.util.Map;\n"
+                "public class SdiProbe {\n"
+                "  public static void main(String[] args) throws Exception {\n"
+                "    ObjectMapper m = new ObjectMapper();\n"
+                "    DeviceProfileConfig p = DeviceProfileConfig.loadDefault();\n"
+                '    p.deviceId = "7497000000000000901";\n'
+                '    p.installId = "7497000000000000902";\n'
+                "    try (SdiHandshakeManager mgr = new SdiHandshakeManager(() -> p)) {\n"
+                "      Map<String, Object> r = mgr.start(p, p.deviceId, p.installId, true);\n"
+                '      System.out.println("STEP1=" + m.writeValueAsString(r));\n'
+                "    }\n"
+                '    System.out.println("CLEAN_AFTER_CLOSE=true");\n'
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            comp = subprocess.run(
+                ["javac", "--release", "21", "-cp", str(jar_path), "-d", td, str(src)],
+                capture_output=True,
+                text=True,
+            )
+            if comp.returncode != 0:
+                self.fail(f"javac failed:\n{comp.stderr}\n{comp.stdout}")
+            proc = subprocess.run(
+                ["java", f"-XX:ErrorFile={td}/hs_err.log", "-cp", f"{td};{jar_path}", "SdiProbe"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                cwd=td,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"java failed:\n{proc.stderr}\n{proc.stdout}")
+            step_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("STEP1=")]
+            self.assertTrue(step_lines, msg=f"Missing STEP1 line in stdout:\n{proc.stdout}")
+            data = json.loads(step_lines[0][6:])
+            self.assertTrue(data["ok"])
+            self.assertFalse(data["done"])
+            self.assertEqual(data["step"], "/ms/get_seed")
+            req = data["request"]
+            self.assertTrue(req["url"].startswith("https://"))
+            self.assertIn("/ms/get_seed", req["url"])
+            self.assertTrue(req["request_tag"])
+            self.assertGreater(len(base64.b64decode(req["body_b64"])), 0)
+            self.assertIn("CLEAN_AFTER_CLOSE=true", proc.stdout)
+            self.assertEqual(list(Path(td).glob("hs_err*")), [])
+
+    def test_resolve_regional_host_routes_useast2_log_idc_to_log16_useast2a(self) -> None:
+        from src.api_catalog import HOST_LOG_USEAST2A, resolve_regional_host
+
+        self.assertEqual(resolve_regional_host(region="MX", store_idc="useast2b", host_type="log"), HOST_LOG_USEAST2A)
+        self.assertEqual(resolve_regional_host(region="MX", store_idc="useast2a", host_type="log"), HOST_LOG_USEAST2A)
+
+    def test_ws6_unidbg_cow_restore_preserves_tls_and_app_context_beyond_64_switches(self) -> None:
+        jar_path = _UNIDBG_DIR / "app.jar"
+        if not jar_path.is_file():
+            self.skipTest("unidbg-signer/app.jar missing")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = Path(td) / "CowTlsStressProbe.java"
+            src.write_text(
+                """
+import com.github.unidbg.Emulator;
+import com.ide.tiktok.metasec.DeviceProfileConfig;
+import com.ide.tiktok.metasec.MetaSecEngine;
+import com.ide.tiktok.metasec.NativeMemoryGuard;
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Map;
+
+public final class CowTlsStressProbe {
+    private static long readU64(Emulator<?> emu, long addr) {
+        return ByteBuffer.wrap(emu.getBackend().mem_read(addr, 8)).order(ByteOrder.LITTLE_ENDIAN).getLong();
+    }
+
+    public static void main(String[] args) throws Exception {
+        MetaSecEngine eng = new MetaSecEngine(DeviceProfileConfig::loadDefault, "unicorn2");
+        Field fEmu = MetaSecEngine.class.getDeclaredField("emulator");
+        fEmu.setAccessible(true);
+        Emulator<?> emu = (Emulator<?>) fEmu.get(eng);
+        Field fGuard = MetaSecEngine.class.getDeclaredField("memoryGuard");
+        fGuard.setAccessible(true);
+        NativeMemoryGuard guard = (NativeMemoryGuard) fGuard.get(eng);
+        long ctxAddr = eng.getModule().base + 0x1ffc60L;
+
+        for (int i = 0; i < 75; i++) {
+            boolean isA = (i % 2 == 1);
+            DeviceProfileConfig p = DeviceProfileConfig.loadDefault();
+            p.model = isA ? "Pixel 8" : "SM-S928B";
+            p.brand = isA ? "google" : "Samsung";
+            p.deviceId = (isA ? "774100000000000" : "774200000000000") + String.format("%04d", i);
+            p.installId = (isA ? "774100000000001" : "774200000000001") + String.format("%04d", i);
+            p.secDeviceToken = isA ? "1_MS_SEC_TOK_DEV_A_075_OK" : "1_MS_SEC_TOK_DEV_B_075_OK";
+            if (i == 38) {
+                eng.restoreCoWSnapshot();
+            }
+            eng.applyStatelessRequestProfile(p, p.deviceId, p.installId);
+            Map<String, String> out = eng.sign(
+                    "https://api16-normal-c-useast1a.tiktokv.com/aweme/v2/feed/?aid=1233&i=" + i,
+                    new String[0]);
+            if (i == 1 || i == 73 || i == 74) {
+                System.out.println("CTX_" + i + "=" + readU64(emu, ctxAddr));
+                System.out.println("GOBJ_" + i + "=" + guard.getGlobalObjectCount());
+                System.out.println("ARGUS_" + i + "=" + out.getOrDefault("X-Argus", out.getOrDefault("x-argus", "")));
+            }
+        }
+        Runtime.getRuntime().halt(0);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            comp = subprocess.run(
+                ["javac", "--release", "21", "-encoding", "UTF-8", "-cp", str(jar_path), "-d", td, str(src)],
+                capture_output=True,
+                text=True,
+            )
+            if comp.returncode != 0:
+                self.fail(f"javac failed:\n{comp.stderr}\n{comp.stdout}")
+            proc = subprocess.run(
+                ["java", f"-XX:ErrorFile={td}/hs_err.log", "-cp", f"{td};{jar_path}", "CowTlsStressProbe"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=td,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"java failed:\n{proc.stderr}\n{proc.stdout}")
+            self.assertNotIn("Fatal: SDK not init", proc.stderr)
+            self.assertNotIn("exit with code:", proc.stdout)
+            vals: dict[str, str] = {}
+            for line in proc.stdout.splitlines():
+                if "=" in line and line.startswith(("CTX_", "GOBJ_", "ARGUS_")):
+                    k, v = line.split("=", 1)
+                    vals[k] = v.strip()
+            self.assertNotEqual(int(vals["CTX_1"]), 0)
+            self.assertNotEqual(int(vals["CTX_74"]), 0)
+            self.assertLessEqual(int(vals["GOBJ_74"]), int(vals["GOBJ_1"]) + 2)
+            pb_73 = decrypt_argus_protobuf(vals["ARGUS_73"])
+            pb_74 = decrypt_argus_protobuf(vals["ARGUS_74"])
+            self.assertEqual(pb_73[16][0][1], b"1_MS_SEC_TOK_DEV_A_075_OK")
+            self.assertEqual(pb_74[16][0][1], b"1_MS_SEC_TOK_DEV_B_075_OK")
+            self.assertEqual(decode_pb(pb_73[23][0][1])[1][0][1], b"Pixel 8")  # type: ignore[arg-type]
+            self.assertEqual(decode_pb(pb_74[23][0][1])[1][0][1], b"SM-S928B")  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

@@ -122,6 +122,44 @@ def frame_sign(
     )
 
 
+def sdi_handshake_start(
+    *,
+    device_id: str,
+    iid: str,
+    device_profile: dict[str, Any] | None = None,
+    include_ri_report: bool = True,
+    sign_server: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    _require_cloud_mobile_signing()
+    return REMOTE_MOBILE_SIGNER.sdi_handshake_start(
+        device_id=device_id,
+        iid=iid,
+        device_profile=device_profile,
+        include_ri_report=include_ri_report,
+        timeout=timeout,
+    )
+
+
+def sdi_handshake_continue(
+    *,
+    handshake_token: str,
+    status_code: int,
+    body_b64: str,
+    endpoint_url: str = "",
+    sign_server: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    _require_cloud_mobile_signing()
+    return REMOTE_MOBILE_SIGNER.sdi_handshake_continue(
+        handshake_token=handshake_token,
+        status_code=status_code,
+        body_b64=body_b64,
+        endpoint_url=endpoint_url,
+        timeout=timeout,
+    )
+
+
 def sign_request(
     url: str,
     stub: str = "",

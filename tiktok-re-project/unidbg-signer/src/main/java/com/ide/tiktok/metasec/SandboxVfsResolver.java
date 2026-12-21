@@ -7,10 +7,12 @@ import com.github.unidbg.file.linux.AndroidFileIO;
 import com.github.unidbg.linux.android.SystemPropertyHook;
 import com.github.unidbg.linux.android.SystemPropertyProvider;
 import com.github.unidbg.linux.file.ByteArrayFileIO;
+import com.github.unidbg.linux.file.DirectoryFileIO;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
@@ -94,6 +96,34 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
         if (pathname == null) {
             return null;
         }
+        String cleanProc = pathname.trim().replaceAll("/+$", "");
+        if ("/proc".equals(cleanProc) || "/proc/self".equals(cleanProc)) {
+            this.interceptedReadCount.incrementAndGet();
+            this.pathHitCounts.merge(cleanProc, 1L, Long::sum);
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags,
+                    cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "self"),
+                    new DirectoryFileIO.DirectoryEntry(false, String.valueOf(this.profile.effectivePid()))));
+        }
+        if (cleanProc.matches("^/proc/(?:self|\\d+)/fd$")) {
+            this.interceptedReadCount.incrementAndGet();
+            this.pathHitCounts.merge("/proc/self/fd", 1L, Long::sum);
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags,
+                    cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "0"),
+                    new DirectoryFileIO.DirectoryEntry(false, "1"),
+                    new DirectoryFileIO.DirectoryEntry(false, "2")));
+        }
+        if (cleanProc.matches("^/proc/(?:self|\\d+)/task$")) {
+            this.interceptedReadCount.incrementAndGet();
+            this.pathHitCounts.merge("/proc/self/task", 1L, Long::sum);
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags,
+                    cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, String.valueOf(this.profile.effectivePid()))));
+        }
         String norm = normalizeProcPath(pathname);
         byte[] content = null;
         switch (norm) {
@@ -152,6 +182,10 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                 break;
             case "/sys/class/thermal/thermal_zone0/temp":
                 content = "34500\n".getBytes(StandardCharsets.UTF_8);
+                break;
+            case "/proc/sys/kernel/random/boot_id":
+                content = (UUID.nameUUIDFromBytes(("boot:" + this.profile.androidId + ":" + this.profile.board)
+                        .getBytes(StandardCharsets.UTF_8)).toString() + "\n").getBytes(StandardCharsets.UTF_8);
                 break;
             default:
                 break;

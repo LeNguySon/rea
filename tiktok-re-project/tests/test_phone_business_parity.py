@@ -420,7 +420,9 @@ class PhoneBusinessParityTests(unittest.TestCase):
         self.assertEqual(len(v_res["restrictions"]), 1)
 
     def test_security_and_review_regressions(self) -> None:
-        self.assertEqual(validate_tiktok_https_base_url("https://api16-normal-no1a.tiktokv.eu/path"), "https://api16-normal-no1a.tiktokv.eu")
+        self.assertEqual(validate_tiktok_https_base_url("https://api16-normal-no1a.tiktokv.eu/"), "https://api16-normal-no1a.tiktokv.eu")
+        with self.assertRaises(ValueError):
+            validate_tiktok_https_base_url("https://api16-normal-no1a.tiktokv.eu/path")
         with self.assertRaises(ValueError):
             validate_tiktok_https_base_url("https://evil.example.com")
         with self.assertRaises(ValueError):

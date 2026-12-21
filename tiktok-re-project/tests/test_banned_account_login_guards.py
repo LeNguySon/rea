@@ -163,6 +163,42 @@ class TestBannedAccountLoginGuards(unittest.TestCase):
             username="dead_user",
             session_id="dead_sess_01",
         )
+        beat_ok = _json_resp(
+            "https://api16-normal-c-useast1a.tiktokv.com/passport/token/beat/v2/",
+            {"message": "success", "data": {"error_code": 0}},
+        )
+        info_banned = _json_resp(
+            "https://api16-normal-c-useast1a.tiktokv.com/passport/account/info/v2/",
+            {
+                "message": "error",
+                "data": {"error_code": 1024, "description": "Tài khoản đã bị khóa (DIE)"},
+            },
+        )
+        with mock.patch.object(sdk, "call_catalog", side_effect=[beat_ok, info_banned]):
+            res_banned = orch._finalize_mobile_elevation(
+                auth_res,
+                login_mode=cred.login_mode,
+                step_completed="password_login_complete",
+                elevate_network=True,
+                flow_steps={},
+            )
+        self.assertFalse(res_banned.success)
+        self.assertTrue(getattr(res_banned, "account_banned", False))
+
+        beat_failed = _json_resp(
+            "https://api16-normal-c-useast1a.tiktokv.com/passport/token/beat/v2/",
+            {"message": "error", "data": {"error_code": 1004, "description": "Token beat failed"}},
+        )
+        with mock.patch.object(sdk, "call_catalog", return_value=beat_failed):
+            res_failed = orch._finalize_mobile_elevation(
+                auth_res,
+                login_mode=cred.login_mode,
+                step_completed="password_login_complete",
+                elevate_network=True,
+                flow_steps={},
+            )
+        self.assertFalse(res_failed.success)
+
         elev_banned = MobileSessionElevationResult(
             success=False,
             account_id="77112233",
@@ -176,39 +212,6 @@ class TestBannedAccountLoginGuards(unittest.TestCase):
             message="Tài khoản đã bị khóa (DIE)",
             mobile_cookies={"sessionid": "dead_sess_01"},
         )
-        with mock.patch.object(sdk, "convert_browser_cookies_to_mobile_session", return_value=elev_banned):
-            res_banned = orch._finalize_mobile_elevation(
-                auth_res,
-                login_mode=cred.login_mode,
-                step_completed="password_login_complete",
-                elevate_network=True,
-                flow_steps={},
-            )
-        self.assertFalse(res_banned.success)
-        self.assertTrue(getattr(res_banned, "account_banned", False))
-
-        elev_failed = MobileSessionElevationResult(
-            success=False,
-            account_id="77112233",
-            username="dead_user",
-            device_id="7000000000000000001",
-            install_id="7000000000000000002",
-            is_mobile_ready=False,
-            persisted_in_store=False,
-            account_banned=False,
-            error_code=1004,
-            message="Token beat failed",
-            mobile_cookies={"sessionid": "dead_sess_01"},
-        )
-        with mock.patch.object(sdk, "convert_browser_cookies_to_mobile_session", return_value=elev_failed):
-            res_failed = orch._finalize_mobile_elevation(
-                auth_res,
-                login_mode=cred.login_mode,
-                step_completed="password_login_complete",
-                elevate_network=True,
-                flow_steps={},
-            )
-        self.assertFalse(res_failed.success)
 
         with (
             mock.patch.object(orch, "_collect_web_cookies", return_value={"sessionid": "dead_sess_01", "sid_tt": "dead_sess_01"}),

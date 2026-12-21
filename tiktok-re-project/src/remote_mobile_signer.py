@@ -678,6 +678,62 @@ class RemoteMobileSignerClient:
                 all_results.append({str(k).lower(): str(v) for k, v in inner.items()})
         return all_results
 
+    def sdi_handshake_start(
+        self,
+        *,
+        device_id: str,
+        iid: str,
+        device_profile: dict[str, Any] | None = None,
+        include_ri_report: bool = True,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        endpoints = resolve_cloud_mobile_endpoints()
+        if not endpoints:
+            raise RuntimeError("TIKTOK_CLOUD_SIGN_URL is not configured")
+        payload: dict[str, Any] = {
+            "device_id": str(device_id or "").strip(),
+            "iid": str(iid or "").strip(),
+            "include_ri_report": bool(include_ri_report),
+        }
+        if device_profile:
+            payload["device_profile"] = dict(device_profile)
+        lease = self._read_lease_token()
+        last_exc: Exception | None = None
+        for base_url in endpoints:
+            try:
+                res = self._post_one(base_url, "/v1/mobile/sdi-handshake/start", payload, lease, timeout)
+                res_copy = dict(res)
+                res_copy["endpoint_url"] = base_url
+                return res_copy
+            except (PermissionError, _NonRetryableClientError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+        raise RuntimeError(redact_lease_tokens(f"Cloud sdi-handshake/start failed: {last_exc}"))
+
+    def sdi_handshake_continue(
+        self,
+        *,
+        handshake_token: str,
+        status_code: int,
+        body_b64: str,
+        endpoint_url: str = "",
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        endpoints = [endpoint_url.strip()] if endpoint_url.strip() else resolve_cloud_mobile_endpoints()
+        if not endpoints:
+            raise RuntimeError("TIKTOK_CLOUD_SIGN_URL is not configured")
+        payload = {
+            "handshake_token": str(handshake_token or "").strip(),
+            "status_code": int(status_code),
+            "body_b64": str(body_b64 or ""),
+        }
+        lease = self._read_lease_token()
+        res = self._post_one(endpoints[0], "/v1/mobile/sdi-handshake/continue", payload, lease, timeout)
+        res_copy = dict(res)
+        res_copy["endpoint_url"] = endpoints[0]
+        return res_copy
+
     def health(self, *, timeout: float = 5.0) -> dict[str, Any]:
         endpoints = resolve_cloud_mobile_endpoints()
         if not endpoints:
