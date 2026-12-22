@@ -137,19 +137,31 @@ public final class EncryptorEngine implements AutoCloseable {
     }
 
     public static byte[] gzip(byte[] raw) throws Exception {
+        return gzip(raw, 34);
+    }
+
+    public static byte[] gzip(byte[] raw, int sdkInt) throws Exception {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         try (GZIPOutputStream gz = new GZIPOutputStream(bos)) {
             gz.write(raw);
         }
-        return bos.toByteArray();
+        byte[] out = bos.toByteArray();
+        if (out.length > 9) {
+            out[9] = (byte) (sdkInt >= 35 ? 0xFF : 0x00);
+        }
+        return out;
     }
 
     public synchronized byte[] ttEncrypt(byte[] input, boolean compressGzip) throws Exception {
+        return this.ttEncrypt(input, compressGzip, 34);
+    }
+
+    public synchronized byte[] ttEncrypt(byte[] input, boolean compressGzip, int sdkInt) throws Exception {
         if (!this.ready) {
             throw new IllegalStateException("encryptor engine not ready");
         }
         try {
-            byte[] payload = compressGzip ? EncryptorEngine.gzip(input) : input;
+            byte[] payload = compressGzip ? EncryptorEngine.gzip(input, sdkInt) : input;
             DvmObject<?> ret = this.encryptorClass.callStaticJniMethodObject(
                     (Emulator<?>) this.emulator,
                     "ttEncrypt([BI)[B",

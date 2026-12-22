@@ -620,51 +620,8 @@ public final class SdiHandshakeManager implements AutoCloseable {
                 AndroidEmulator emu = builder.build();
                 Memory memory = emu.getMemory();
                 memory.setLibraryResolver(new AndroidResolver(23));
-                final Path androidFilesHost = workDir.resolve("android_files");
-                Files.createDirectories(androidFilesHost.resolve(".msdata/mssdk/ov/.dy"));
-                final String androidFilesVirt = profile.androidFilesDir();
-                final String legacyFilesVirt = "/data/data/" + profile.packageName + "/files";
-                emu.getSyscallHandler().addIOResolver((emulator, pathname, oflags) -> {
-                    if (pathname == null) {
-                        return null;
-                    }
-                    String norm = pathname.replaceAll("/+", "/");
-                    String matchedPrefix = null;
-                    if (norm.equals(androidFilesVirt) || norm.startsWith(androidFilesVirt + "/")) {
-                        matchedPrefix = androidFilesVirt;
-                    } else if (norm.equals(legacyFilesVirt) || norm.startsWith(legacyFilesVirt + "/")) {
-                        matchedPrefix = legacyFilesVirt;
-                    }
-                    if (matchedPrefix == null) {
-                        return null;
-                    }
-                    String rel = norm.equals(matchedPrefix) ? "" : norm.substring(matchedPrefix.length() + 1);
-                    Path hostPath = rel.isEmpty() ? androidFilesHost : androidFilesHost.resolve(rel).normalize();
-                    if (!hostPath.startsWith(androidFilesHost)) {
-                        return FileResult.failed(2);
-                    }
-                    try {
-                        if (Files.isDirectory(hostPath)) {
-                            return FileResult.success((AndroidFileIO) new DirectoryFileIO(oflags, norm, hostPath.toFile()));
-                        }
-                        boolean creat = (oflags & 0x40) != 0;
-                        boolean trunc = (oflags & 0x200) != 0;
-                        if (!Files.exists(hostPath)) {
-                            if (!creat) {
-                                return FileResult.failed(2);
-                            }
-                            if (hostPath.getParent() != null) {
-                                Files.createDirectories(hostPath.getParent());
-                            }
-                            Files.createFile(hostPath);
-                        } else if (trunc) {
-                            Files.newByteChannel(hostPath, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).close();
-                        }
-                        return FileResult.success((AndroidFileIO) new SimpleFileIO(oflags, hostPath.toFile(), norm));
-                    } catch (Exception e) {
-                        return FileResult.failed(5);
-                    }
-                });
+                emu.getSyscallHandler().addIOResolver(
+                        SandboxVfsResolver.createAndroidFilesIoResolver(workDir, () -> profile, null));
                 SandboxVfsResolver vfs = new SandboxVfsResolver(profile);
                 emu.getSyscallHandler().addIOResolver(vfs);
                 vfs.installSystemPropertyHook(emu);

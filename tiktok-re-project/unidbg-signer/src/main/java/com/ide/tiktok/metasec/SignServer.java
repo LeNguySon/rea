@@ -471,6 +471,9 @@ public final class SignServer {
             long ticketMs = tsVal < 10_000_000_000L ? tsVal * 1000L : tsVal;
             flat.add("x-ss-req-ticket");
             flat.add(String.valueOf(ticketMs));
+            if (reqProfile.requestTimestampMs <= 0L) {
+                reqProfile.requestTimestampMs = ticketMs;
+            }
         }
 
         String parsedStub = textOrNull(req, "stub");
@@ -489,6 +492,28 @@ public final class SignServer {
         if (parsedStub != null && !parsedStub.isEmpty()) {
             flat.add("x-ss-stub");
             flat.add(parsedStub.toUpperCase(Locale.ROOT));
+        }
+        JsonNode extraHeaders = req.get("headers");
+        if (extraHeaders != null && extraHeaders.isObject()) {
+            java.util.HashSet<String> seen = new java.util.HashSet<>();
+            for (int i = 0; i < flat.size(); i += 2) {
+                seen.add(flat.get(i).toLowerCase(Locale.ROOT));
+            }
+            int added = 0;
+            var it = extraHeaders.fields();
+            while (it.hasNext() && added < 32) {
+                var entry = it.next();
+                String hk = entry.getKey() == null ? "" : entry.getKey().trim().toLowerCase(Locale.ROOT);
+                String hv = entry.getValue() == null || entry.getValue().isNull() ? "" : entry.getValue().asText();
+                if (hk.isEmpty() || hk.length() > 128 || hv.length() > 4096 || hasControlChars(hk) || hasControlChars(hv)) {
+                    continue;
+                }
+                if (seen.add(hk)) {
+                    flat.add(hk);
+                    flat.add(hv);
+                    added++;
+                }
+            }
         }
         return new ParsedSignRequest(parsedUrl, parsedDid, parsedIid, parsedStub, reqProfile, flat.toArray(new String[0]));
     }
@@ -649,6 +674,7 @@ public final class SignServer {
         }
         final byte[] raw;
         final boolean compress;
+        final int sdkInt;
         try {
             JsonNode req = parseJsonBody(ex);
             String dataB64 = textOrNull(req, "data_b64");
@@ -659,6 +685,18 @@ public final class SignServer {
                 raw = data == null ? new byte[0] : data.getBytes(StandardCharsets.UTF_8);
             }
             compress = !req.has("gzip") || req.get("gzip").asBoolean(true);
+            int parsedSdk = defaultProfile.sdkInt;
+            if (req.has("sdk_int")) {
+                parsedSdk = req.get("sdk_int").asInt(parsedSdk);
+            } else if (req.has("device_profile") && req.get("device_profile").isObject()) {
+                JsonNode dp = req.get("device_profile");
+                if (dp.has("sdkInt")) {
+                    parsedSdk = dp.get("sdkInt").asInt(parsedSdk);
+                } else if (dp.has("os_api")) {
+                    parsedSdk = dp.get("os_api").asInt(parsedSdk);
+                }
+            }
+            sdkInt = parsedSdk;
         } catch (BodyTooLargeException tooLarge) {
             writeJson(ex, 413, Map.of("ok", false, "error", tooLarge.getMessage()));
             return;
@@ -671,7 +709,7 @@ public final class SignServer {
         boolean invalidate = false;
         try {
             encryptor = pool.borrowObject();
-            byte[] encrypted = encryptor.ttEncrypt(raw, compress);
+            byte[] encrypted = encryptor.ttEncrypt(raw, compress, sdkInt);
 
             StringBuilder magic = new StringBuilder();
             for (int i = 0; i < Math.min(encrypted.length, 6); i++) {
@@ -755,7 +793,7 @@ public final class SignServer {
             boolean encInvalidate = false;
             try {
                 encryptor = encPool.borrowObject();
-                byte[] encrypted = encryptor.ttEncrypt(rawBody, gzipBody);
+                byte[] encrypted = encryptor.ttEncrypt(rawBody, gzipBody, parsed.reqProfile.sdkInt);
                 encryptedB64 = Base64.getEncoder().encodeToString(encrypted);
                 effectiveStub = md5Hex(encrypted);
                 effectiveHeaders = replaceOrAppendStub(parsed.flatHeaders, effectiveStub);

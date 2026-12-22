@@ -12,40 +12,120 @@ import com.github.unidbg.linux.android.dvm.wrapper.DvmBoolean;
 import com.github.unidbg.linux.android.dvm.wrapper.DvmInteger;
 import com.github.unidbg.linux.android.dvm.wrapper.DvmLong;
 import com.ide.tiktok.metasec.DeviceProfileConfig;
+import java.io.ByteArrayOutputStream;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
+import java.security.Signature;
 import java.security.spec.ECGenParameterSpec;
 import java.util.Map;
-import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * Reusable r0env-style JNI Mock Template for Android System Services:
- * Settings (Secure/Global/System), TelephonyManager, ConnectivityManager/NetworkInfo,
- * WifiManager/WifiInfo, BatteryManager, PowerManager, AudioManager, WindowManager, SensorManager.
- */
 public final class SystemServicesJniTemplate implements JniMockTemplate {
     private static final String NAME = "SystemServicesJniTemplate";
-    private static volatile KeyPair cachedEcKeyPair;
+    private static final int MAX_CACHED_EC_KEYS = 4096;
+    private static final ConcurrentHashMap<String, KeyPair> EC_KEYS_BY_DEVICE = new ConcurrentHashMap<>();
+    private static final byte[] ECDSA_SHA256_ALG_DER = new byte[] {
+            0x30, 0x0a, 0x06, 0x08, 0x2a, (byte) 0x86, 0x48, (byte) 0xce, 0x3d, 0x04, 0x03, 0x02
+    };
 
-    private static KeyPair getOrCreateEcKeyPair() {
-        KeyPair kp = cachedEcKeyPair;
-        if (kp != null) {
-            return kp;
+    private static String deviceEcCacheKey(DeviceProfileConfig p) {
+        if (p == null) {
+            return "default";
         }
-        synchronized (SystemServicesJniTemplate.class) {
-            if (cachedEcKeyPair == null) {
-                try {
-                    KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
-                    kpg.initialize(new ECGenParameterSpec("secp256r1"));
-                    cachedEcKeyPair = kpg.generateKeyPair();
-                } catch (Exception e) {
-                    throw new IllegalStateException("EC key generation failed", e);
-                }
+        return (p.deviceId == null ? "" : p.deviceId)
+                + "|" + (p.androidId == null ? "" : p.androidId)
+                + "|" + (p.model == null ? "" : p.model);
+    }
+
+    public static KeyPair getOrCreateEcKeyPairForDevice(DeviceProfileConfig p) {
+        String key = deviceEcCacheKey(p);
+        KeyPair existing = EC_KEYS_BY_DEVICE.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        if (EC_KEYS_BY_DEVICE.size() >= MAX_CACHED_EC_KEYS) {
+            EC_KEYS_BY_DEVICE.clear();
+        }
+        return EC_KEYS_BY_DEVICE.computeIfAbsent(key, ignored -> {
+            try {
+                KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+                kpg.initialize(new ECGenParameterSpec("secp256r1"));
+                return kpg.generateKeyPair();
+            } catch (Exception e) {
+                throw new IllegalStateException("EC key generation failed", e);
             }
-            return cachedEcKeyPair;
+        });
+    }
+
+    public static byte[] buildX509CertificateDer(DeviceProfileConfig p, KeyPair kp) {
+        try {
+            String cn = (p != null && p.model != null && !p.model.isEmpty()) ? ("AndroidKeystore-" + p.model) : "AndroidKeystore";
+            byte[] serialHash = MessageDigest.getInstance("SHA-256")
+                    .digest((deviceEcCacheKey(p) + ":x509").getBytes(StandardCharsets.UTF_8));
+            byte[] serialRaw = new byte[8];
+            System.arraycopy(serialHash, 0, serialRaw, 0, 8);
+            serialRaw[0] &= 0x7F;
+            if (serialRaw[0] == 0) {
+                serialRaw[0] = 0x01;
+            }
+            byte[] version = derTlv(0xA0, derTlv(0x02, new byte[] { 0x02 }));
+            byte[] serial = derTlv(0x02, new BigInteger(1, serialRaw).toByteArray());
+            byte[] cnOid = derTlv(0x06, new byte[] { 0x55, 0x04, 0x03 });
+            byte[] name = derTlv(0x30, derTlv(0x31, derTlv(0x30, concat(cnOid, derTlv(0x0C, cn.getBytes(StandardCharsets.UTF_8))))));
+            byte[] validity = derTlv(0x30, concat(
+                    derTlv(0x17, "240101000000Z".getBytes(StandardCharsets.US_ASCII)),
+                    derTlv(0x17, "390101000000Z".getBytes(StandardCharsets.US_ASCII))));
+            byte[] kuExt = derTlv(0x30, concat(
+                    derTlv(0x06, new byte[] { 0x55, 0x1D, 0x0F }),
+                    derTlv(0x01, new byte[] { (byte) 0xFF }),
+                    derTlv(0x04, derTlv(0x03, new byte[] { 0x07, (byte) 0x80 }))));
+            byte[] extensions = derTlv(0xA3, derTlv(0x30, kuExt));
+            byte[] tbs = derTlv(0x30, concat(
+                    version, serial, ECDSA_SHA256_ALG_DER, name, validity, name, kp.getPublic().getEncoded(), extensions));
+            Signature sig = Signature.getInstance("SHA256withECDSA");
+            sig.initSign(kp.getPrivate());
+            sig.update(tbs);
+            byte[] sigBytes = sig.sign();
+            byte[] bitStringSig = concat(new byte[] { 0x00 }, sigBytes);
+            return derTlv(0x30, concat(tbs, ECDSA_SHA256_ALG_DER, derTlv(0x03, bitStringSig)));
+        } catch (Exception e) {
+            throw new IllegalStateException("X509 certificate encoding failed", e);
         }
+    }
+
+    private static byte[] derTlv(int tag, byte[] content) {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(content.length + 8);
+        bos.write(tag);
+        int len = content.length;
+        if (len < 0x80) {
+            bos.write(len);
+        } else if (len <= 0xFF) {
+            bos.write(0x81);
+            bos.write(len);
+        } else {
+            bos.write(0x82);
+            bos.write((len >>> 8) & 0xFF);
+            bos.write(len & 0xFF);
+        }
+        bos.write(content, 0, len);
+        return bos.toByteArray();
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        int total = 0;
+        for (byte[] part : parts) {
+            total += part.length;
+        }
+        byte[] out = new byte[total];
+        int off = 0;
+        for (byte[] part : parts) {
+            System.arraycopy(part, 0, out, off, part.length);
+            off += part.length;
+        }
+        return out;
     }
 
     @Override
@@ -176,7 +256,7 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         r.onObjectMethod(NAME, "android/net/wifi/WifiManager->getConnectionInfo()Landroid/net/wifi/WifiInfo;",
                 (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/net/wifi/WifiInfo", new DvmClass[0]).newObject(ctx.profile())));
         r.onBooleanMethod(NAME, "android/net/wifi/WifiManager->isWifiEnabled()Z", (vm, o, s, a) -> JniDispatchResult.handled(!ctx.profile().isCellularActive()));
-        r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getSSID()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, "\"Home_5G\"")));
+        r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getSSID()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().effectiveWifiSsid())));
         r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getBSSID()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, "02:00:00:00:00:00")));
         r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getMacAddress()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, "02:00:00:00:00:00")));
         r.onIntMethod(NAME, "android/net/wifi/WifiInfo->getRssi()I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().effectiveWifiRssi()));
@@ -185,8 +265,8 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         r.onIntMethod(NAME, "android/os/BatteryManager->getIntProperty(I)I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().effectiveBatteryLevel()));
         r.onBooleanMethod(NAME, "android/os/PowerManager->isInteractive()Z", (vm, o, s, a) -> JniDispatchResult.handled(true));
         r.onBooleanMethod(NAME, "android/os/PowerManager->isScreenOn()Z", (vm, o, s, a) -> JniDispatchResult.handled(true));
-        r.onIntMethod(NAME, "android/media/AudioManager->getStreamVolume(I)I", (vm, o, s, a) -> JniDispatchResult.handled(7));
-        r.onIntMethod(NAME, "android/media/AudioManager->getStreamMaxVolume(I)I", (vm, o, s, a) -> JniDispatchResult.handled(15));
+        r.onIntMethod(NAME, "android/media/AudioManager->getStreamVolume(I)I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().effectiveStreamVolume()));
+        r.onIntMethod(NAME, "android/media/AudioManager->getStreamMaxVolume(I)I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().effectiveStreamMaxVolume()));
         r.onStaticObjectField(NAME, "android/content/Context->CAMERA_SERVICE:Ljava/lang/String;",
                 (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, "camera")));
         r.onObjectMethod(NAME, "android/hardware/camera2/CameraManager->getCameraIdList()[Ljava/lang/String;",
@@ -196,7 +276,7 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
             String camId = idObj == null ? "0" : String.valueOf(idObj.getValue());
             return JniDispatchResult.handled(vm.resolveClass("android/hardware/camera2/CameraCharacteristics").newObject(camId));
         });
-        registerExtendedCamera(r);
+        registerExtendedCamera(r, ctx);
         registerMediaDrmAndKeystore(r, ctx);
     }
 
@@ -239,7 +319,7 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                 (vm, c, s, a) -> JniDispatchResult.handled(null));
     }
 
-    private static void registerExtendedCamera(ModularJniRouter r) {
+    private static void registerExtendedCamera(ModularJniRouter r, JniMockContext ctx) {
         for (String camKey : new String[] {
                 "LENS_FACING",
                 "REQUEST_AVAILABLE_CAPABILITIES",
@@ -275,12 +355,27 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                 case "INFO_SUPPORTED_HARDWARE_LEVEL" -> JniDispatchResult.handled(DvmInteger.valueOf((VM) vm, 1));
                 case "FLASH_INFO_AVAILABLE" -> JniDispatchResult.handled(DvmBoolean.valueOf((VM) vm, !"1".equals(camId)));
                 case "SENSOR_ORIENTATION" -> JniDispatchResult.handled(DvmInteger.valueOf((VM) vm, "1".equals(camId) ? 270 : 90));
-                case "SENSOR_INFO_SENSITIVITY_RANGE" -> JniDispatchResult.handled(vm.resolveClass("android/util/Range").newObject(new int[] { 100, 6400 }));
+                case "SENSOR_INFO_SENSITIVITY_RANGE" -> JniDispatchResult.handled(vm.resolveClass("android/util/Range").newObject(new int[] { 50, "1".equals(camId) ? 3200 : 6400 }));
                 case "SENSOR_INFO_EXPOSURE_TIME_RANGE" -> JniDispatchResult.handled(vm.resolveClass("android/util/Range").newObject(new long[] { 100_000L, 1_000_000_000L }));
-                case "SENSOR_INFO_PHYSICAL_SIZE" -> JniDispatchResult.handled(vm.resolveClass("android/util/SizeF").newObject(new float[] { 5.6f, 4.2f }));
-                case "SENSOR_INFO_PIXEL_ARRAY_SIZE" -> JniDispatchResult.handled(vm.resolveClass("android/util/Size").newObject(new int[] { 4000, 3000 }));
-                case "LENS_INFO_AVAILABLE_FOCAL_LENGTHS" -> JniDispatchResult.handled(new FloatArray((VM) vm, new float[] { 4.7f }));
-                case "LENS_INFO_AVAILABLE_APERTURES" -> JniDispatchResult.handled(new FloatArray((VM) vm, new float[] { 1.8f }));
+                case "SENSOR_INFO_PHYSICAL_SIZE" -> {
+                    DeviceProfileConfig p = ctx.profile();
+                    float w = "1".equals(camId) ? 4.4f : 5.2f + (Math.abs((p.model == null ? "" : p.model).hashCode()) % 12) * 0.1f;
+                    yield JniDispatchResult.handled(vm.resolveClass("android/util/SizeF").newObject(new float[] { w, w * 0.75f }));
+                }
+                case "SENSOR_INFO_PIXEL_ARRAY_SIZE" -> {
+                    DeviceProfileConfig p = ctx.profile();
+                    int[] rear = (p.model != null && (p.model.contains("S92") || p.model.contains("Ultra")))
+                            ? new int[] { 4080, 3060 }
+                            : new int[] { 4000, 3000 };
+                    int[] dims = "1".equals(camId) ? new int[] { 3264, 2448 } : rear;
+                    yield JniDispatchResult.handled(vm.resolveClass("android/util/Size").newObject(dims));
+                }
+                case "LENS_INFO_AVAILABLE_FOCAL_LENGTHS" -> {
+                    DeviceProfileConfig p = ctx.profile();
+                    float fl = "1".equals(camId) ? 3.2f : 4.5f + (Math.abs((p.board == null ? "" : p.board).hashCode()) % 8) * 0.1f;
+                    yield JniDispatchResult.handled(new FloatArray((VM) vm, new float[] { fl }));
+                }
+                case "LENS_INFO_AVAILABLE_APERTURES" -> JniDispatchResult.handled(new FloatArray((VM) vm, new float[] { "1".equals(camId) ? 2.2f : 1.8f }));
                 case "CONTROL_AF_AVAILABLE_MODES" -> JniDispatchResult.handled(new IntArray((VM) vm, new int[] { 0, 1, 3, 4 }));
                 case "CONTROL_AE_AVAILABLE_MODES" -> JniDispatchResult.handled(new IntArray((VM) vm, new int[] { 0, 1, 2, 3 }));
                 case "CONTROL_AWB_AVAILABLE_MODES" -> JniDispatchResult.handled(new IntArray((VM) vm, new int[] { 0, 1 }));
@@ -381,7 +476,7 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                 case "description" -> "Widevine CDM";
                 case "algorithms" -> "AES/CBC/NoPadding,HmacSHA256";
                 case "securityLevel" -> "L1";
-                case "systemId" -> "22590";
+                case "systemId" -> ctx.profile().effectiveMediaDrmSystemId();
                 default -> "";
             };
             return JniDispatchResult.handled(new StringObject((VM) vm, v));
@@ -431,7 +526,10 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         r.onBooleanMethod(NAME, "java/security/KeyStore->containsAlias(Ljava/lang/String;)Z",
                 (vm, o, s, a) -> JniDispatchResult.handled(false));
         r.onObjectMethod(NAME, "java/security/KeyStore->getCertificateChain(Ljava/lang/String;)[Ljava/security/cert/Certificate;", (vm, o, s, a) -> {
-            DvmObject<?> cObj = vm.resolveClass("java/security/cert/X509Certificate").newObject(getOrCreateEcKeyPair().getPublic());
+            DeviceProfileConfig p = ctx.profile();
+            KeyPair kp = getOrCreateEcKeyPairForDevice(p);
+            byte[] certDer = buildX509CertificateDer(p, kp);
+            DvmObject<?> cObj = vm.resolveClass("java/security/cert/X509Certificate").newObject(certDer);
             return JniDispatchResult.handled(new ArrayObject(cObj));
         });
         r.onStaticObjectMethod(NAME, "java/security/KeyPairGenerator->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyPairGenerator;",
@@ -439,15 +537,30 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         r.onVoidMethodMatching(NAME, sig -> sig.startsWith("java/security/KeyPairGenerator->") && sig.endsWith(")V"),
                 (vm, c, s, a) -> JniDispatchResult.handled(null));
         r.onObjectMethod(NAME, "java/security/KeyPairGenerator->generateKeyPair()Ljava/security/KeyPair;",
-                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/KeyPair").newObject(getOrCreateEcKeyPair())));
-        r.onObjectMethod(NAME, "java/security/KeyPair->getPublic()Ljava/security/PublicKey;",
-                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/PublicKey").newObject(getOrCreateEcKeyPair().getPublic())));
-        r.onObjectMethod(NAME, "java/security/KeyPair->getPrivate()Ljava/security/PrivateKey;",
-                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/PrivateKey").newObject(getOrCreateEcKeyPair().getPrivate())));
+                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/KeyPair").newObject(getOrCreateEcKeyPairForDevice(ctx.profile()))));
+        r.onObjectMethod(NAME, "java/security/KeyPair->getPublic()Ljava/security/PublicKey;", (vm, o, s, a) -> {
+            KeyPair kp = (o != null && o.getValue() instanceof KeyPair k) ? k : getOrCreateEcKeyPairForDevice(ctx.profile());
+            return JniDispatchResult.handled(vm.resolveClass("java/security/PublicKey").newObject(kp.getPublic()));
+        });
+        r.onObjectMethod(NAME, "java/security/KeyPair->getPrivate()Ljava/security/PrivateKey;", (vm, o, s, a) -> {
+            KeyPair kp = (o != null && o.getValue() instanceof KeyPair k) ? k : getOrCreateEcKeyPairForDevice(ctx.profile());
+            return JniDispatchResult.handled(vm.resolveClass("java/security/PrivateKey").newObject(kp.getPrivate()));
+        });
         r.onObjectMethodMatching(NAME, sig -> "java/security/PublicKey->getEncoded()[B".equals(sig)
-                        || "java/security/Key->getEncoded()[B".equals(sig)
-                        || "java/security/cert/Certificate->getEncoded()[B".equals(sig)
+                        || "java/security/Key->getEncoded()[B".equals(sig),
+                (vm, o, s, a) -> {
+                    byte[] enc = (o != null && o.getValue() instanceof java.security.Key k)
+                            ? k.getEncoded()
+                            : getOrCreateEcKeyPairForDevice(ctx.profile()).getPublic().getEncoded();
+                    return JniDispatchResult.handled(new ByteArray((VM) vm, enc));
+                });
+        r.onObjectMethodMatching(NAME, sig -> "java/security/cert/Certificate->getEncoded()[B".equals(sig)
                         || "java/security/cert/X509Certificate->getEncoded()[B".equals(sig),
-                (vm, o, s, a) -> JniDispatchResult.handled(new ByteArray((VM) vm, getOrCreateEcKeyPair().getPublic().getEncoded())));
+                (vm, o, s, a) -> {
+                    byte[] certDer = (o != null && o.getValue() instanceof byte[] b)
+                            ? b
+                            : buildX509CertificateDer(ctx.profile(), getOrCreateEcKeyPairForDevice(ctx.profile()));
+                    return JniDispatchResult.handled(new ByteArray((VM) vm, certDer));
+                });
     }
 }

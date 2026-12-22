@@ -125,6 +125,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
 
     private volatile DeviceProfileConfig baseProfile;
     private volatile DeviceProfileConfig activeProfile;
+    private volatile String activeSessionScopeKey = "boot";
     private volatile boolean ready;
     private volatile boolean sdkInitialized;
     private String sdkVersionStr = "v05.02.09-alpha.3";
@@ -191,6 +192,11 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
 
         // Phase 3.2: Install Virtual File System IOResolver & SystemPropertyHook
         this.vfsResolver = new SandboxVfsResolver(this.activeProfile);
+        this.emulator.getSyscallHandler().addIOResolver(
+                SandboxVfsResolver.createAndroidFilesIoResolver(
+                        this.workDir,
+                        () -> this.activeProfile,
+                        () -> this.activeSessionScopeKey));
         this.emulator.getSyscallHandler().addIOResolver(this.vfsResolver);
         this.vfsResolver.installSystemPropertyHook(this.emulator);
 
@@ -340,6 +346,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
         try {
             Map<String, Object> map = new LinkedHashMap<>(p.toJsonObject());
             map.remove("signSeq");
+            map.remove("requestTimestampMs");
             byte[] jsonBytes = JSON_MAPPER.writeValueAsBytes(map);
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(jsonBytes);
             StringBuilder sb = new StringBuilder(64);
@@ -361,7 +368,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
             byte[] seqBytes = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(effSeq - 1L).array();
             this.emulator.getBackend().mem_write(this.module.base + METASEC_BSS_SIGN_SEQ_OFF, seqBytes);
 
-            long effInstallSec = Math.max(1L, p.effectiveFirstInstallTimeMs() / 1000L);
+            long effInstallSec = p.effectiveInitTsSec(p.requestTimestampMs);
             byte[] tsBytes = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(effInstallSec).array();
             this.emulator.getBackend().mem_write(this.module.base + METASEC_BSS_INIT_TS_OFF, tsBytes);
         } catch (Throwable ignored) {
@@ -503,11 +510,13 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
             this.sdkInitialized = false;
             this.deviceId = merged.deviceId;
             this.installId = merged.installId;
+            this.activeSessionScopeKey = "session";
+            deleteQuietly(this.workDir.resolve("android_files").resolve("session"));
             this.restorePrefStoreFromGolden(merged);
             this.bootstrapSdk(merged.appId, merged.deviceId, merged.installId);
         } else {
             this.ensureIds(merged.deviceId, merged.installId);
-            if (merged.signSeq > 0L || merged.firstInstallTimeMs > 0L) {
+            if (merged.signSeq > 0L || merged.firstInstallTimeMs > 0L || merged.coldStartSec > 0L || merged.uptimeSec > 0L) {
                 this.syncNativeSequenceAndInstallTime(merged);
             }
         }
@@ -628,14 +637,13 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
 
     private void warmupSigns() {
         DeviceProfileConfig p = this.activeProfile;
-        String warmUrl = "https://api16-normal-useast5.tiktokv.us/aweme/v1/config/get/"
+        String warmUrl = "https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/config/get/"
                 + "?aid=" + p.appId + "&device_id=" + this.deviceId + "&iid=" + this.installId
                 + "&version_name=" + p.appVersion;
         String[] warmHeaders = new String[] {
-                "cookie", "store-idc=useast5; tt-target-idc=useast8",
-                "user-agent", p.packageName + "/" + p.appVersion
+                "user-agent", p.packageName + "/" + p.versionCode
                         + " (Linux; U; Android " + p.osRelease + "; en_US; " + p.model
-                        + "; Build/" + p.buildId + "; Cronet/TTNetVersion:unknown)",
+                        + "; Build/" + p.buildId + ";tt-ok/3.12.13.4-alpha.66-quictest)",
                 "x-ss-stub", "D41D8CD98F00B204E9800998ECF8427E"
         };
         for (int i = 0; i < 2; ++i) {
@@ -643,6 +651,21 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
                 this.sign(warmUrl, warmHeaders);
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    private static void deleteQuietly(Path root) {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        try (var stream = Files.walk(root)) {
+            stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (Exception ignored) {
+                }
+            });
+        } catch (Exception ignored) {
         }
     }
 
@@ -667,13 +690,18 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
             this.callNative(OP_SET_COLLECT_MODE, effCollectMode, handle, null, null);
         } catch (Throwable ignored) {
         }
+        String effSettings = (this.activeProfile != null
+                && this.activeProfile.msSettingsAndroid != null
+                && !this.activeProfile.msSettingsAndroid.isEmpty())
+                        ? this.activeProfile.msSettingsAndroid
+                        : DEFAULT_MS_SETTINGS_ANDROID;
         try {
             this.callNative(
                     OP_UPDATE_MS_SETTINGS,
                     0,
                     handle,
                     "ms_settings_android",
-                    new StringObject(this.vm, DEFAULT_MS_SETTINGS_ANDROID));
+                    new StringObject(this.vm, effSettings));
         } catch (Throwable ignored) {
         }
         this.seedPrefStoreFromProfile(this.activeProfile);
@@ -842,6 +870,9 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
 
     private String buildAppConfigJson(String appId) {
         DeviceProfileConfig p = this.activeProfile;
+        String effSettings = (p != null && p.msSettingsAndroid != null && !p.msSettingsAndroid.isEmpty())
+                ? p.msSettingsAndroid
+                : DEFAULT_MS_SETTINGS_ANDROID;
         List<Object> cfg = Arrays.asList(
                 appId == null ? "" : appId,
                 "",
@@ -857,7 +888,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
                 "1",
                 "5",
                 Arrays.asList(),
-                Arrays.asList("ms_settings_android", DEFAULT_MS_SETTINGS_ANDROID));
+                Arrays.asList("ms_settings_android", effSettings));
         try {
             return JSON_MAPPER.writeValueAsString(cfg);
         } catch (Exception e) {

@@ -28,7 +28,9 @@ import unicorn.Arm64Const;
 public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
     private static final int UTSNAME_FIELD_LEN = 65;
     private static final int NR_READ = 63;
+    private static final int NR_CLOCK_GETTIME = 113;
     private static final int NR_PRCTL = 167;
+    private static final int NR_GETTIMEOFDAY = 169;
     private static final int NR_RECVFROM = 207;
     private static final short NLMSG_DONE = 3;
     private static final short NLM_F_MULTI = 2;
@@ -68,8 +70,55 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
             if ((nr == NR_READ || nr == NR_RECVFROM) && handleNetlinkRead(backend, emulator, nr)) {
                 return;
             }
+            if ((nr == NR_CLOCK_GETTIME || nr == NR_GETTIMEOFDAY) && handleRequestedWallClock(backend, emulator, nr)) {
+                return;
+            }
         }
         super.hook(backend, intno, swi, user);
+    }
+
+    private boolean handleRequestedWallClock(Backend backend, Emulator<?> emulator, int nr) {
+        DeviceProfileConfig p = this.profile;
+        if (p == null || p.requestTimestampMs <= 0L) {
+            return false;
+        }
+        long ms = p.requestTimestampMs < 10_000_000_000L
+                ? p.requestTimestampMs * 1000L
+                : p.requestTimestampMs;
+        long sec = ms / 1000L;
+        long remMs = Math.max(0L, ms % 1000L);
+        RegisterContext ctx = emulator.getContext();
+        if (nr == NR_CLOCK_GETTIME) {
+            int clkId = ctx.getIntArg(0);
+            if (clkId != 0 && clkId != 5) {
+                return false;
+            }
+            UnidbgPointer tp = ctx.getPointerArg(1);
+            if (tp == null) {
+                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, -14);
+                return true;
+            }
+            ByteBuffer bb = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+            bb.putLong(sec).putLong(remMs * 1_000_000L);
+            tp.write(0, bb.array(), 0, 16);
+            backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+            return true;
+        }
+        if (nr == NR_GETTIMEOFDAY) {
+            UnidbgPointer tv = ctx.getPointerArg(0);
+            if (tv != null) {
+                ByteBuffer bb = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+                bb.putLong(sec).putLong(remMs * 1_000L);
+                tv.write(0, bb.array(), 0, 16);
+            }
+            UnidbgPointer tz = ctx.getPointerArg(1);
+            if (tz != null) {
+                tz.write(0, new byte[8], 0, 8);
+            }
+            backend.reg_write(Arm64Const.UC_ARM64_REG_X0, 0);
+            return true;
+        }
+        return false;
     }
 
     private boolean handleNetlinkRead(Backend backend, Emulator<?> emulator, int nr) {

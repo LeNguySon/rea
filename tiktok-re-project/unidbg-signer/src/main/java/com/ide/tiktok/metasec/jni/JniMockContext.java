@@ -12,8 +12,6 @@ import java.util.function.Supplier;
  * Guarantees stateless per-request DeviceProfileConfig rotation and monotonic SystemClock advancement.
  */
 public final class JniMockContext {
-    private static final long BASE_BOOT_UPTIME_MS = 1_845_200L;
-    private static final long BASE_PROCESS_START_MS = 12_450L;
     private static final long PROCESS_START_WALL_MS = System.currentTimeMillis();
     private static final long PROCESS_START_NANO = System.nanoTime();
 
@@ -29,6 +27,7 @@ public final class JniMockContext {
     private final Supplier<DvmObject<?>> appContextSupplier;
     private final Map<String, String> prefStore;
     private final AtomicLong sessionHandle;
+    private final AtomicLong threadTimeCalls = new AtomicLong(0L);
     private final HttpRelayCallback httpRelayCallback;
 
     public JniMockContext(
@@ -81,20 +80,40 @@ public final class JniMockContext {
         return this.httpRelayCallback;
     }
 
-    /** Monotonically advancing SystemClock.elapsedRealtime() / uptimeMillis() avoiding frozen-clock detection. */
+    public long currentTimeMillis() {
+        DeviceProfileConfig p = this.profile();
+        if (p != null && p.requestTimestampMs > 0L) {
+            return p.requestTimestampMs < 10_000_000_000L
+                    ? p.requestTimestampMs * 1000L
+                    : p.requestTimestampMs;
+        }
+        return System.currentTimeMillis();
+    }
+
+    public long currentThreadTimeMillis() {
+        long calls = this.threadTimeCalls.incrementAndGet();
+        DeviceProfileConfig p = this.profile();
+        long base = p != null ? p.effectiveThreadTimeBaseMs() : 18L;
+        return base + calls * 2L;
+    }
+
     public long elapsedRealtimeMillis() {
+        DeviceProfileConfig p = this.profile();
+        long bootMs = p != null ? p.effectiveBootUptimeMs() : 1_845_200L;
         long deltaMs = Math.max(0L, System.currentTimeMillis() - PROCESS_START_WALL_MS);
-        return BASE_BOOT_UPTIME_MS + deltaMs;
+        return bootMs + deltaMs;
     }
 
-    /** Monotonically advancing SystemClock.elapsedRealtimeNanos() with sub-millisecond nanoTime resolution. */
     public long elapsedRealtimeNanos() {
+        DeviceProfileConfig p = this.profile();
+        long bootMs = p != null ? p.effectiveBootUptimeMs() : 1_845_200L;
         long deltaNs = Math.max(0L, System.nanoTime() - PROCESS_START_NANO);
-        return (BASE_BOOT_UPTIME_MS * 1_000_000L) + deltaNs;
+        return (bootMs * 1_000_000L) + deltaNs;
     }
 
-    /** Consistent Process.getStartElapsedRealtime() strictly earlier than elapsedRealtimeMillis(). */
     public long processStartElapsedRealtimeMillis() {
-        return BASE_PROCESS_START_MS;
+        DeviceProfileConfig p = this.profile();
+        long procMs = p != null ? p.effectiveProcessStartMs() : 12_450L;
+        return Math.min(procMs, this.elapsedRealtimeMillis() - 500L);
     }
 }

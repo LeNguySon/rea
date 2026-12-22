@@ -5,7 +5,9 @@ import com.github.unidbg.linux.android.dvm.StringObject;
 import com.github.unidbg.linux.android.dvm.VM;
 import com.github.unidbg.linux.android.dvm.array.ArrayObject;
 import com.github.unidbg.linux.android.dvm.array.ByteArray;
+import com.github.unidbg.linux.android.dvm.array.FloatArray;
 import com.github.unidbg.linux.android.dvm.wrapper.DvmBoolean;
+import com.ide.tiktok.metasec.DeviceProfileConfig;
 
 /**
  * TikTok libmetasec_ov.so-specific JNI Bridge Template:
@@ -56,6 +58,11 @@ public final class MetaSecBridgeJniTemplate implements JniMockTemplate {
                     if (opcode == 0x1000033) {
                         return JniDispatchResult.handled(null);
                     }
+                    if (opcode == 0x1000035) {
+                        DeviceProfileConfig p = ctx.profile();
+                        float[] orientation = p != null ? p.effectiveSensorOrientation() : new float[] { 0.0f, 0.0f, 0.0f };
+                        return JniDispatchResult.handled(new FloatArray((VM) vm, orientation));
+                    }
                     if (opcode == 0x1000001b) {
                         return JniDispatchResult.handled(vm.resolveClass("java/util/ArrayList").newObject(java.util.List.of()));
                     }
@@ -93,9 +100,6 @@ public final class MetaSecBridgeJniTemplate implements JniMockTemplate {
                         return JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().androidBaseApkPath()));
                     }
                     if (opcode == 0x10003) {
-                        if (ctx.httpRelayCallback() == null) {
-                            return JniDispatchResult.handled(new StringObject((VM) vm, ""));
-                        }
                         return JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().androidFilesDir() + "/.msdata"));
                     }
                     if (opcode == 0x1000022) {

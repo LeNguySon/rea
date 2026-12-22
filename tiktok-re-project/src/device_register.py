@@ -352,6 +352,8 @@ class DeviceProfile:
                 kids_mode=bool(self.new_user_mode),
             ),
         }
+        if self.ram_total_kb and int(self.ram_total_kb) > 0:
+            out["ramTotalKb"] = int(self.ram_total_kb)
         if sign_seq > 0:
             out["signSeq"] = int(sign_seq)
         return out

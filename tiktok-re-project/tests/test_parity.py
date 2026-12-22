@@ -73,7 +73,7 @@ class TikTokParityTests(unittest.TestCase):
         )
 
         self.assertEqual(sig["x-khronos"], "1700000000")
-        self.assertTrue(sig["x-gorgon"].startswith("8404a0ae1000"))
+        self.assertTrue(sig["x-gorgon"].startswith("840440980000"))
         self.assertEqual(len(sig["x-gorgon"]), 52)
         self.assertGreater(len(base64.b64decode(sig["x-argus"])), 20)
         self.assertGreater(len(base64.b64decode(sig["x-ladon"])), 16)
@@ -344,7 +344,7 @@ class TikTokParityTests(unittest.TestCase):
         g, kh = gorgon_sign("aid=1233&count=6", stub="D41D8CD98F00B204E9800998ECF8427E", khronos=1700000000)
         self.assertEqual(kh, "1700000000")
         self.assertEqual(len(g), 52)
-        self.assertTrue(g.startswith("8404a0ae1000"))
+        self.assertTrue(g.startswith("840440980000"))
 
     def test_query_order_preserved(self) -> None:
         client = TikTokClient()

@@ -48,7 +48,7 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
         r.onStaticObjectField(NAME, "android/os/Build$VERSION->RELEASE:Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().osRelease)));
         r.onStaticObjectField(NAME, "android/os/Build$VERSION->CODENAME:Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, "REL")));
         r.onStaticObjectField(NAME, "android/os/Build$VERSION->SECURITY_PATCH:Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().securityPatch)));
-        r.onStaticObjectField(NAME, "android/os/Build$VERSION->INCREMENTAL:Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().buildId)));
+        r.onStaticObjectField(NAME, "android/os/Build$VERSION->INCREMENTAL:Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().effectiveIncremental())));
         r.onStaticIntField(NAME, "android/os/Build$VERSION->SDK_INT:I", (vm, c, s) -> JniDispatchResult.handled(ctx.profile().sdkInt));
 
         // android.os.Process, Debug & monotonically advancing SystemClock
@@ -109,7 +109,7 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
                 case "line.separator" -> "\n";
                 case "user.home" -> "";
                 case "user.dir" -> "/";
-                case "user.name" -> "root";
+                case "user.name" -> p.effectiveUserName();
                 case "java.io.tmpdir" -> p.androidCacheDir();
                 case "java.vm.name" -> "Dalvik";
                 case "java.specification.version" -> "0.9";
@@ -142,16 +142,16 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
                 (vm, obj, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, "SourceFile")));
 
         registerTimeAndSysProps(r, ctx);
-        registerReflectionAndCollections(r);
+        registerReflectionAndCollections(r, ctx);
     }
 
     private static void registerTimeAndSysProps(ModularJniRouter r, JniMockContext ctx) {
         r.onStaticLongMethod(NAME, "java/lang/System->currentTimeMillis()J",
-                (vm, c, s, a) -> JniDispatchResult.handled(System.currentTimeMillis()));
+                (vm, c, s, a) -> JniDispatchResult.handled(ctx.currentTimeMillis()));
         r.onStaticLongMethod(NAME, "java/lang/System->nanoTime()J",
                 (vm, c, s, a) -> JniDispatchResult.handled(System.nanoTime()));
         r.onStaticLongMethod(NAME, "android/os/SystemClock->currentThreadTimeMillis()J",
-                (vm, c, s, a) -> JniDispatchResult.handled(12L));
+                (vm, c, s, a) -> JniDispatchResult.handled(ctx.currentThreadTimeMillis()));
         r.onStaticObjectMethod(NAME, "android/os/SystemProperties->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", (vm, c, s, a) -> {
             String key = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
             String defVal = a != null && a.getObjectArg(1) instanceof StringObject so ? so.getValue() : "";
@@ -178,6 +178,8 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
             case "ro.board.platform", "ro.product.board" -> p.board;
             case "ro.build.fingerprint", "ro.system.build.fingerprint", "ro.vendor.build.fingerprint" -> p.fingerprint;
             case "ro.build.id" -> p.buildId;
+            case "ro.build.date.utc" -> p.effectiveBuildDateUtc();
+            case "ro.build.version.incremental", "ro.system.build.version.incremental" -> p.effectiveIncremental();
             case "ro.build.version.release" -> p.osRelease;
             case "ro.build.version.sdk" -> String.valueOf(p.sdkInt);
             case "ro.build.version.security_patch" -> p.securityPatch;
@@ -189,7 +191,7 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
         };
     }
 
-    private static void registerReflectionAndCollections(ModularJniRouter r) {
+    private static void registerReflectionAndCollections(ModularJniRouter r, JniMockContext ctx) {
         r.onNewObject(NAME, "java/util/UUID-><init>(JJ)V", (vm, c, s, a) -> {
             UUID uuid = new UUID(a.getLongArg(0), a.getLongArg(1));
             return JniDispatchResult.handled(vm.resolveClass("java/util/UUID").newObject(uuid));
@@ -202,11 +204,11 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
                 (vm, o, s, a) -> JniDispatchResult.handled(o != null && o.getValue() instanceof UUID u ? u.getLeastSignificantBits() : 0L));
 
         r.onNewObject(NAME, "java/util/Date-><init>()V",
-                (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/util/Date").newObject(new Date())));
+                (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/util/Date").newObject(new Date(ctx.currentTimeMillis()))));
         r.onNewObject(NAME, "java/util/Date-><init>(J)V",
                 (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/util/Date").newObject(new Date(a.getLongArg(0)))));
         r.onLongMethod(NAME, "java/util/Date->getTime()J",
-                (vm, o, s, a) -> JniDispatchResult.handled(o != null && o.getValue() instanceof Date d ? d.getTime() : System.currentTimeMillis()));
+                (vm, o, s, a) -> JniDispatchResult.handled(o != null && o.getValue() instanceof Date d ? d.getTime() : ctx.currentTimeMillis()));
 
         for (String listCls : new String[] { "java/util/ArrayList", "java/util/List" }) {
             r.onIntMethod(NAME, listCls + "->size()I", (vm, o, s, a) -> {

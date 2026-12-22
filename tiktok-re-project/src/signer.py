@@ -35,7 +35,8 @@ from .remote_mobile_signer import (
     resolve_cloud_sign_mode,
 )
 
-GORGON_TABLE = bytes.fromhex("ce7c47e421ff095cc9da81690147cba1ed6cc4b1")
+GORGON_TABLE_V52 = bytes.fromhex("b4e26bb4e0aeed967e73e07c5cbd7c9086c07295")
+GORGON_TABLE = GORGON_TABLE_V52
 DEFAULT_SIGN_KEY = base64.b64decode("wC8lD4bMTxmNVwY5jSkqi3QWmrphr/58ugLko7UZgWM=")
 
 
@@ -46,18 +47,17 @@ def gorgon_sign(
     khronos: int | None = None,
     is_arm64: bool = True,
 ) -> tuple[str, str]:
-    """Generate X-Gorgon (8404a0ae1000...) and X-Khronos."""
-    ts = int(khronos if khronos is not None else time.time())
+    raw_ts = int(khronos if khronos is not None else time.time())
+    ts = raw_ts // 1000 if raw_ts >= 10_000_000_000 else raw_ts
     ts_bytes = ts.to_bytes(4, "big")
 
     q_md5 = hashlib.md5(query.encode("utf-8")).digest()
     s_bytes = bytes.fromhex(stub) if len(stub) == 32 else b"\x00" * 16
-    c_md5 = hashlib.md5(cookies.encode("utf-8")).digest() if cookies else b"\x00" * 16
 
-    buf = bytearray(q_md5[:4] + s_bytes[:4] + c_md5[:4] + bytes.fromhex("20040204") + ts_bytes)
+    buf = bytearray(q_md5[:4] + s_bytes[:4] + (b"\x00" * 8) + ts_bytes)
 
     for i in range(20):
-        buf[i] ^= GORGON_TABLE[i]
+        buf[i] ^= GORGON_TABLE_V52[i]
 
     for i in range(19):
         buf[i] = ((buf[i] >> 4) & 0xF) | ((buf[i] << 4) & 0xFF)
@@ -70,7 +70,7 @@ def gorgon_sign(
     buf[19] ^= buf[0]
     buf[19] = reverse_bits8(buf[19]) ^ 0xEB
 
-    prefix = bytes.fromhex("8404a0ae1000" if is_arm64 else "0404a0ae1000")
+    prefix = bytes.fromhex("840440980000" if is_arm64 else "040440980000")
     return (prefix + bytes(buf)).hex(), str(ts)
 
 
@@ -1005,11 +1005,17 @@ def sign_request(
     x_ladon = ladon_sign(ts, aid=aid)
     dev_type = "Pixel 7"
     if isinstance(device_profile, dict):
+        resolved_type = ""
         for key in ("model", "device_type"):
             raw_val = device_profile.get(key)
             if raw_val is not None and str(raw_val).strip():
-                dev_type = str(raw_val).strip()
+                resolved_type = str(raw_val).strip()
                 break
+        if not resolved_type:
+            raise ValueError("device_profile requires non-empty model or device_type")
+        dev_type = resolved_type
+    elif device_profile is not None:
+        raise ValueError("device_profile must be a dict")
     x_argus = argus_sign(
         query,
         stub=eff_stub,
