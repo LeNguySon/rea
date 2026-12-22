@@ -264,20 +264,6 @@ class TikTokClient:
         )
         stub = compute_x_ss_stub(final_body) if final_body else ""
         cookie_hdr = cookies or "; ".join(f"{k}={v}" for k, v in self.export_cookies().items())
-        sig_headers = sign_request(
-            url,
-            stub=stub,
-            cookies=cookie_hdr,
-            device_id=self.device_id,
-            iid=self.iid,
-            aid=self.aid,
-            khronos=ts,
-            use_unidbg=self.use_unidbg,
-            sign_server=self.sign_server,
-            fallback_python=self.fallback_python,
-            user_agent=self.user_agent,
-        )
-
         cookies_map = self.export_cookies()
         is_logged_in = 1 if cookies_map.get("sessionid") else 0
         has_did = bool(self.device_id and self.iid)
@@ -307,6 +293,20 @@ class TikTokClient:
             headers["cookie"] = cookie_hdr
         if extra_headers:
             headers.update(extra_headers)
+        sig_headers = sign_request(
+            url,
+            stub=stub,
+            cookies=cookie_hdr,
+            device_id=self.device_id,
+            iid=self.iid,
+            aid=self.aid,
+            khronos=ts,
+            use_unidbg=self.use_unidbg,
+            sign_server=self.sign_server,
+            fallback_python=self.fallback_python,
+            user_agent=self.user_agent,
+            headers=headers,
+        )
         headers.update(sig_headers)
         headers = serialize_canonical_headers(headers)
 

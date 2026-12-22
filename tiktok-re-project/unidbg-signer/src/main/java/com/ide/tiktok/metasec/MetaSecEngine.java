@@ -347,6 +347,7 @@ public final class MetaSecEngine implements AutoCloseable, Worker {
             Map<String, Object> map = new LinkedHashMap<>(p.toJsonObject());
             map.remove("signSeq");
             map.remove("requestTimestampMs");
+            map.remove("uptimeSec");
             byte[] jsonBytes = JSON_MAPPER.writeValueAsBytes(map);
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(jsonBytes);
             StringBuilder sb = new StringBuilder(64);

@@ -24,7 +24,7 @@ _TOKEN_REDACT_RE = re.compile(
 )
 _PROXY_CRED_RE = re.compile(r"(https?|socks5h?|socks4)://[^/\s]+@", re.IGNORECASE)
 _SECRET_KV_REDACT_RE = re.compile(
-    r"((?:sessionid|sessionid_ss|sid_tt|uid_tt|multi_sids|x-tt-multi-sids|target-session-key|x-tt-token|x-tt-sec-device-token|x-tt-session-sign|x-bd-lanusk|tt-ticket-guard-server-data|x-ms-token|sec_device_token|secDeviceToken|secret_key|cloud_token|oidc_device_secret|device_secret|id_token|d_ticket|d-ticket|passport_ticket|verify_ticket|not_login_ticket|profile_key|device_redirect_info|qr_token|qrcode_index_url|qrcode_b64|client_secret|otp_code|otp_code_used|generated_totp_code|password|hotmail_password|refresh_token|totp_secret|totp_2fa|access_token|successful_login_token)[\"']?\s*[:=]\s*[\"']?)[^\"'\s;,&}]+",
+    r"((?:sessionid|sessionid_ss|sid_tt|uid_tt|multi_sids|x-tt-multi-sids|target-session-key|x-tt-token|x-tt-cmpl-token|x-vc-bdturing-verify-ticket|x-tt-sec-device-token|x-tt-session-sign|x-bd-lanusk|x-bd-client-key|tt-ticket-guard-server-data|x-ms-token|sec_device_token|secDeviceToken|secret_key|cloud_token|oidc_device_secret|device_secret|id_token|d_ticket|d-ticket|passport_ticket|verify_ticket|not_login_ticket|profile_key|device_redirect_info|qr_token|qrcode_index_url|qrcode_b64|client_secret|otp_code|otp_code_used|generated_totp_code|password|hotmail_password|refresh_token|totp_secret|totp_2fa|access_token|successful_login_token)[\"']?\s*[:=]\s*[\"']?)[^\"'\s;,&}]+",
     re.IGNORECASE,
 )
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -127,6 +127,33 @@ _CLOUD_NATIVE_SENSITIVE_MARKERS = (
     "digg",
     "comment",
 )
+
+
+_SIGNED_OUTPUT_HEADERS = frozenset({"x-argus", "x-gorgon", "x-ladon", "x-khronos", "x-cylons", "cookie", "user-agent", "x-ss-stub"})
+_MAX_SIGN_EXTRA_HEADERS = 32
+
+
+def _has_ctl_chars(val: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val)
+
+
+def sanitize_sign_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    if not headers:
+        return {}
+    clean: dict[str, str] = {}
+    for raw_k, raw_v in headers.items():
+        hk = str(raw_k or "").strip().lower()
+        hv = "" if raw_v is None else str(raw_v)
+        if _has_ctl_chars(hk) or _has_ctl_chars(hv):
+            raise ValueError(f"sign header {hk!r} contains control characters")
+        if not hk or hk.startswith(":") or hk in _SIGNED_OUTPUT_HEADERS:
+            continue
+        if len(hk) > 128 or len(hv) > 4096:
+            continue
+        clean[hk] = hv
+        if len(clean) >= _MAX_SIGN_EXTRA_HEADERS:
+            break
+    return clean
 
 
 def _sanitize_sec_device_token(raw: str | None) -> str:
@@ -381,6 +408,7 @@ class RemoteMobileSignerClient:
         aid: int | None = None,
         sec_device_token: str = "",
         device_profile: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         mode: str = "native",
         timeout: float = 15.0,
     ) -> dict[str, str]:
@@ -411,6 +439,9 @@ class RemoteMobileSignerClient:
             dev_type = self._extract_device_type(device_profile)
             if dev_type:
                 payload["device_type"] = dev_type
+        clean_hdrs = sanitize_sign_headers(headers)
+        if clean_hdrs:
+            payload["headers"] = clean_hdrs
         res = self.request_mobile("/sign", payload, timeout=timeout)
         inner = res.get("result")
         if not res.get("ok") or not isinstance(inner, dict):
@@ -587,6 +618,7 @@ class RemoteMobileSignerClient:
         aid: int | None = None,
         sec_device_token: str = "",
         device_profile: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         encrypt_body: bool = False,
         gzip: bool = True,
         mode: str = "native",
@@ -621,6 +653,9 @@ class RemoteMobileSignerClient:
             dev_type = self._extract_device_type(device_profile)
             if dev_type:
                 sign_payload["device_type"] = dev_type
+        clean_hdrs = sanitize_sign_headers(headers)
+        if clean_hdrs:
+            sign_payload["headers"] = clean_hdrs
 
         req_payload: dict[str, Any] = {
             "mode": mode,

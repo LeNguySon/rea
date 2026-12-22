@@ -163,3 +163,121 @@ public final class Gate1ParityProbe {
             self.assertEqual(res["ctxTsMs"], 1797562671000)
             self.assertEqual(res["gz13_os"], 0x00)
             self.assertEqual(res["gz15_os"], 0xFF)
+
+    def test_part1_sdk_forwards_full_headers_and_cold_start_timing_to_signer(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from unittest.mock import patch
+
+        from src.device_register import DeviceRegistrationResult, generate_realistic_device
+        from src.sdk import TikTokSDK
+        from src.signer import unidbg_sign
+
+        prof = generate_realistic_device(region="GB", template_index=0)
+        reg = DeviceRegistrationResult(
+            device_id="7719226065923851798",
+            install_id="7719226100000000001",
+            cdid=prof.cdid,
+            openudid=prof.openudid,
+        )
+        sdk = TikTokSDK(profile=prof, registration=reg, use_unidbg=True, fallback_python=False)
+        sdk._x_tt_token = "tok_test_p1_001"
+        sdk._bd_kmsv = "0"
+        sdk._bd_client_key = "bdk_test_1"
+        sdk._sec_device_token = "MS_SEC_P1_1"
+        sdk.client.import_cookies({"sessionid": "sess_p1_01", "store-idc": "no1a"})
+
+        captured_calls: list[dict[str, object]] = []
+
+        def fake_signer_sign(url: str, **kwargs: object) -> dict[str, str]:
+            captured_calls.append({"url": url, **kwargs})
+            return {
+                "x-argus": "mock-argus",
+                "x-gorgon": "840440980000mock",
+                "x-ladon": "mock-ladon",
+                "x-khronos": "1797562671",
+            }
+
+        with patch.object(sdk.signer, "sign", side_effect=fake_signer_sign):
+            sdk.prepare_api_request("GET", "/aweme/v1/feed/", ts=1797562671)
+            sdk.prepare_api_request("GET", "/passport/token/beat/v2/", ts=1797562671)
+
+        self.assertEqual(len(captured_calls), 2)
+        feed_call, beat_call = captured_calls
+
+        feed_hdrs = feed_call.get("headers")
+        self.assertIsInstance(feed_hdrs, dict)
+        assert isinstance(feed_hdrs, dict)
+        self.assertGreaterEqual(len(feed_hdrs), 15)
+        for req_key in (
+            "accept",
+            "x-tt-dm-status",
+            "x-tt-store-region",
+            "x-bd-kmsv",
+            "x-tt-token",
+            "x-ss-dp",
+            "x-ss-req-ticket",
+            "tt-cold-start",
+            "dur_from_cold_start",
+            "x-vc-bdturing-sdk-version",
+        ):
+            self.assertIn(req_key, feed_hdrs)
+        self.assertEqual(feed_hdrs["x-ss-req-ticket"], "1797562671123")
+
+        beat_hdrs = beat_call.get("headers")
+        self.assertIsInstance(beat_hdrs, dict)
+        assert isinstance(beat_hdrs, dict)
+        self.assertIn("x-tt-token", beat_hdrs)
+        for stripped_key in ("tt-cold-start", "dur_from_cold_start", "accept", "x-metasec-event-source"):
+            self.assertNotIn(stripped_key, beat_hdrs)
+
+        u_prof = feed_call.get("device_profile")
+        self.assertIsInstance(u_prof, dict)
+        assert isinstance(u_prof, dict)
+        self.assertGreater(int(u_prof.get("coldStartSec") or 0), 1_700_000_000)
+        self.assertLessEqual(int(u_prof["coldStartSec"]), 1797562671)
+        self.assertGreaterEqual(int(u_prof.get("uptimeSec") or 0), 900)
+        self.assertEqual(int(u_prof.get("requestTimestampMs") or 0), 1797562671123)
+
+        seen_unidbg_bodies: list[dict[str, object]] = []
+
+        class _MockSignHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                seen_unidbg_bodies.append(json.loads(self.rfile.read(n).decode("utf-8")))
+                raw = json.dumps({"ok": True, "result": {"x-argus": "a", "x-gorgon": "8404"}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockSignHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with patch.dict(os.environ, {"TIKTOK_CLOUD_SIGN_URL": "", "TIKTOK_CLOUD_LEASE_TOKEN": ""}, clear=False):
+                unidbg_sign(
+                    "https://api16-normal-no1a.tiktokv.eu/aweme/v1/feed/?aid=1233",
+                    cookies="sessionid=s1",
+                    device_id="7719226065923851798",
+                    iid="7719226100000000001",
+                    timestamp=1797562671,
+                    device_profile=u_prof,
+                    headers=feed_hdrs,
+                    sign_server=f"http://127.0.0.1:{srv.server_port}/sign",
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(len(seen_unidbg_bodies), 1)
+        sent_hdrs = seen_unidbg_bodies[0].get("headers")
+        self.assertIsInstance(sent_hdrs, dict)
+        assert isinstance(sent_hdrs, dict)
+        self.assertEqual(sent_hdrs.get("x-tt-dm-status"), feed_hdrs["x-tt-dm-status"])
+        self.assertEqual(sent_hdrs.get("x-ss-req-ticket"), "1797562671123")
+

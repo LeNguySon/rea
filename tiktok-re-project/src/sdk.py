@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import asdict
+import hashlib
 import json
 import logging
 import os
@@ -740,7 +741,12 @@ class TikTokSDK:
             )
         return cur_seq
 
-    def build_signing_device_profile(self, *, sign_seq: int | None = None) -> dict[str, Any]:
+    def build_signing_device_profile(
+        self,
+        *,
+        sign_seq: int | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
         has_sess = self._has_active_user_session()
         prof = self.profile.to_unidbg_device_profile(
             device_id=self.device_id,
@@ -750,6 +756,22 @@ class TikTokSDK:
         eff_seq = int(sign_seq if sign_seq is not None else max(1, self._sign_seq))
         prof["signSeq"] = max(1, eff_seq)
         prof["firstInstallTimeMs"] = int(self._first_install_ms)
+        eff_now_ms = int(now_ms if now_ms is not None and now_ms > 0 else time.time() * 1000)
+        eff_now_s = max(1, eff_now_ms // 1000)
+        boot_ms = int(getattr(self.lifecycle.state, "boot_timestamp_ms", 0) or 0)
+        boot_s = max(1, boot_ms // 1000) if boot_ms > 0 else eff_now_s
+        cold_start_sec = boot_s if boot_s <= eff_now_s else max(1, eff_now_s - 2)
+        raw_inst = int(self._first_install_ms)
+        inst_s = raw_inst // 1000 if raw_inst >= 10_000_000_000 else raw_inst
+        if 0 < inst_s <= eff_now_s and cold_start_sec < inst_s:
+            cold_start_sec = inst_s
+        boot_seed = int(
+            hashlib.sha256((self.device_id or self.profile.openudid or "tup").encode("utf-8")).hexdigest()[:8],
+            16,
+        )
+        prof["coldStartSec"] = int(cold_start_sec)
+        prof["uptimeSec"] = int(900 + (boot_seed % 6300) + max(0, eff_now_s - cold_start_sec))
+        prof["requestTimestampMs"] = eff_now_ms
         if self._sec_device_token:
             prof["secDeviceToken"] = self._sec_device_token
         return prof
@@ -2028,13 +2050,53 @@ class TikTokSDK:
             cookies_dict = strip_web_only_cookies(cookies_dict)
         cookie_hdr = "; ".join(f"{k}={v}" for k, v in cookies_dict.items())
         cur_sign_seq = self.next_sign_seq()
-        unidbg_profile = self.build_signing_device_profile(sign_seq=cur_sign_seq)
+        unidbg_profile = self.build_signing_device_profile(sign_seq=cur_sign_seq, now_ms=now_ms)
 
         headers = self.apk_headers(req_ticket_ms=now_ms, has_did=bool(self.device_id and self.install_id))
         if strip_web_session:
             headers.pop("x-tt-token", None)
             headers["x-tt-dm-status"] = "login=0;ct=1;rt=7"
             headers["x-tt-store-region-src"] = "did"
+        if content_type:
+            headers["content-type"] = content_type
+        if content_encoding:
+            headers["content-encoding"] = content_encoding
+        if stub:
+            headers["x-ss-stub"] = stub
+        if cookie_hdr:
+            headers["cookie"] = cookie_hdr
+        if extra_headers:
+            headers.update(extra_headers)
+        if norm_low.startswith("/passport/"):
+            for drop_hdr in (
+                "accept",
+                "dur_from_cold_start",
+                "tt-cold-start",
+                "x-metasec-event-source",
+                "x-metasec-pns-event-id",
+                "x-net-info",
+                "x-tt-dataflow-id",
+                "x-tt-network-quality",
+                "x-tt-request-tag",
+                "x-tt-trace-log",
+            ):
+                headers.pop(drop_hdr, None)
+            if norm_low != "/passport/app/auth_broadcast":
+                headers.pop("x-tt-store-region", None)
+                headers.pop("x-tt-store-region-src", None)
+            is_passport_logged_in = bool(self._has_active_user_session()) and not strip_web_session
+            if not is_passport_logged_in or headers.get("x-tt-bypass-dp") == "1":
+                headers.pop("rpc-persist-pyxis-policy-v-tnc", None)
+                headers.pop("x-ss-dp", None)
+            if is_passport_logged_in:
+                headers.setdefault("x-bd-kmsv", self._bd_kmsv or "0")
+                if cookies_dict.get("multi_sids") and norm_low in (
+                    "/passport/cloud_token/enable",
+                    "/passport/token/beat/v2",
+                    "/passport/account/info/v2",
+                ):
+                    headers.setdefault("x-tt-multi-sids", cookies_dict["multi_sids"])
+
         if use_cloud_envelope:
             seed_hex = self.ticket_guard._seed.hex()
             tg_arg: dict[str, Any] | None = None
@@ -2075,6 +2137,7 @@ class TikTokSDK:
                 timestamp=now_s,
                 sec_device_token=self._sec_device_token,
                 device_profile=unidbg_profile,
+                headers=headers,
                 encrypt_body=encrypted,
                 gzip=True,
                 mode=eff_cloud_mode,
@@ -2085,6 +2148,7 @@ class TikTokSDK:
                 final_body = base64.b64decode(env_res["encrypted_b64"])
             if env_res["stub"]:
                 stub = env_res["stub"]
+                headers["x-ss-stub"] = stub
             sig_headers = env_res["headers"]
         elif use_cloud:
             sig_headers = REMOTE_MOBILE_SIGNER.sign_http(
@@ -2097,6 +2161,7 @@ class TikTokSDK:
                 timestamp=now_s,
                 sec_device_token=self._sec_device_token,
                 device_profile=unidbg_profile,
+                headers=headers,
                 mode=eff_cloud_mode,
             )
             if ticket_guard_spec is not None:
@@ -2137,6 +2202,7 @@ class TikTokSDK:
                 khronos=now_s,
                 device_profile=unidbg_profile,
                 sec_device_token=self._sec_device_token,
+                headers=headers,
             )
             if ticket_guard_spec is not None:
                 tg_ts_sign = str(
@@ -2165,45 +2231,6 @@ class TikTokSDK:
                         timestamp_sec=now_s,
                     )
                 )
-        if content_type:
-            headers["content-type"] = content_type
-        if content_encoding:
-            headers["content-encoding"] = content_encoding
-        if stub:
-            headers["x-ss-stub"] = stub
-        if cookie_hdr:
-            headers["cookie"] = cookie_hdr
-        if extra_headers:
-            headers.update(extra_headers)
-        if norm_low.startswith("/passport/"):
-            for drop_hdr in (
-                "accept",
-                "dur_from_cold_start",
-                "tt-cold-start",
-                "x-metasec-event-source",
-                "x-metasec-pns-event-id",
-                "x-net-info",
-                "x-tt-dataflow-id",
-                "x-tt-network-quality",
-                "x-tt-request-tag",
-                "x-tt-trace-log",
-            ):
-                headers.pop(drop_hdr, None)
-            if norm_low != "/passport/app/auth_broadcast":
-                headers.pop("x-tt-store-region", None)
-                headers.pop("x-tt-store-region-src", None)
-            is_passport_logged_in = bool(self._has_active_user_session()) and not strip_web_session
-            if not is_passport_logged_in or headers.get("x-tt-bypass-dp") == "1":
-                headers.pop("rpc-persist-pyxis-policy-v-tnc", None)
-                headers.pop("x-ss-dp", None)
-            if is_passport_logged_in:
-                headers.setdefault("x-bd-kmsv", self._bd_kmsv or "0")
-                if cookies_dict.get("multi_sids") and norm_low in (
-                    "/passport/cloud_token/enable",
-                    "/passport/token/beat/v2",
-                    "/passport/account/info/v2",
-                ):
-                    headers.setdefault("x-tt-multi-sids", cookies_dict["multi_sids"])
         headers.update(sig_headers)
         headers = serialize_canonical_headers(headers)
 

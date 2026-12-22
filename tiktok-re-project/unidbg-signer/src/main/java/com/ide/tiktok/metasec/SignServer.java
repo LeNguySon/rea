@@ -460,6 +460,27 @@ public final class SignServer {
             flat.add("user-agent");
             flat.add(ua);
         }
+        JsonNode extraHeaders = req.get("headers");
+        long explicitTicketMs = 0L;
+        if (extraHeaders != null && extraHeaders.isObject()) {
+            var ticketIt = extraHeaders.fields();
+            while (ticketIt.hasNext()) {
+                var e = ticketIt.next();
+                if (e.getKey() != null && "x-ss-req-ticket".equalsIgnoreCase(e.getKey().trim())) {
+                    String rawTk = e.getValue() == null || e.getValue().isNull() ? "" : e.getValue().asText().trim();
+                    if (!rawTk.isEmpty() && rawTk.chars().allMatch(Character::isDigit)) {
+                        try {
+                            long parsedTk = Long.parseLong(rawTk);
+                            if (parsedTk > 0L) {
+                                explicitTicketMs = parsedTk < 10_000_000_000L ? parsedTk * 1000L : parsedTk;
+                            }
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         String timestamp = textOrNull(req, "timestamp");
         if (timestamp != null && !timestamp.isEmpty()) {
             long tsVal;
@@ -468,11 +489,18 @@ public final class SignServer {
             } catch (NumberFormatException nfe) {
                 throw new IllegalArgumentException("invalid numeric timestamp: " + timestamp);
             }
-            long ticketMs = tsVal < 10_000_000_000L ? tsVal * 1000L : tsVal;
+            long fallbackTicketMs = tsVal < 10_000_000_000L ? tsVal * 1000L : tsVal;
+            long ticketMs = explicitTicketMs > 0L ? explicitTicketMs : fallbackTicketMs;
             flat.add("x-ss-req-ticket");
             flat.add(String.valueOf(ticketMs));
             if (reqProfile.requestTimestampMs <= 0L) {
                 reqProfile.requestTimestampMs = ticketMs;
+            }
+        } else if (explicitTicketMs > 0L) {
+            flat.add("x-ss-req-ticket");
+            flat.add(String.valueOf(explicitTicketMs));
+            if (reqProfile.requestTimestampMs <= 0L) {
+                reqProfile.requestTimestampMs = explicitTicketMs;
             }
         }
 
@@ -493,7 +521,6 @@ public final class SignServer {
             flat.add("x-ss-stub");
             flat.add(parsedStub.toUpperCase(Locale.ROOT));
         }
-        JsonNode extraHeaders = req.get("headers");
         if (extraHeaders != null && extraHeaders.isObject()) {
             java.util.HashSet<String> seen = new java.util.HashSet<>();
             for (int i = 0; i < flat.size(); i += 2) {

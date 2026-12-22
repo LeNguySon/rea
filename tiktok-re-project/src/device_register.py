@@ -1004,29 +1004,17 @@ class TikTokDeviceRegistrar:
             has_session=False,
             sign_seq=max(1, cur_seq),
         )
+        cold_s = max(1, now_s - 2)
+        dna_seed = int(profile.hardware_dna_hash[:8], 16)
+        unidbg_prof["coldStartSec"] = cold_s
+        unidbg_prof["uptimeSec"] = 900 + (dna_seed % 6300)
+        unidbg_prof["requestTimestampMs"] = now_ms
         if sec_tok:
             unidbg_prof["secDeviceToken"] = sec_tok
-        sig_headers = sign_request(
-            url,
-            stub=stub,
-            device_id=device_id,
-            iid=install_id,
-            aid=self.client.aid,
-            khronos=now_s,
-            use_unidbg=self.use_unidbg,
-            sign_server=self.sign_server,
-            fallback_python=self.fallback_python,
-            data=sign_data,
-            user_agent=ua,
-            device_profile=unidbg_prof,
-            sec_device_token=sec_tok,
-        )
         net_hdrs = format_cronet_network_headers(rtt_ms=38, access=profile.access or "wifi")
-        # Verified in C106650drh.java:65 & X/DD6.java:151-156:
-        # z3 = (!isEmpty(device_id) && !isEmpty(install_id)); int n = !z3 ? 1 : 0; -> "t=0;n=" + n
         has_both_ids = bool(device_id and install_id)
         req_tag_n = 0 if has_both_ids else 1
-        headers = {
+        pre_headers = {
             "content-type": content_type,
             "accept": "application/json",
             "accept-encoding": "gzip",
@@ -1047,8 +1035,24 @@ class TikTokDeviceRegistrar:
             "x-tt-trace-id": generate_tiktok_trace_id(device_id=device_id, aid=self.client.aid),
             "x-vc-bdturing-sdk-version": "2.3.8.i18n",
             **net_hdrs,
-            **sig_headers,
         }
+        sig_headers = sign_request(
+            url,
+            stub=stub,
+            device_id=device_id,
+            iid=install_id,
+            aid=self.client.aid,
+            khronos=now_s,
+            use_unidbg=self.use_unidbg,
+            sign_server=self.sign_server,
+            fallback_python=self.fallback_python,
+            data=sign_data,
+            user_agent=ua,
+            device_profile=unidbg_prof,
+            sec_device_token=sec_tok,
+            headers=pre_headers,
+        )
+        headers = {**pre_headers, **sig_headers}
         return {
             "method": "POST",
             "url": url,
@@ -1173,7 +1177,7 @@ class TikTokDeviceRegistrar:
         install_id: str,
         ua: str,
         rticket_str: str,
-        sig_headers: dict[str, str],
+        sig_headers: dict[str, str] | None = None,
     ) -> dict[str, str]:
         req_tag_n = 0 if (device_id and install_id) else 1
         raw_headers = {
@@ -1195,7 +1199,7 @@ class TikTokDeviceRegistrar:
             "x-tt-trace-id": generate_tiktok_trace_id(device_id=device_id, aid=self.client.aid),
             "x-vc-bdturing-sdk-version": "2.3.8.i18n",
             **format_cronet_network_headers(rtt_ms=36, access=profile.access or "wifi"),
-            **sig_headers,
+            **(sig_headers or {}),
         }
         return serialize_canonical_headers(raw_headers)
 
@@ -1217,17 +1221,22 @@ class TikTokDeviceRegistrar:
         act_prof = profile.to_unidbg_device_profile(
             device_id=device_id, install_id=install_id, has_session=False, sign_seq=max(1, cur_seq)
         )
+        dna_seed = int(profile.hardware_dna_hash[:8], 16)
+        act_prof["coldStartSec"] = max(1, now_s - 3)
+        act_prof["uptimeSec"] = 900 + (dna_seed % 6300) + 1
+        act_prof["requestTimestampMs"] = now_ms
         if sec_tok:
             act_prof["secDeviceToken"] = sec_tok
+        pre_hdrs = self._build_activate_headers(
+            profile, device_id=device_id, install_id=install_id,
+            ua=ua, rticket_str=act_anchor.rticket_str, sig_headers=None,
+        )
         sig_headers = sign_request(
             url, device_id=device_id, iid=install_id, aid=self.client.aid, khronos=now_s,
             use_unidbg=self.use_unidbg, sign_server=self.sign_server, fallback_python=self.fallback_python,
-            user_agent=ua, device_profile=act_prof, sec_device_token=sec_tok,
+            user_agent=ua, device_profile=act_prof, sec_device_token=sec_tok, headers=pre_hdrs,
         )
-        hdrs = self._build_activate_headers(
-            profile, device_id=device_id, install_id=install_id,
-            ua=ua, rticket_str=act_anchor.rticket_str, sig_headers=sig_headers,
-        )
+        hdrs = serialize_canonical_headers({**pre_hdrs, **sig_headers})
         return {"method": "GET", "url": url, "headers": hdrs, "body": b""}
 
     def activate_device(self, profile: DeviceProfile, device_id: str, install_id: str) -> dict[str, Any]:

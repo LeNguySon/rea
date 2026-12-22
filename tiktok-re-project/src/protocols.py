@@ -48,6 +48,7 @@ class SignerProtocol(Protocol):
         khronos: int | None = None,
         sec_device_token: str = "",
         device_profile: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, str]: ...
 
 

@@ -33,6 +33,7 @@ from .remote_mobile_signer import (
     is_remote_sign_only,
     redact_lease_tokens,
     resolve_cloud_sign_mode,
+    sanitize_sign_headers,
 )
 
 GORGON_TABLE_V52 = bytes.fromhex("b4e26bb4e0aeed967e73e07c5cbd7c9086c07295")
@@ -421,6 +422,7 @@ def unidbg_sign(
     sign_server: str | None = None,
     timeout: float = 15.0,
     sec_device_token: str = "",
+    headers: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Call Cloud or local Unidbg SignServer (libmetasec_ov.so ObjectPool) with multi-node failover."""
     if is_cloud_mobile_signing_enabled():
@@ -436,6 +438,7 @@ def unidbg_sign(
             timestamp=timestamp,
             sec_device_token=sec_device_token,
             device_profile=device_profile,
+            headers=headers,
             mode="native",
             timeout=timeout,
         )
@@ -461,6 +464,9 @@ def unidbg_sign(
             payload["sec_device_token"] = clean_sec
     if device_profile is not None:
         payload["device_profile"] = device_profile
+    clean_hdrs = sanitize_sign_headers(headers)
+    if clean_hdrs:
+        payload["headers"] = clean_hdrs
     endpoints = resolve_unidbg_endpoints(sign_server)
     last_err: Exception | None = None
     for idx, ep in enumerate(endpoints):
@@ -958,6 +964,7 @@ def sign_request(
     user_agent: str = "",
     device_profile: dict[str, Any] | None = None,
     sec_device_token: str = "",
+    headers: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Unified signer: uses Cloud or local Unidbg (libmetasec_ov.so) by default, with optional Pure-Python fallback."""
     if is_cloud_mobile_signing_enabled():
@@ -975,6 +982,7 @@ def sign_request(
             aid=aid,
             sec_device_token=sec_device_token,
             device_profile=device_profile,
+            headers=headers,
             mode=eff_mode,
         )
     if use_unidbg:
@@ -992,6 +1000,7 @@ def sign_request(
                 device_profile=device_profile,
                 sign_server=sign_server,
                 sec_device_token=sec_device_token,
+                headers=headers,
             )
         except Exception as exc:
             if is_strict_signing(fallback_python):
@@ -1062,6 +1071,7 @@ class UnidbgSigner:
         khronos: int | None = None,
         device_profile: dict[str, Any] | None = None,
         sec_device_token: str = "",
+        headers: dict[str, str] | None = None,
     ) -> dict[str, str]:
         return sign_request(
             url,
@@ -1078,6 +1088,7 @@ class UnidbgSigner:
             user_agent=user_agent,
             device_profile=device_profile,
             sec_device_token=sec_device_token,
+            headers=headers,
         )
 
 
@@ -1100,6 +1111,7 @@ class PurePythonSigner:
         khronos: int | None = None,
         device_profile: dict[str, Any] | None = None,
         sec_device_token: str = "",
+        headers: dict[str, str] | None = None,
     ) -> dict[str, str]:
         return sign_request(
             url,
@@ -1111,8 +1123,10 @@ class PurePythonSigner:
             khronos=khronos,
             use_unidbg=False,
             data=data,
+            user_agent=user_agent,
             device_profile=device_profile,
             sec_device_token=sec_device_token,
+            headers=headers,
         )
 
 
