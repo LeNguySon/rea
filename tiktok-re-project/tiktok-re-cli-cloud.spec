@@ -9,12 +9,21 @@ _spec_root = Path(SPECPATH)
 for _forbidden_rel in ("src/_local_crypto_fallback.py", "src/crypto_utils.py"):
     if (_spec_root / _forbidden_rel).exists():
         raise RuntimeError(f"Fail-closed Cloud-Thin build violation: forbidden file {_forbidden_rel!r} present in {_spec_root}")
-_signer_text = (_spec_root / "src" / "signer.py").read_text(encoding="utf-8", errors="ignore")
-_ttencrypt_text = (_spec_root / "src" / "ttencrypt.py").read_text(encoding="utf-8", errors="ignore")
-if "Cloud-Thin Signer Override" not in _signer_text or "_argus_mix" in _signer_text or "_ladon_keys" in _signer_text:
-    raise RuntimeError("Fail-closed Cloud-Thin build violation: src/signer.py is not the Cloud-Thin override")
-if "Cloud-Thin TTEncrypt" not in _ttencrypt_text:
-    raise RuntimeError("Fail-closed Cloud-Thin build violation: src/ttencrypt.py is not the Cloud-Thin override")
+_signer_py = _spec_root / "src" / "signer.py"
+if _signer_py.exists():
+    _signer_text = _signer_py.read_text(encoding="utf-8", errors="ignore")
+    if "Cloud-Thin Signer Override" not in _signer_text or "_argus_mix" in _signer_text or "_ladon_keys" in _signer_text:
+        raise RuntimeError("Fail-closed Cloud-Thin build violation: src/signer.py is not the Cloud-Thin override")
+elif not list((_spec_root / "src").glob("signer*.pyd")):
+    raise RuntimeError("Fail-closed Cloud-Thin build violation: missing src/signer.py and signer*.pyd")
+
+_ttencrypt_py = _spec_root / "src" / "ttencrypt.py"
+if _ttencrypt_py.exists():
+    _ttencrypt_text = _ttencrypt_py.read_text(encoding="utf-8", errors="ignore")
+    if "Cloud-Thin TTEncrypt" not in _ttencrypt_text:
+        raise RuntimeError("Fail-closed Cloud-Thin build violation: src/ttencrypt.py is not the Cloud-Thin override")
+elif not list((_spec_root / "src").glob("ttencrypt*.pyd")):
+    raise RuntimeError("Fail-closed Cloud-Thin build violation: missing src/ttencrypt.py and ttencrypt*.pyd")
 _catalog_path = _spec_root / "data" / "oem_device_catalog.json"
 if not _catalog_path.is_file():
     raise RuntimeError(f"Fail-closed build violation: missing OEM catalog at {_catalog_path}")
@@ -31,9 +40,22 @@ a = Analysis(
     binaries=[],
     datas=[(str(_catalog_path), 'data')],
     hiddenimports=[
+        *[f"src.{_p.stem}" for _p in sorted((_spec_root / "src").glob("*.py")) if _p.stem != "__init__"],
         'sqlite3',
+        'primp',
         'curl_cffi',
         'cryptography',
+        'zoneinfo',
+        'uuid',
+        'dataclasses',
+        'concurrent.futures',
+        'http.cookies',
+        'urllib.parse',
+        'urllib.request',
+        'urllib.error',
+        'ssl',
+        'gzip',
+        'hmac',
         'src.sdk',
         'src.legacy_cli_compat',
         'src.remote_mobile_signer',

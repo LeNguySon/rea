@@ -65,3 +65,10 @@ Khi lập trình giả lập hoặc gửi gói tin (HTTP/HTTPS, WebSocket, TCP/U
    - Đồng bộ nhất quán PID/TID/UID giữa Linux syscall (`getpid`, `getppid`, `gettid`, `getuid`, `geteuid`), Java JNI (`Process.myPid()`), và `/proc/self/status` + `/proc/self/stat`.
    - Phản chiếu địa chỉ bộ nhớ `[stack]`, `libc.so`, `linker64`, `libEncryptor.so` thật đang map trong Unidbg vào `/proc/self/maps` để triệt tiêu lỗi `stack memory ... can't not read` và `linker sym not found`.
    - Hỗ trợ đầy đủ `readlinkat` & VFS cho `/proc/self/exe` (`-> /system/bin/app_process64`), `/proc/self/fd/*`, `/data/*`, và `base.apk` (`sourceDir`) khớp DER; kiểm soát `0` lỗi `[main]E/METASEC` và `0` `[IO-MISS]` trọng yếu qua `tests/test_unidbg_anti_virtualization.py` và full-suite `pytest tests/`.
+
+## 6. Luật Thép Chống Dịch Ngược & Toàn Vẹn Đóng Gói (`LAW-021`)
+
+1. **Zero Plaintext-Bytecode cho Module Lõi CLI (`tup-core-cli-win64`)**:
+   - Toàn bộ 9 module nhạy cảm (`sdk`, `client`, `device_register`, `transport_pipeline`, `cookie_bridge`, `oem_catalog`, `hardware_dna`, `signer_cloud`, `ttencrypt_cloud`) khi đóng gói bản phát hành Cloud-Thin bắt buộc biên dịch sang `.pyd` C/MSVC qua `nuitka --mode=module` và xóa `.py` nguồn khỏi staging; `PYZ` audit trong `D:\TictokUpPhone\packaging\build_runtime_packs.ps1` bắt buộc fail-closed nếu còn `.pyc` thô của các module này hoặc còn module/marker ký local.
+2. **Toàn Vẹn Nhị Phân & Server-Side Attestation**:
+   - `tup-cli-bridge` xác thực `SHA-256` của `tiktok-re-cli.exe` trước khi spawn; `anti_tamper.rs` gửi `ClientAttestationPayload` lên `D:\TictokCloudServer` (`/v1/auth/activate`, `/v1/auth/heartbeat`) để ghi `audit_events` và thu hồi phiên tự động khi phát hiện giả mạo/bypass.
