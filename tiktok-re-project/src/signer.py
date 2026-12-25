@@ -1028,7 +1028,7 @@ def sign_request(
 ) -> dict[str, str]:
     """Unified signer: uses Cloud or local Unidbg (libmetasec_ov.so) by default, with optional Pure-Python fallback."""
     if is_cloud_mobile_signing_enabled():
-        eff_mode = resolve_cloud_sign_mode(urlparse(url).path, default_mode="native") if use_unidbg else "fast"
+        eff_mode = resolve_cloud_sign_mode(urlparse(url).path, default_mode="native")
         return REMOTE_MOBILE_SIGNER.sign_http(
             url=url,
             cookies=cookies,

@@ -15,7 +15,7 @@ try:
 except ImportError:  # pragma: no cover - fallback when primp is not installed in a consumer venv
     primp = None  # type: ignore[assignment]
 
-from .api_catalog import serialize_canonical_headers
+from .api_catalog import generate_tiktok_trace_id, serialize_canonical_headers
 from .apk_spec import get_apk_version_spec
 from .exceptions import TransportError
 from .hardware_dna import get_authentic_oem_pool
@@ -25,8 +25,10 @@ from .transport_pipeline import (
     CurlCffiCronetTransport,
     PrimpBoringSSLTransport,
     StandardUrllibTransport,
+    TemporalAnchor,
     TikTokQuicCronetEngine,
     TikTokTransportAdapter,
+    format_cronet_network_headers,
     normalize_proxy_url_for_remote_dns,
 )
 from .ttencrypt import compute_x_ss_stub, maybe_encrypt_body, resolve_unidbg_ttencrypt_url
@@ -266,19 +268,23 @@ class TikTokClient:
         khronos: int | None = None,
     ) -> dict[str, Any]:
         """Prepare final URL, encrypted body, X-SS-STUB, and MetaSec headers in exact APK order."""
-        ts = int(khronos if khronos is not None else time.time())
+        anchor = TemporalAnchor.now(ts_sec=khronos)
+        ts = anchor.epoch_sec
+        prof = getattr(self, "profile", None)
         final_body, encrypted = maybe_encrypt_body(
             body,
             encrypt=encrypt_body,
             use_unidbg=self.use_unidbg,
             ttencrypt_url=self.ttencrypt_url,
             fallback_python=self.fallback_python,
+            os_api=getattr(prof, "os_api", None),
         )
         stub = compute_x_ss_stub(final_body) if final_body else ""
         cookie_hdr = cookies or "; ".join(f"{k}={v}" for k, v in self.export_cookies().items())
         cookies_map = self.export_cookies()
         is_logged_in = 1 if cookies_map.get("sessionid") else 0
         has_did = bool(self.device_id and self.iid)
+        net_hdrs = format_cronet_network_headers(rtt_ms=38, access=getattr(prof, "access", None) or "wifi")
         headers: dict[str, str] = {
             "accept": "application/json",
             "accept-encoding": "gzip",
@@ -289,13 +295,15 @@ class TikTokClient:
             "x-metasec-event-source": "native",
             "x-metasec-pns-event-id": str(uuid.uuid4()),
             "x-ss-dp": str(self.aid),
-            "x-ss-req-ticket": str(int(ts * 1000)),
+            "x-ss-req-ticket": anchor.rticket_str,
             "x-tt-dm-status": f"login={is_logged_in};ct=1;rt={1 if is_logged_in else 7}",
             "x-tt-pba-enable": "1",
             "x-tt-request-tag": f"t=0;n={0 if has_did else 1}",
-            "x-tt-store-region": (cookies_map.get("store-country-code") or "us").lower(),
+            "x-tt-store-region": (cookies_map.get("store-country-code") or getattr(prof, "region", "") or "us").lower(),
             "x-tt-store-region-src": "uid" if is_logged_in else "did",
+            "x-tt-trace-id": generate_tiktok_trace_id(device_id=self.device_id, aid=self.aid),
             "x-vc-bdturing-sdk-version": "2.3.8.i18n",
+            **net_hdrs,
         }
         if encrypted:
             headers["content-type"] = "application/octet-stream;tt-data=a"
@@ -305,13 +313,19 @@ class TikTokClient:
             headers["cookie"] = cookie_hdr
         if extra_headers:
             headers.update(extra_headers)
-        prof = getattr(self, "profile", None)
         sign_kwargs: dict[str, Any] = {}
         if prof is not None and hasattr(prof, "to_unidbg_device_profile"):
-            sign_kwargs["device_profile"] = prof.to_unidbg_device_profile(
+            ud = prof.to_unidbg_device_profile(
                 device_id=self.device_id,
                 install_id=self.iid,
+                has_session=bool(is_logged_in),
             )
+            if int(ud.get("coldStartSec") or 0) <= 0:
+                dna_hex = getattr(prof, "hardware_dna_hash", "") or ""
+                cold_off = 1 + (int(dna_hex[:8], 16) % 5) if len(dna_hex) >= 8 else 2
+                ud["coldStartSec"] = max(1, ts - cold_off)
+            ud.setdefault("requestTimestampMs", anchor.epoch_ms)
+            sign_kwargs["device_profile"] = ud
         sig_headers = sign_request(
             url,
             stub=stub,

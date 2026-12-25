@@ -2528,6 +2528,8 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
             )
         if self.fallback_transport is not None:
             return self.fallback_transport.send(method, url, headers, body=body, timeout=timeout)
+        if self.proxy_url:
+            raise RuntimeError("Fail-closed: refuse StandardUrllibTransport TLS/H2 downgrade under proxy")
         return StandardUrllibTransport(proxy_url=self.proxy_url).send(method, url, headers, body=body, timeout=timeout)
 
 
