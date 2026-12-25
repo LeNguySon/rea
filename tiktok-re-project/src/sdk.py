@@ -1955,8 +1955,30 @@ class TikTokSDK:
         active_anchor = anchor if anchor is not None else TemporalAnchor.now(ts_sec=ts, sub_ms=123 if ts is not None else None)
         now_s = active_anchor.epoch_sec
         now_ms = active_anchor.epoch_ms
-        base = (host or self.effective_api_host).rstrip("/")
         norm_path = path if path.startswith("/") else f"/{path}"
+        if host:
+            base = host.rstrip("/")
+        else:
+            spec: ApiEndpointSpec | None = None
+            try:
+                spec = get_api_spec(norm_path)
+            except KeyError:
+                spec = None
+            if spec is not None and spec.host_type == "log":
+                base = self.effective_log_host.rstrip("/")
+            elif spec is not None and spec.host_type == "mssdk":
+                base = self.effective_mssdk_host.rstrip("/")
+            elif spec is not None and spec.host_type not in ("api", "web", "webcast_web", "passport"):
+                with self._cookie_lock:
+                    cur_cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+                cur_idc = self._store_idc or cur_cookies.get("store-idc", "")
+                base = resolve_regional_host(
+                    region=self.profile.region,
+                    store_idc=cur_idc,
+                    host_type=spec.host_type,
+                ).rstrip("/")
+            else:
+                base = self.effective_api_host.rstrip("/")
 
         body_bytes = b""
         content_type: str | None = None

@@ -9702,6 +9702,129 @@ class TikTokVideoUploadOrchestrator:
             return
         time.sleep(random.uniform(max(0.0, lo), max(lo, hi)))
 
+    @staticmethod
+    def _is_tos_direct_response_ok(tos_resp: ApiResponse | None) -> bool:
+        if tos_resp is None or tos_resp.status_code not in (200, 201, 204, 206):
+            return False
+        if tos_resp.status_code == 204:
+            return True
+        if not isinstance(tos_resp.json_data, dict):
+            return not bool(tos_resp.body.strip())
+        tos_code = tos_resp.json_data.get("code")
+        if tos_code is not None:
+            return int(tos_code) == 2000
+        return not bool(tos_resp.json_data)
+
+    def _send_single_shot_tos_node(
+        self,
+        cur_node: dict[str, str],
+        chunk0: Any,
+        *,
+        sts2_auth: Any,
+        is_web_space: bool,
+        base_slice_timeout: float,
+    ) -> tuple[ApiResponse | None, dict[str, Any], Exception | None]:
+        node_host = str(cur_node.get("upload_host") or "")
+        node_uri = str(cur_node.get("store_uri") or "")
+        node_auth = str(cur_node.get("auth") or "")
+        base_tos_url = f"https://{node_host}/upload/v1/{node_uri}"
+        direct_sig = self._sign_tos_gorgon_headers([base_tos_url], is_web_space=is_web_space)[0]
+        direct_headers: dict[str, str] = self._mobile_vod_headers(
+            {
+                "Host": node_host,
+                "Authorization": node_auth,
+                "X-Upload-Content-CRC32": chunk0.crc32_hex,
+                "Content-Type": "application/octet-stream",
+                "Cookie": "",
+                **direct_sig,
+            },
+            file_type="video",
+            space_name=sts2_auth.space_name,
+            is_tos_upload=True,
+            is_web_space=is_web_space,
+        )
+        try:
+            tos_resp = self._dispatch_tos_with_retry(
+                method="POST",
+                url=base_tos_url,
+                headers=direct_headers,
+                body=chunk0.data,
+                timeout_sec=upload_timeout_for(len(chunk0.data), base_timeout=base_slice_timeout),
+            )
+        except Exception as direct_exc:
+            return None, {}, direct_exc
+        tos_json = tos_resp.json_data if isinstance(tos_resp.json_data, dict) else {}
+        return tos_resp, tos_json, None
+
+    def _commit_vod_upload_inner(
+        self,
+        *,
+        session_key: str,
+        fallback_vid: str,
+        sts2_auth: Any,
+        vod_host: str,
+        is_web_space: bool,
+    ) -> tuple[ApiResponse, dict[str, Any], dict[str, Any] | None, str]:
+        from datetime import datetime, timezone
+
+        last_resp: ApiResponse | None = None
+        last_json: dict[str, Any] = {}
+        last_err = ""
+        for attempt in range(2):
+            if attempt > 0:
+                time.sleep(1.0)
+            commit_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            commit_body = json.dumps(
+                {"SessionKey": session_key, "Functions": [{"Name": "GetMeta"}]},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            commit_req = self.sdk.video_uploader.build_vod_top_v1_request(
+                method="POST",
+                action="CommitUploadInner",
+                auth=sts2_auth,
+                extra_params={"SpaceName": sts2_auth.space_name},
+                body=commit_body,
+                host=vod_host,
+                date_iso=commit_ts,
+            )
+            commit_headers = self._mobile_vod_headers(
+                {**dict(commit_req["headers"]), "Cookie": ""},
+                file_type="video",
+                space_name=sts2_auth.space_name,
+                is_web_space=is_web_space,
+            )
+            last_resp = self._dispatch_raw_request(
+                method="POST",
+                url=commit_req["url"],
+                headers=commit_headers,
+                body=commit_body,
+                timeout_sec=30.0,
+            )
+            last_json = last_resp.json_data if isinstance(last_resp.json_data, dict) else {}
+            commit_err = (
+                (last_json.get("ResponseMetadata") or {}).get("Error")
+                if isinstance(last_json.get("ResponseMetadata"), dict)
+                else None
+            )
+            if last_resp.status_code != 200 or (
+                isinstance(commit_err, dict) and (commit_err.get("Code") or commit_err.get("CodeN"))
+            ):
+                last_err = (
+                    commit_err.get("Message")
+                    if isinstance(commit_err, dict) and commit_err.get("Message")
+                    else f"HTTP {last_resp.status_code}"
+                )
+                if "video not found" in str(last_err).lower() and attempt == 0:
+                    continue
+                return last_resp, last_json, None, str(last_err)
+            committed = self.sdk.video_uploader.parse_commit_upload_inner_response(
+                last_json,
+                fallback_vid=fallback_vid,
+            )
+            return last_resp, last_json, committed, ""
+        assert last_resp is not None
+        return last_resp, last_json, None, last_err
+
     def execute_upload(
         self,
         task: VideoUploadTask,
@@ -10135,9 +10258,12 @@ class TikTokVideoUploadOrchestrator:
             self._active_tos_max_attempts = slice_retry_count
             slices: list[VideoSliceChunk] = []
 
+            direct_chunk0: Any = None
+            direct_node_idx = -1
             if not use_multipart_path:
                 slices = self.sdk.video_uploader.slice_video_bytes(video_bytes, slice_size=max(1, total_bytes))
                 chunk0 = slices[0]
+                direct_chunk0 = chunk0
                 tos_resp: ApiResponse | None = None
                 tos_json: dict[str, Any] = {}
                 for node_idx, cur_node in enumerate(candidate_tcp_nodes):
@@ -10146,32 +10272,16 @@ class TikTokVideoUploadOrchestrator:
                     session_key = str(cur_node.get("session_key") or session_key)
                     store_uri = str(cur_node.get("store_uri") or store_uri)
                     store_auth = str(cur_node.get("auth") or store_auth)
-                    base_tos_url = f"https://{upload_host}/upload/v1/{store_uri}"
-                    direct_sig = self._sign_tos_gorgon_headers([base_tos_url], is_web_space=is_web_space)[0]
-                    direct_headers: dict[str, str] = self._mobile_vod_headers(
-                        {
-                            "Host": upload_host,
-                            "Authorization": store_auth,
-                            "X-Upload-Content-CRC32": chunk0.crc32_hex,
-                            "Content-Type": "application/octet-stream",
-                            "Cookie": "",
-                            **direct_sig,
-                        },
-                        file_type="video",
-                        space_name=sts2_auth.space_name,
-                        is_tos_upload=True,
-                        is_web_space=is_web_space,
-                    )
+                    direct_node_idx = node_idx
                     has_next_node = (node_idx + 1) < len(candidate_tcp_nodes)
-                    try:
-                        tos_resp = self._dispatch_tos_with_retry(
-                            method="POST",
-                            url=base_tos_url,
-                            headers=direct_headers,
-                            body=chunk0.data,
-                            timeout_sec=upload_timeout_for(len(chunk0.data), base_timeout=base_slice_timeout),
-                        )
-                    except Exception as direct_exc:
+                    tos_resp, tos_json, direct_exc = self._send_single_shot_tos_node(
+                        cur_node,
+                        chunk0,
+                        sts2_auth=sts2_auth,
+                        is_web_space=is_web_space,
+                        base_slice_timeout=base_slice_timeout,
+                    )
+                    if direct_exc is not None:
                         if has_next_node:
                             import logging as _logging
 
@@ -10181,21 +10291,19 @@ class TikTokVideoUploadOrchestrator:
                                 type(direct_exc).__name__,
                             )
                             continue
-                        raise
-                    tos_json = tos_resp.json_data if isinstance(tos_resp.json_data, dict) else {}
-                    if has_next_node and tos_resp.status_code in (408, 429, 500, 502, 503, 504):
+                        raise direct_exc
+                    if has_next_node and not self._is_tos_direct_response_ok(tos_resp):
                         import logging as _logging
 
                         _logging.getLogger(__name__).warning(
-                            "TOS primary TCP node %s returned HTTP %s; failing over to backup TCP node",
+                            "TOS primary TCP node %s rejected direct upload (%s); failing over to backup TCP node",
                             upload_host,
-                            tos_resp.status_code,
+                            tos_resp.status_code if tos_resp is not None else 0,
                         )
                         continue
                     break
                 assert tos_resp is not None
-                tos_code = tos_json.get("code")
-                if tos_resp.status_code not in (200, 201, 204, 206) or (tos_code is not None and int(tos_code) != 2000):
+                if not self._is_tos_direct_response_ok(tos_resp):
                     return VideoUploadResult(
                         success=False,
                         video_id=vid,
@@ -10807,45 +10915,42 @@ class TikTokVideoUploadOrchestrator:
             if batch_finish_committed:
                 stages_completed.append("batch_finish_commit")
             else:
-                commit_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                commit_body = json.dumps(
-                    {"SessionKey": session_key, "Functions": [{"Name": "GetMeta"}]},
-                    separators=(",", ":"),
-                ).encode("utf-8")
-                commit_req = self.sdk.video_uploader.build_vod_top_v1_request(
-                    method="POST",
-                    action="CommitUploadInner",
-                    auth=sts2_auth,
-                    extra_params={"SpaceName": sts2_auth.space_name},
-                    body=commit_body,
-                    host=vod_host,
-                    date_iso=commit_ts,
-                )
-                commit_headers = self._mobile_vod_headers(
-                    {**dict(commit_req["headers"]), "Cookie": ""},
-                    file_type="video",
-                    space_name=sts2_auth.space_name,
+                _commit_resp, commit_json, committed, err_str = self._commit_vod_upload_inner(
+                    session_key=session_key,
+                    fallback_vid=vid,
+                    sts2_auth=sts2_auth,
+                    vod_host=vod_host,
                     is_web_space=is_web_space,
                 )
-                commit_resp = self._dispatch_raw_request(
-                    method="POST",
-                    url=commit_req["url"],
-                    headers=commit_headers,
-                    body=commit_body,
-                    timeout_sec=30.0,
-                )
-                commit_json = commit_resp.json_data if isinstance(commit_resp.json_data, dict) else {}
-                commit_err = (
-                    (commit_json.get("ResponseMetadata") or {}).get("Error")
-                    if isinstance(commit_json.get("ResponseMetadata"), dict)
-                    else None
-                )
-                if commit_resp.status_code != 200 or (isinstance(commit_err, dict) and (commit_err.get("Code") or commit_err.get("CodeN"))):
-                    err_str = (
-                        commit_err.get("Message")
-                        if isinstance(commit_err, dict) and commit_err.get("Message")
-                        else f"HTTP {commit_resp.status_code}"
-                    )
+                if committed is None and "video not found" in err_str.lower() and direct_chunk0 is not None:
+                    for alt_node in candidate_tcp_nodes[direct_node_idx + 1 :]:
+                        alt_resp, _alt_json, alt_exc = self._send_single_shot_tos_node(
+                            alt_node,
+                            direct_chunk0,
+                            sts2_auth=sts2_auth,
+                            is_web_space=is_web_space,
+                            base_slice_timeout=base_slice_timeout,
+                        )
+                        if alt_exc is not None or not self._is_tos_direct_response_ok(alt_resp):
+                            continue
+                        alt_vid = str(alt_node.get("vid") or vid)
+                        alt_host = str(alt_node.get("upload_host") or upload_host)
+                        alt_uri = str(alt_node.get("store_uri") or store_uri)
+                        alt_skey = str(alt_node.get("session_key") or session_key)
+                        _commit_resp, commit_json, committed, err_str = self._commit_vod_upload_inner(
+                            session_key=alt_skey,
+                            fallback_vid=alt_vid,
+                            sts2_auth=sts2_auth,
+                            vod_host=vod_host,
+                            is_web_space=is_web_space,
+                        )
+                        if committed is not None:
+                            vid = alt_vid
+                            upload_host = alt_host
+                            store_uri = alt_uri
+                            session_key = alt_skey
+                            break
+                if committed is None:
                     return VideoUploadResult(
                         success=False,
                         video_id=vid,
@@ -10862,8 +10967,6 @@ class TikTokVideoUploadOrchestrator:
                         duration_sec=_elapsed_sec(),
                         raw_publish_response=commit_json,
                     )
-
-                committed = self.sdk.video_uploader.parse_commit_upload_inner_response(commit_json, fallback_vid=vid)
 
             final_vid = committed["video_id"] or vid
             raw_cover_uri = str(committed["video_cover_uri"] or "").strip()

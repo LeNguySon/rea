@@ -163,9 +163,7 @@ class WarmupOrchestrator:
 
         # 1. log_settings
         await asyncio.sleep(_sleep_jitter(3.0))
-        resp = await loop.run_in_executor(
-            None, lambda: self._sdk.call("GET", "/service/2/log_settings/")
-        )
+        resp = await loop.run_in_executor(None, self._sdk.log_settings)
         self._risk.check_response(resp, device_id, "/service/2/log_settings/")
         if resp.ok:
             self._risk.record_positive(device_id, "log_settings_ok")

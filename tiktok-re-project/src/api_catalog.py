@@ -2478,12 +2478,24 @@ class TikTokVideoUploadEngine:
         adv_opt = addr.get("AdvanceOption") if isinstance(addr.get("AdvanceOption"), dict) else {}
         fallback_vid = str(result.get("Vid") or "")
 
-        tcp_nodes = [
-            n
-            for n in raw_nodes
-            if isinstance(n, dict) and str(n.get("Protocol") or "tcp").strip().lower() != "quic"
+        def _is_quic_node(candidate: dict[str, Any]) -> bool:
+            proto = str(candidate.get("Protocol") or "").strip().lower()
+            host = str(candidate.get("UploadHost") or "").strip().lower()
+            return "quic" in proto or proto in ("h3", "http3") or host.startswith("tos-quic-") or "-quic-" in host
+
+        def _is_edge_drts_node(candidate: dict[str, Any]) -> bool:
+            infos = candidate.get("StoreInfos")
+            if isinstance(infos, list) and infos and isinstance(infos[0], dict):
+                uri = str(infos[0].get("StoreUri") or "").strip().lower()
+                return uri.startswith("drts-") or "-edge/" in uri
+            return False
+
+        non_quic_nodes = [
+            n for n in raw_nodes if isinstance(n, dict) and not _is_quic_node(n)
         ]
-        node = tcp_nodes[0] if tcp_nodes else (raw_nodes[0] if (raw_nodes and isinstance(raw_nodes[0], dict)) else {})
+        non_quic_nodes.sort(key=lambda n: 1 if _is_edge_drts_node(n) else 0)
+        tcp_nodes = non_quic_nodes if non_quic_nodes else [n for n in raw_nodes if isinstance(n, dict)]
+        node = tcp_nodes[0] if tcp_nodes else {}
         primary = TikTokVideoUploadEngine._extract_vod_upload_node(node, fallback_vid=fallback_vid, adv_opt=adv_opt)
         node_cfg = node.get("NodeConfig") if isinstance(node.get("NodeConfig"), dict) else {}
 

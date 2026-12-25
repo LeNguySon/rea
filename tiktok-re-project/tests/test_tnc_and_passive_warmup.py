@@ -265,6 +265,85 @@ class TestTncAndPassiveWarmup(unittest.TestCase):
             self.assertEqual(after.launch_times, before.launch_times)
             self.assertEqual(after.last_applog_at, before.last_applog_at)
 
+    def test_prepare_api_request_routes_log_settings_to_effective_log_host_when_host_omitted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeviceStore(Path(tmp) / "log_host.sqlite")
+            prof = generate_realistic_device(region="DE", seed="log_host_de")
+            reg = DeviceRegistrationResult(
+                device_id="7497000000000000301",
+                install_id="7497000000000000302",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+                store_idc="no1a",
+                store_country="de",
+            )
+            store.save(prof, reg)
+            sdk = TikTokSDK.from_store(
+                region="DE",
+                db_path=Path(tmp) / "log_host.sqlite",
+                device_id=reg.device_id,
+                use_unidbg=False,
+                fallback_python=True,
+            )
+
+            req_default = sdk.prepare_api_request("GET", "/service/2/log_settings/", ts=1797562671)
+            self.assertTrue(req_default["url"].startswith(sdk.effective_log_host))
+            self.assertIn("/service/2/log_settings/", req_default["url"])
+
+            req_override = sdk.prepare_api_request(
+                "GET",
+                "/service/2/log_settings/",
+                host="https://custom-log.tiktokv.eu",
+                ts=1797562671,
+            )
+            self.assertTrue(req_override["url"].startswith("https://custom-log.tiktokv.eu/service/2/log_settings/"))
+
+    def test_warmup_orchestrator_stage0_to_1_routes_log_settings_to_effective_log_host(self) -> None:
+        import asyncio
+        from src.risk_monitor import RiskMonitor
+        from src.warmup_orchestrator import WarmupOrchestrator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeviceStore(Path(tmp) / "warmup_log.sqlite")
+            prof = generate_realistic_device(region="DE", seed="warmup_log_de")
+            reg = DeviceRegistrationResult(
+                device_id="7497000000000000401",
+                install_id="7497000000000000402",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+                store_idc="no1a",
+                store_country="de",
+            )
+            store.save(prof, reg)
+            sdk = TikTokSDK.from_store(
+                region="DE",
+                db_path=Path(tmp) / "warmup_log.sqlite",
+                device_id=reg.device_id,
+                use_unidbg=False,
+                fallback_python=True,
+            )
+            seen_urls: list[str] = []
+
+            def fake_execute(prepared: dict[str, object]) -> ApiResponse:
+                u = str(prepared.get("url") or "")
+                seen_urls.append(u)
+                return ApiResponse(status_code=200, url=u, headers={}, body=b"{}", json_data={"status_code": 0})
+
+            sdk.client.execute = fake_execute  # type: ignore[method-assign]
+            orch = WarmupOrchestrator(sdk, store, RiskMonitor(store))
+
+            async def _no_sleep(_sec: float) -> None:
+                return None
+
+            dev = store.get(reg.device_id)
+            assert dev is not None
+            with patch("src.warmup_orchestrator.asyncio.sleep", side_effect=_no_sleep):
+                asyncio.run(orch._stage0_to_1(reg.device_id, dev))
+
+            log_urls = [u for u in seen_urls if "/service/2/log_settings/" in u]
+            self.assertEqual(len(log_urls), 1)
+            self.assertTrue(log_urls[0].startswith(sdk.effective_log_host))
+
 
 if __name__ == "__main__":
     unittest.main()

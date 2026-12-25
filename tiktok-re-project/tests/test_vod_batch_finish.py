@@ -783,6 +783,250 @@ class TestVodBatchFinishAndStage6(unittest.TestCase):
             self.assertFalse(fail_res.success)
             self.assertGreater(fail_res.duration_sec, 0.0)
 
+    def test_parse_apply_upload_inner_deprioritizes_tos_quic_host_even_without_quic_protocol(self) -> None:
+        parsed = TikTokVideoUploadEngine.parse_apply_upload_inner_response(
+            {
+                "Result": {
+                    "InnerUploadAddress": {
+                        "UploadNodes": [
+                            {
+                                "Vid": "v26044quic",
+                                "UploadHost": "tos-quic-fra4a.tiktokcdn-eu.com",
+                                "SessionKey": "sk_quic",
+                                "Protocol": "tcp",
+                                "StoreInfos": [{"StoreUri": "drts-fra4a-vt-0000-edge/edge1", "Auth": "a_quic"}],
+                            },
+                            {
+                                "Vid": "v26044quic",
+                                "UploadHost": "tos-fra16-up.tiktokcdn-eu.com",
+                                "SessionKey": "sk_tcp",
+                                "Protocol": "tcp",
+                                "StoreInfos": [{"StoreUri": "tos-fra-v-0037/std1", "Auth": "a_tcp"}],
+                            },
+                        ]
+                    }
+                }
+            }
+        )
+        self.assertEqual(parsed["upload_host"], "tos-fra16-up.tiktokcdn-eu.com")
+        self.assertEqual(parsed["store_uri"], "tos-fra-v-0037/std1")
+        self.assertEqual(parsed["session_key"], "sk_tcp")
+
+    def test_small_direct_upload_fails_over_when_primary_returns_missing_code_or_403(self) -> None:
+        sdk = TikTokSDK(fallback_python=True)
+        called_tos_hosts: list[str] = []
+
+        def fake_call_catalog(name: str, **kwargs: object) -> ApiResponse:
+            if name == "upload_authkey":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/upload/authkey/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "video_config": {
+                            "fileHostName": "api16-core-no1a.tiktokv.eu",
+                            "uploadRegion": "DE",
+                            "sliceSize": 524288,
+                            "authorization2": {
+                                "access_key_id": "AK_FO",
+                                "secret_access_key": "SK_FO",
+                                "session_token": "ST_FO",
+                                "space_name": "musical.ly",
+                            },
+                        }
+                    },
+                )
+            if name == "create_aweme":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/create/aweme/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "aweme": {"aweme_id": "7799555666777888999"}},
+                )
+            return ApiResponse(status_code=200, url="https://example.invalid", headers={}, body=b"{}", json_data={"status_code": 0})
+
+        def fake_raw(*, method: str, url: str, headers: dict[str, str], body: bytes = b"", timeout_sec: float = 30.0) -> ApiResponse:
+            del method, headers, body, timeout_sec
+            if "ApplyUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "Result": {
+                            "InnerUploadAddress": {
+                                "UploadNodes": [
+                                    {
+                                        "Vid": "v26044failover",
+                                        "UploadHost": "tos-node1.tiktokcdn-eu.com",
+                                        "SessionKey": "sk_1",
+                                        "StoreInfos": [{"StoreUri": "tos-fra-v-0037/node1", "Auth": "a1"}],
+                                    },
+                                    {
+                                        "Vid": "v26044failover",
+                                        "UploadHost": "tos-fra16-up.tiktokcdn-eu.com",
+                                        "SessionKey": "sk_2",
+                                        "StoreInfos": [{"StoreUri": "tos-fra-v-0037/ok2", "Auth": "a2"}],
+                                    },
+                                ]
+                            }
+                        }
+                    },
+                )
+            if "/upload/v1/" in url:
+                called_tos_hosts.append(url)
+                if "tos-fra16-up.tiktokcdn-eu.com" not in url:
+                    return ApiResponse(status_code=200, url=url, headers={}, body=b'{"error":"edge rejected"}', json_data={"error": "edge rejected"})
+                return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+            if "CommitUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={"Result": {"Results": [{"Vid": "v26044failover", "VideoMeta": {"Width": 720, "Height": 1280}}]}},
+                )
+            return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+
+        sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+        orch = sdk.video_upload_orchestrator
+        orch._dispatch_raw_request = fake_raw  # type: ignore[method-assign]
+        orch._dispatch_tos_with_retry = fake_raw  # type: ignore[method-assign]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            clip = Path(tmpdir) / "tiny.mp4"
+            clip.write_bytes(_mp4_payload(12_000))
+            res = orch.execute_upload(
+                VideoUploadTask(
+                    video_path=str(clip),
+                    caption="failover edge",
+                    privacy=VideoPrivacy.PRIVATE,
+                    emit_applog_precondition=False,
+                    upload_poster=False,
+                    post_commit_dwell_range=(0.0, 0.0),
+                    post_publish_dwell_range=(0.0, 0.0),
+                ),
+                dry_run=False,
+            )
+            self.assertTrue(res.success, res.error_message)
+            self.assertEqual(res.upload_host, "tos-fra16-up.tiktokcdn-eu.com")
+            self.assertEqual(len(called_tos_hosts), 2)
+
+    def test_small_direct_commit_fails_over_when_edge_node_returns_video_not_found(self) -> None:
+        sdk = TikTokSDK(fallback_python=True)
+        committed_sessions: list[str] = []
+
+        def fake_call_catalog(name: str, **kwargs: object) -> ApiResponse:
+            if name == "upload_authkey":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/upload/authkey/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "video_config": {
+                            "fileHostName": "api16-core-no1a.tiktokv.eu",
+                            "uploadRegion": "DE",
+                            "sliceSize": 524288,
+                            "authorization2": {
+                                "access_key_id": "AK_VN",
+                                "secret_access_key": "SK_VN",
+                                "session_token": "ST_VN",
+                                "space_name": "musical.ly",
+                            },
+                        }
+                    },
+                )
+            if name == "create_aweme":
+                return ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/create/aweme/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "aweme": {"aweme_id": "7799666777888999000"}},
+                )
+            return ApiResponse(status_code=200, url="https://example.invalid", headers={}, body=b"{}", json_data={"status_code": 0})
+
+        def fake_raw(*, method: str, url: str, headers: dict[str, str], body: bytes = b"", timeout_sec: float = 30.0) -> ApiResponse:
+            del method, headers, timeout_sec
+            if "ApplyUploadInner" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "Result": {
+                            "InnerUploadAddress": {
+                                "UploadNodes": [
+                                    {
+                                        "Vid": "v26044nf",
+                                        "UploadHost": "tos-fra16-up.tiktokcdn-eu.com",
+                                        "SessionKey": "sk_origin",
+                                        "StoreInfos": [{"StoreUri": "tos-fra-v-0037/node1", "Auth": "a1"}],
+                                    },
+                                    {
+                                        "Vid": "v26044nf",
+                                        "UploadHost": "tos-no1a-up.tiktokcdn-eu.com",
+                                        "SessionKey": "sk_backup",
+                                        "StoreInfos": [{"StoreUri": "tos-no1a-v-0037/node2", "Auth": "a2"}],
+                                    },
+                                ]
+                            }
+                        }
+                    },
+                )
+            if "/upload/v1/" in url:
+                return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+            if "CommitUploadInner" in url:
+                parsed_body = json.loads(body.decode("utf-8"))
+                skey = str(parsed_body.get("SessionKey") or "")
+                committed_sessions.append(skey)
+                if skey == "sk_origin":
+                    return ApiResponse(
+                        status_code=200,
+                        url=url,
+                        headers={},
+                        body=b"{}",
+                        json_data={"ResponseMetadata": {"Error": {"CodeN": 100040, "Code": "InvalidVideo", "Message": "video not found"}}},
+                    )
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b"{}",
+                    json_data={"Result": {"Results": [{"Vid": "v26044nf", "VideoMeta": {"Width": 720, "Height": 1280}}]}},
+                )
+            return ApiResponse(status_code=200, url=url, headers={}, body=b'{"code":2000}', json_data={"code": 2000})
+
+        sdk.call_catalog = fake_call_catalog  # type: ignore[method-assign]
+        orch = sdk.video_upload_orchestrator
+        orch._dispatch_raw_request = fake_raw  # type: ignore[method-assign]
+        orch._dispatch_tos_with_retry = fake_raw  # type: ignore[method-assign]
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch("time.sleep", lambda _s: None):
+            clip = Path(tmpdir) / "tiny_nf.mp4"
+            clip.write_bytes(_mp4_payload(12_000))
+            res = orch.execute_upload(
+                VideoUploadTask(
+                    video_path=str(clip),
+                    caption="retry commit",
+                    privacy=VideoPrivacy.PRIVATE,
+                    emit_applog_precondition=False,
+                    upload_poster=False,
+                    post_commit_dwell_range=(0.0, 0.0),
+                    post_publish_dwell_range=(0.0, 0.0),
+                ),
+                dry_run=False,
+            )
+            self.assertTrue(res.success, res.error_message)
+            self.assertEqual(res.upload_host, "tos-no1a-up.tiktokcdn-eu.com")
+            self.assertIn("sk_origin", committed_sessions)
+            self.assertIn("sk_backup", committed_sessions)
+
 
 if __name__ == "__main__":
     unittest.main()
