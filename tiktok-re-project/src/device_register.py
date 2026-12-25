@@ -41,7 +41,7 @@ from .hardware_dna import (
     resolve_physical_screen_metrics,
     select_authentic_oem_spec,
 )
-from .oem_catalog import pick_retail_sku, select_oem_for_region
+from .oem_catalog import pick_retail_sku, select_oem_for_region, soc_cpu_cores
 
 OFFICIAL_TIKTOK_SIG_HASH = "194326e82c84a639a52e5c023116f12a"
 APK_RELEASE_BUILD = "39de0f2_20240913"
@@ -382,6 +382,22 @@ class DeviceProfile:
         eff_kernel = self._resolve_kernel_version()
         eff_host, eff_user = self._resolve_build_host_user()
         eff_build_date = self._resolve_build_date_utc()
+        xdpi, ydpi = resolve_physical_screen_metrics(self)
+        fp_low = (self.build_fingerprint or "").strip().lower()
+        model_low = (self.device_model or "").strip().lower()
+        sensor_inventory: tuple[str, ...] = ()
+        for oem in get_authentic_oem_pool():
+            if fp_low and oem.build_fingerprint.strip().lower() == fp_low:
+                sensor_inventory = oem.sensor_inventory
+                break
+        if not sensor_inventory and model_low:
+            for oem in get_authentic_oem_pool():
+                if oem.model.strip().lower() == model_low:
+                    sensor_inventory = oem.sensor_inventory
+                    break
+        if not sensor_inventory:
+            imu = (self.imu_chip_name or "LSM6DSV16X").strip()
+            sensor_inventory = (f"{imu} Accelerometer", f"{imu} Gyroscope")
         net_type = 20 if (self.access or "").lower() == "5g" or "5g" in (self.ac2 or "").lower() or board_low.startswith(("sm7", "sm8", "pine", "kalama", "taro", "mt69", "s5e99", "zuma", "gs")) else 13
         out: dict[str, Any] = {
             "brand": self.device_brand,
@@ -404,7 +420,7 @@ class DeviceProfile:
             "securityPatch": self.security_patch or "2024-07-01",
             "hostAbi": self.cpu_abi,
             "cpuArch": "aarch64" if "64" in (self.cpu_abi or "arm64-v8a") else "arm",
-            "cpuCores": 8,
+            "cpuCores": soc_cpu_cores(self.soc_board),
             "kernelVersion": eff_kernel,
             "androidId": self.openudid,
             "deviceId": device_id,
@@ -434,6 +450,10 @@ class DeviceProfile:
             "widthPixels": int(self.width_px),
             "heightPixels": int(self.height_px),
             "densityDpi": int(self.dpi),
+            "xdpi": round(float(xdpi), 2),
+            "ydpi": round(float(ydpi), 2),
+            "refreshRate": float(self.refresh_rate or 120.0),
+            "sensorInventory": list(sensor_inventory),
             "firstInstallTimeMs": first_ms,
             "lastUpdateTimeMs": update_ms,
             "collectMode": compute_metasec_collect_mode(
@@ -442,6 +462,20 @@ class DeviceProfile:
                 kids_mode=bool(self.new_user_mode),
             ),
         }
+        if self.mac_address:
+            out["macAddress"] = self.mac_address
+        if self.widevine_system_id:
+            out["widevineSystemId"] = self.widevine_system_id
+        if self.hardware_serial:
+            out["hardwareSerial"] = self.hardware_serial
+        if self.storage_total_bytes and int(self.storage_total_bytes) > 0:
+            out["storageTotalBytes"] = int(self.storage_total_bytes)
+        if self.gl_vendor:
+            out["glVendor"] = self.gl_vendor
+        if self.gl_renderer:
+            out["glRenderer"] = self.gl_renderer
+        if self.gl_version:
+            out["glVersion"] = self.gl_version
         if self.ram_total_kb and int(self.ram_total_kb) > 0:
             out["ramTotalKb"] = int(self.ram_total_kb)
         if self.session_cold_start_sec and int(self.session_cold_start_sec) > 0:

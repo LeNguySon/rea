@@ -88,6 +88,15 @@ public final class DeviceProfileConfig {
     public String tzName = "";
     public int tzOffsetSec = Integer.MIN_VALUE;
     public String language = "";
+    public String macAddress = "";
+    public String widevineSystemId = "";
+    public String hardwareSerial = "";
+    public long storageTotalBytes = 0L;
+    public String glVendor = "";
+    public String glRenderer = "";
+    public String glVersion = "";
+    public float refreshRate = 0.0f;
+    public java.util.List<String> sensorInventory = new java.util.ArrayList<>();
 
     public DeviceProfileConfig copy() {
         return fromMap(this.toJsonObject());
@@ -221,6 +230,8 @@ public final class DeviceProfileConfig {
             if (rawCores > 0) {
                 this.cpuCores = Math.max(4, Math.min(16, rawCores));
             }
+        } else if (obj.has("board") || obj.has("soc_board") || obj.has("cpuHardware") || obj.has("cpu_hardware")) {
+            this.cpuCores = SocHardwareSpec.resolve(this).cpuCores();
         }
         this.kernelVersion = str(obj, "kernelVersion", "kernel_version", this.kernelVersion);
 
@@ -254,6 +265,18 @@ public final class DeviceProfileConfig {
                 this.density = this.densityDpi / 160.0f;
                 this.xdpi = (float) this.densityDpi;
                 this.ydpi = (float) this.densityDpi;
+            }
+        }
+        if (obj.has("xdpi")) {
+            double rx = obj.get("xdpi").asDouble(0.0);
+            if (rx >= 96.0 && rx <= 1000.0) {
+                this.xdpi = (float) rx;
+            }
+        }
+        if (obj.has("ydpi")) {
+            double ry = obj.get("ydpi").asDouble(0.0);
+            if (ry >= 96.0 && ry <= 1000.0) {
+                this.ydpi = (float) ry;
             }
         }
         if (obj.has("firstInstallTimeMs") || obj.has("first_install_ms") || obj.has("apk_first_install_time")) {
@@ -349,6 +372,42 @@ public final class DeviceProfileConfig {
             this.tzOffsetSec = intVal(obj, k, this.tzOffsetSec);
         }
         this.language = str(obj, "language", "app_language", this.language);
+        this.macAddress = str(obj, "macAddress", "mac_address", this.macAddress);
+        this.widevineSystemId = str(obj, "widevineSystemId", "widevine_system_id", this.widevineSystemId);
+        this.hardwareSerial = str(obj, "hardwareSerial", "hardware_serial", this.hardwareSerial);
+        if (obj.has("storageTotalBytes") || obj.has("storage_total_bytes")) {
+            String sk = obj.has("storageTotalBytes") ? "storageTotalBytes" : "storage_total_bytes";
+            long rawStorage = longVal(obj, sk, 0L);
+            if (rawStorage >= 32_000_000_000L && rawStorage <= 2_000_000_000_000L) {
+                this.storageTotalBytes = rawStorage;
+            }
+        }
+        this.glVendor = str(obj, "glVendor", "gl_vendor", this.glVendor);
+        this.glRenderer = str(obj, "glRenderer", "gl_renderer", this.glRenderer);
+        this.glVersion = str(obj, "glVersion", "gl_version", this.glVersion);
+        if (obj.has("refreshRate") || obj.has("refresh_rate")) {
+            String rk = obj.has("refreshRate") ? "refreshRate" : "refresh_rate";
+            double rawRr = obj.get(rk).asDouble(0.0);
+            if (rawRr >= 60.0 && rawRr <= 165.0) {
+                this.refreshRate = (float) rawRr;
+            }
+        }
+        JsonNode sNode = obj.has("sensorInventory") ? obj.get("sensorInventory") : obj.get("sensor_inventory");
+        if (sNode != null && sNode.isArray()) {
+            java.util.List<String> parsed = new java.util.ArrayList<>();
+            for (JsonNode entry : sNode) {
+                if (parsed.size() >= 32) {
+                    break;
+                }
+                String clean = entry != null && !entry.isNull() ? entry.asText("").trim() : "";
+                if (!clean.isEmpty()) {
+                    parsed.add(validateNoCtlMax(clean, 128, "sensorInventory"));
+                }
+            }
+            if (!parsed.isEmpty()) {
+                this.sensorInventory = parsed;
+            }
+        }
         harmonizeVendorDefaultsIfChanged(obj, prevBrand, prevModel);
     }
 
@@ -567,11 +626,70 @@ public final class DeviceProfileConfig {
     }
 
     public String effectiveWifiMac() {
+        if (this.macAddress != null && !this.macAddress.isBlank()) {
+            return this.macAddress.trim();
+        }
         long s = stableSeed("wifi_mac");
         int b0 = (int) (((s >>> 40) & 0xFEL) | 0x02L);
         return String.format(java.util.Locale.ROOT, "%02x:%02x:%02x:%02x:%02x:%02x",
                 b0, (int) ((s >>> 32) & 0xFFL), (int) ((s >>> 24) & 0xFFL),
                 (int) ((s >>> 16) & 0xFFL), (int) ((s >>> 8) & 0xFFL), (int) (s & 0xFFL));
+    }
+
+    public String effectiveHardwareSerial() {
+        if (this.hardwareSerial != null && !this.hardwareSerial.isBlank()) {
+            return this.hardwareSerial.trim();
+        }
+        return "SN" + shortStableTag("serial", 9).toUpperCase(java.util.Locale.ROOT);
+    }
+
+    public long effectiveStorageTotalBytes() {
+        return this.storageTotalBytes >= 32_000_000_000L ? this.storageTotalBytes : 256_000_000_000L;
+    }
+
+    public float effectiveRefreshRate() {
+        return this.refreshRate >= 60.0f ? this.refreshRate : 120.0f;
+    }
+
+    public String effectiveGlVendor() {
+        if (this.glVendor != null && !this.glVendor.isBlank()) {
+            return this.glVendor.trim();
+        }
+        return switch (SocHardwareSpec.resolve(this).family()) {
+            case "MediaTek", "Google Tensor" -> "ARM";
+            case "Exynos" -> "Samsung Electronics Co., Ltd.";
+            default -> "Qualcomm";
+        };
+    }
+
+    public String effectiveGlRenderer() {
+        if (this.glRenderer != null && !this.glRenderer.isBlank()) {
+            return this.glRenderer.trim();
+        }
+        return switch (SocHardwareSpec.resolve(this).family()) {
+            case "MediaTek" -> "Mali-G720";
+            case "Google Tensor" -> "Mali-G715";
+            case "Exynos" -> "Samsung Xclipse 940";
+            default -> "Adreno (TM) 750";
+        };
+    }
+
+    public String effectiveGlVersion() {
+        if (this.glVersion != null && !this.glVersion.isBlank()) {
+            return this.glVersion.trim();
+        }
+        return "OpenGL ES 3.2";
+    }
+
+    public java.util.List<String> effectiveSensorInventory() {
+        if (this.sensorInventory != null && !this.sensorInventory.isEmpty()) {
+            return this.sensorInventory;
+        }
+        return java.util.List.of(
+                "LSM6DSO Accelerometer",
+                "LSM6DSO Gyroscope",
+                "AK09918C Magnetometer",
+                "TCS3701 Ambient Light");
     }
 
     public String effectiveBootloader() {
@@ -722,6 +840,9 @@ public final class DeviceProfileConfig {
     }
 
     public String effectiveMediaDrmSystemId() {
+        if (this.widevineSystemId != null && !this.widevineSystemId.isBlank()) {
+            return this.widevineSystemId.trim();
+        }
         return String.valueOf(21_000L + (stableSeed("drm_sys") % 8_999L));
     }
 
@@ -864,6 +985,15 @@ public final class DeviceProfileConfig {
             m.put("tzOffsetSec", this.tzOffsetSec);
         }
         m.put("language", this.language);
+        m.put("macAddress", this.macAddress);
+        m.put("widevineSystemId", this.widevineSystemId);
+        m.put("hardwareSerial", this.hardwareSerial);
+        m.put("storageTotalBytes", this.storageTotalBytes);
+        m.put("glVendor", this.glVendor);
+        m.put("glRenderer", this.glRenderer);
+        m.put("glVersion", this.glVersion);
+        m.put("refreshRate", this.refreshRate);
+        m.put("sensorInventory", this.sensorInventory == null ? java.util.List.of() : new java.util.ArrayList<>(this.sensorInventory));
         return m;
     }
 }

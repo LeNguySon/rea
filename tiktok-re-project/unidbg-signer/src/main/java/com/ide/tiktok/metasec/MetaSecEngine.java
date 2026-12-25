@@ -26,6 +26,7 @@ import com.github.unidbg.virtualmodule.android.MediaNdkModule;
 import com.github.unidbg.worker.Worker;
 import com.ide.tiktok.metasec.jni.BuildAndRuntimeJniTemplate;
 import com.ide.tiktok.metasec.jni.ContextAndPackageJniTemplate;
+import com.ide.tiktok.metasec.jni.HardwareSensorsAndDisplayJniTemplate;
 import com.ide.tiktok.metasec.jni.JniMockContext;
 import com.ide.tiktok.metasec.jni.MetaSecBridgeJniTemplate;
 import com.ide.tiktok.metasec.jni.ModularJniRouter;
@@ -229,6 +230,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     .install(new BuildAndRuntimeJniTemplate())
                     .install(new ContextAndPackageJniTemplate())
                     .install(new SystemServicesJniTemplate())
+                    .install(new HardwareSensorsAndDisplayJniTemplate())
                     .install(new MetaSecBridgeJniTemplate());
             this.vm.setJni(this.jniRouter);
             this.vm.setVerbose(Boolean.getBoolean("metasec.verbose"));

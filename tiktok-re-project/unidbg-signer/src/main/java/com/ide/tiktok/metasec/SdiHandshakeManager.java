@@ -25,6 +25,7 @@ import com.github.unidbg.virtualmodule.android.JniGraphics;
 import com.github.unidbg.virtualmodule.android.MediaNdkModule;
 import com.ide.tiktok.metasec.jni.BuildAndRuntimeJniTemplate;
 import com.ide.tiktok.metasec.jni.ContextAndPackageJniTemplate;
+import com.ide.tiktok.metasec.jni.HardwareSensorsAndDisplayJniTemplate;
 import com.ide.tiktok.metasec.jni.JniMockContext;
 import com.ide.tiktok.metasec.jni.MetaSecBridgeJniTemplate;
 import com.ide.tiktok.metasec.jni.ModularJniRouter;
@@ -650,8 +651,10 @@ public final class SdiHandshakeManager implements AutoCloseable {
                         .install(new BuildAndRuntimeJniTemplate())
                         .install(new ContextAndPackageJniTemplate())
                         .install(new SystemServicesJniTemplate())
+                        .install(new HardwareSensorsAndDisplayJniTemplate())
                         .install(new MetaSecBridgeJniTemplate());
                 vm.setJni(router);
+                vm.setVerbose(Boolean.getBoolean("metasec.verbose"));
                 NativeMemoryGuard sdiGuard = new NativeMemoryGuard(emu, vm);
                 new AndroidModule(emu, vm).register(memory);
                 new MediaNdkModule(emu, vm).register(memory);

@@ -32,6 +32,8 @@ import unicorn.Arm64Const;
 public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
     private static final Pattern PROC_FD_PATTERN = Pattern.compile("^/proc/(?:self|\\d+)/fd/(\\d+)$");
     private static final int UTSNAME_FIELD_LEN = 65;
+    private static final int NR_STATFS = 43;
+    private static final int NR_FSTATFS = 44;
     private static final int NR_READ = 63;
     private static final int NR_READLINKAT = 78;
     private static final int NR_CLOCK_GETTIME = 113;
@@ -112,6 +114,7 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
 
     private boolean handleDirectSyscall(Backend backend, Emulator<?> emulator, int nr) {
         return switch (nr) {
+            case NR_STATFS, NR_FSTATFS -> handleStatFsSyscall(backend, emulator, nr);
             case NR_PRCTL -> handleCustomPrctl(backend, emulator);
             case NR_READ, NR_RECVFROM -> handleNetlinkRead(backend, emulator, nr);
             case NR_CLOCK_GETTIME, NR_GETTIMEOFDAY -> handleClockSyscall(backend, emulator, nr);
@@ -259,6 +262,37 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
             return norm;
         }
         return (fd >= 0 && fd <= 2) ? "/dev/null" : null;
+    }
+
+    private boolean handleStatFsSyscall(Backend backend, Emulator<?> emulator, int nr) {
+        RegisterContext ctx = emulator.getContext();
+        UnidbgPointer buf = ctx.getPointerArg(1);
+        if (buf == null) {
+            return writeIntRet(backend, -14);
+        }
+        String path = "";
+        if (nr == NR_STATFS) {
+            UnidbgPointer pathPtr = ctx.getPointerArg(0);
+            path = pathPtr != null ? pathPtr.getString(0) : "";
+        }
+        boolean roPart = path != null && (path.startsWith("/system") || path.startsWith("/vendor") || path.startsWith("/product"));
+        DeviceProfileConfig p = currentProfile();
+        long bSize = 4096L;
+        long totalBytes = roPart ? 6_442_450_944L : p.effectiveStorageTotalBytes();
+        long blocks = totalBytes / bSize;
+        long availBlocks = roPart ? 0L : (blocks * (42L + (Math.abs(p.effectivePid()) % 27L))) / 100L;
+        ByteBuffer bb = ByteBuffer.allocate(120).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putLong(0, roPart ? 0xE0F5E1E2L : 0xF2F52010L);
+        bb.putLong(8, bSize);
+        bb.putLong(16, blocks);
+        bb.putLong(24, availBlocks);
+        bb.putLong(32, availBlocks);
+        bb.putLong(40, Math.max(65_536L, blocks / 4L));
+        bb.putLong(48, Math.max(32_768L, availBlocks / 4L));
+        bb.putLong(64, 255L);
+        bb.putLong(72, bSize);
+        buf.write(0, bb.array(), 0, 120);
+        return writeIntRet(backend, 0);
     }
 
     private boolean handleSysinfo(Backend backend, Emulator<?> emulator) {

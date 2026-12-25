@@ -61,8 +61,10 @@ public final class AndroidSystemPropertyResolver {
             case "gsm.sim.operator.numeric", "gsm.operator.numeric" -> prof.simOperator;
             case "gsm.sim.operator.alpha", "gsm.operator.alpha" -> prof.networkOperatorName;
             case "gsm.sim.operator.iso-country", "gsm.operator.iso-country" -> prof.simCountryIso;
+            case "ro.serialno", "ro.boot.serialno" -> prof.effectiveHardwareSerial();
             case "ro.mediatek.platform" -> (prof.board != null && prof.board.toLowerCase(Locale.ROOT).startsWith("mt")) ? prof.board : "";
-            case "ro.arch" -> (prof.board != null && prof.board.toLowerCase(Locale.ROOT).startsWith("exynos")) ? prof.board : "";
+            case "ro.arch" -> SocHardwareSpec.exynosArchProp(prof);
+            case "ro.hardware.egl" -> resolveEglProp(prof);
             case "ro.chipname", "ro.hardware.chipname" -> prof.board != null ? prof.board : "";
             case "libc.debug.malloc" -> "";
             case "init.svc.cloudservice" -> null;
@@ -72,6 +74,14 @@ public final class AndroidSystemPropertyResolver {
             return null;
         }
         return clampPropValue(out);
+    }
+
+    private static String resolveEglProp(DeviceProfileConfig p) {
+        String r = p.effectiveGlRenderer().toLowerCase(Locale.ROOT);
+        if (r.contains("adreno")) return "adreno";
+        if (r.contains("xclipse")) return "samsung";
+        if (r.contains("powervr") || r.contains("img ")) return "powervr";
+        return "mali";
     }
 
     private static String buildDescription(DeviceProfileConfig p) {

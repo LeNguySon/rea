@@ -46,6 +46,17 @@
   "density": 2.8125,
   "xdpi": 450.0,
   "ydpi": 450.0,
-  "firstInstallTimeMs": 1785000000000,
-  "lastUpdateTimeMs": 1792000000000
+  "refreshRate": 120.0,
+  "macAddress": "28:39:5E:41:9A:2C",
+  "widevineSystemId": "22594",
+  "hardwareSerial": "R5CW28A91KP",
+  "storageTotalBytes": 256000000000,
+  "glVendor": "Qualcomm",
+  "glRenderer": "Adreno (TM) 750",
+  "glVersion": "OpenGL ES 3.2 V@0746.0 (GIT@92e52c8711, Ia8129612)",
+  "tzName": "America/Mexico_City",
+  "tzOffsetSec": -21600,
+  "language": "es",
+  "firstInstallTimeMs": 0,
+  "lastUpdateTimeMs": 0
 }

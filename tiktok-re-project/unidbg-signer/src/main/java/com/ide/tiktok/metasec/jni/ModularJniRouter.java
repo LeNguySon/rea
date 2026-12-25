@@ -227,6 +227,10 @@ public final class ModularJniRouter extends AbstractJni {
         vm.resolveClass("java/security/cert/X509Certificate", certCls);
         DvmClass listCls = vm.resolveClass("java/util/List", objCls);
         vm.resolveClass("java/util/ArrayList", listCls);
+        vm.resolveClass("android/hardware/Sensor", objCls);
+        vm.resolveClass("android/hardware/SensorManager", objCls);
+        vm.resolveClass("android/os/StatFs", objCls);
+        vm.resolveClass("android/view/Display", objCls);
     }
 
     public Map<String, Object> telemetrySnapshot() {

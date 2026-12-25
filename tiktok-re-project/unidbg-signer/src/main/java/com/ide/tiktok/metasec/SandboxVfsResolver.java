@@ -208,6 +208,12 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
         }
 
         String norm = normalizeProcPath(pathname);
+        if (norm.matches("^/sys/devices/system/cpu/cpu\\d+/cpufreq/cpuinfo_max_freq$")) {
+            byte[] freqBytes = resolveMaxCpuFreqKhz(this.profile).getBytes(StandardCharsets.UTF_8);
+            this.interceptedReadCount.incrementAndGet();
+            this.pathHitCounts.merge("/sys/devices/system/cpu/cpufreq/cpuinfo_max_freq", 1L, Long::sum);
+            return FileResult.success(new ByteArrayFileIO(oflags, norm, freqBytes));
+        }
         byte[] content = switch (norm) {
             case "/proc/cpuinfo" -> buildProcCpuInfo(this.profile);
             case "/proc/self/maps", "/proc/self/task/maps" ->
@@ -324,26 +330,15 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
     }
 
     private static String resolveSocId(DeviceProfileConfig p) {
-        String hw = p.cpuHardware == null ? "" : p.cpuHardware.toLowerCase(Locale.ROOT);
-        if (hw.contains("sm8650")) return "557\n";
-        if (hw.contains("sm7475")) return "591\n";
-        if (hw.contains("mt6")) return "6877\n";
-        return (420 + (p.effectivePid() % 180)) + "\n";
+        return SocHardwareSpec.resolve(p).socId() + "\n";
     }
 
     private static String resolveSocFamily(DeviceProfileConfig p) {
-        String hw = p.cpuHardware == null ? "" : p.cpuHardware.toLowerCase(Locale.ROOT);
-        if (hw.contains("mt")) return "MediaTek\n";
-        if (hw.contains("exynos")) return "Exynos\n";
-        if (hw.contains("tensor")) return "Google Tensor\n";
-        return "Snapdragon\n";
+        return SocHardwareSpec.resolve(p).family() + "\n";
     }
 
     private static String resolveMaxCpuFreqKhz(DeviceProfileConfig p) {
-        String hw = p.cpuHardware == null ? "" : p.cpuHardware.toLowerCase(Locale.ROOT);
-        if (hw.contains("sm8650")) return "3302400\n";
-        if (hw.contains("sm7475")) return "2918400\n";
-        return "2803200\n";
+        return SocHardwareSpec.resolve(p).maxFreqKhz() + "\n";
     }
 
     @Override
@@ -383,30 +378,19 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
     }
 
     public static byte[] buildProcCpuInfo(DeviceProfileConfig p) {
-        String hw = p.cpuHardware == null ? "" : p.cpuHardware.toLowerCase(Locale.ROOT);
-        String board = p.board == null ? "" : p.board.toLowerCase(Locale.ROOT);
-        boolean isQcom = hw.contains("qualcomm") || hw.contains("sm") || board.contains("pineapple") || board.contains("marble") || board.contains("kalama");
-        boolean isMtk = board.startsWith("mt") || hw.contains("mediatek") || hw.contains("mt");
-        boolean isExynos = board.startsWith("s5e") || board.contains("exynos") || hw.contains("exynos");
-        String bogomips = isMtk ? "26.00" : (isQcom ? "38.40" : "49.15");
-        String littleImpl = "0x41";
-        String bigImpl = isExynos ? "0x53" : (isQcom ? "0x51" : "0x41");
-        String littlePart = isMtk ? "0xd05" : (hw.contains("sm8650") ? "0xd80" : "0xd46");
-        String midPart = hw.contains("sm8650") ? "0xd81" : "0xd47";
-        String bigPart = hw.contains("sm8650") ? "0xd82" : (hw.contains("sm7475") ? "0xd44" : "0xd48");
+        SocHardwareSpec.Spec soc = SocHardwareSpec.resolve(p);
         StringBuilder sb = new StringBuilder();
         sb.append("Processor\t: AArch64 Processor rev 1 (").append(p.cpuArch).append(")\n");
-        int cores = Math.max(4, p.cpuCores);
+        int cores = soc.cpuCores();
         for (int i = 0; i < cores; i++) {
-            String part = i < 4 ? littlePart : (i < cores - 1 ? midPart : bigPart);
-            String impl = i < 4 ? littleImpl : bigImpl;
+            SocHardwareSpec.CoreCluster c = SocHardwareSpec.clusterForCore(soc, i);
             sb.append("processor\t: ").append(i).append("\n");
-            sb.append("BogoMIPS\t: ").append(bogomips).append("\n");
+            sb.append("BogoMIPS\t: ").append(soc.bogomips()).append("\n");
             sb.append("Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp\n");
-            sb.append("CPU implementer\t: ").append(impl).append("\n");
+            sb.append("CPU implementer\t: ").append(c.implementer()).append("\n");
             sb.append("CPU architecture: 8\n");
             sb.append("CPU variant\t: 0x2\n");
-            sb.append("CPU part\t: ").append(part).append("\n");
+            sb.append("CPU part\t: ").append(c.part()).append("\n");
             sb.append("CPU revision\t: 1\n\n");
         }
         sb.append("Hardware\t: ").append(p.cpuHardware).append("\n");
@@ -574,12 +558,12 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
     }
 
     public static byte[] buildCpuRange(DeviceProfileConfig p) {
-        int cores = Math.max(4, p.cpuCores);
+        int cores = SocHardwareSpec.resolve(p).cpuCores();
         return ("0-" + (cores - 1) + "\n").getBytes(StandardCharsets.UTF_8);
     }
 
     public static byte[] buildProcStat(DeviceProfileConfig p) {
-        int cores = Math.max(4, p.cpuCores);
+        int cores = SocHardwareSpec.resolve(p).cpuCores();
         long wallMs = p.requestTimestampMs > 0L
                 ? (p.requestTimestampMs < 10_000_000_000L ? p.requestTimestampMs * 1000L : p.requestTimestampMs)
                 : System.currentTimeMillis();
@@ -626,6 +610,8 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                 + "ro.product.manufacturer=" + p.manufacturer + "\n"
                 + "ro.build.product=" + p.device + "\n"
                 + "ro.build.fingerprint=" + p.fingerprint + "\n"
+                + "ro.serialno=" + p.effectiveHardwareSerial() + "\n"
+                + "ro.boot.serialno=" + p.effectiveHardwareSerial() + "\n"
                 + "ro.sf.lcd_density=" + p.densityDpi + "\n"
                 + "ro.debuggable=0\n"
                 + "ro.secure=1\n"

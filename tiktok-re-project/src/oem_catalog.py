@@ -286,9 +286,9 @@ EXTENDED_BRAND_TAC_OUI: Final[dict[str, tuple[tuple[str, ...], tuple[str, ...], 
 
 _REGIONAL_BRAND_WEIGHTS: Final[dict[str, dict[str, float]]] = {
     "US": {
-        "samsung": 4.2, "google": 3.4, "motorola": 2.6, "oneplus": 1.5,
-        "nothing": 0.9, "xiaomi": 0.5, "redmi": 0.3, "poco": 0.3,
-        "oppo": 0.3, "realme": 0.3, "vivo": 0.3, "iqoo": 0.2, "honor": 0.3,
+        "samsung": 5.5, "google": 2.5, "motorola": 2.4, "oneplus": 1.0,
+        "nothing": 0.4, "xiaomi": 0.05, "redmi": 0.03, "poco": 0.03,
+        "oppo": 0.03, "realme": 0.03, "vivo": 0.03, "iqoo": 0.02, "honor": 0.03,
     },
     "VN": {
         "samsung": 2.6, "xiaomi": 2.4, "redmi": 2.4, "poco": 1.8, "oppo": 2.2,
@@ -480,6 +480,15 @@ def clear_oem_catalog_cache() -> None:
         _SKU_VARIANT_CACHE.clear()
 
 
+def soc_cpu_cores(soc_board: str) -> int:
+    board = (soc_board or "").strip().lower()
+    if board in ("erd9945", "s5e9945"):
+        return 10
+    if board == "zuma":
+        return 9
+    return 8
+
+
 def pick_retail_sku(spec: Any, rng: Any | None = None) -> tuple[int, int]:
     fp = str(getattr(spec, "build_fingerprint", ""))
     with _SKU_LOCK:
@@ -488,7 +497,7 @@ def pick_retail_sku(spec: Any, rng: Any | None = None) -> tuple[int, int]:
         return int(spec.ram_total_kb), int(spec.storage_total_bytes)
     if rng is not None:
         return variants[rng.randint(0, len(variants) - 1)]
-    return variants[0]
+    return secrets.choice(variants)
 
 
 def _region_weight_bucket(region: str) -> dict[str, float] | None:
@@ -523,7 +532,7 @@ def select_oem_for_region(
     for spec in pool:
         by_brand[str(spec.brand).strip().lower()].append(spec)
     brands = sorted(by_brand.keys())
-    brand_weights = [max(0.2, float(weights_by_brand.get(b, 0.8))) for b in brands]
+    brand_weights = [max(0.02, float(weights_by_brand.get(b, 0.8))) for b in brands]
     total_w = sum(brand_weights)
     draw = chooser.random() * total_w
     acc = 0.0

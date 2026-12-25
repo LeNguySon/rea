@@ -43,6 +43,8 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
         r.onStaticObjectField(NAME, "android/os/Build->TAGS:Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().buildTags)));
         r.onStaticObjectField(NAME, "android/os/Build->TYPE:Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().buildType)));
         r.onStaticObjectField(NAME, "android/os/Build->USER:Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().buildUser)));
+        r.onStaticObjectField(NAME, "android/os/Build->SERIAL:Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().effectiveHardwareSerial())));
+        r.onStaticObjectMethod(NAME, "android/os/Build->getSerial()Ljava/lang/String;", (vm, c, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().effectiveHardwareSerial())));
         r.onStaticObjectField(NAME, "android/os/Build->CPU_ABI:Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().hostAbi)));
         r.onStaticObjectField(NAME, "android/os/Build->SUPPORTED_ABIS:[Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new ArrayObject(new StringObject((VM) vm, ctx.profile().hostAbi))));
         r.onStaticObjectField(NAME, "android/os/Build->SUPPORTED_64_BIT_ABIS:[Ljava/lang/String;", (vm, c, s) -> JniDispatchResult.handled(new ArrayObject(new StringObject((VM) vm, ctx.profile().hostAbi))));

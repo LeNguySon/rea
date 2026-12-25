@@ -344,8 +344,14 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         r.onIntMethod(NAME, "android/media/AudioManager->getStreamMaxVolume(I)I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().effectiveStreamMaxVolume()));
         r.onStaticObjectField(NAME, "android/content/Context->CAMERA_SERVICE:Ljava/lang/String;",
                 (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, "camera")));
-        r.onObjectMethod(NAME, "android/hardware/camera2/CameraManager->getCameraIdList()[Ljava/lang/String;",
-                (vm, o, s, a) -> JniDispatchResult.handled(new ArrayObject(new StringObject((VM) vm, "0"), new StringObject((VM) vm, "1"))));
+        r.onObjectMethod(NAME, "android/hardware/camera2/CameraManager->getCameraIdList()[Ljava/lang/String;", (vm, o, s, a) -> {
+            int count = resolveCameraCount(ctx.profile());
+            DvmObject<?>[] ids = new DvmObject<?>[count];
+            for (int i = 0; i < count; i++) {
+                ids[i] = new StringObject((VM) vm, String.valueOf(i));
+            }
+            return JniDispatchResult.handled(new ArrayObject(ids));
+        });
         r.onObjectMethod(NAME, "android/hardware/camera2/CameraManager->getCameraCharacteristics(Ljava/lang/String;)Landroid/hardware/camera2/CameraCharacteristics;", (vm, o, s, a) -> {
             DvmObject<?> idObj = a != null ? a.getObjectArg(0) : null;
             String camId = idObj == null ? "0" : String.valueOf(idObj.getValue());
@@ -438,10 +444,7 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                     yield JniDispatchResult.handled(vm.resolveClass("android/util/SizeF").newObject(new float[] { w, w * 0.75f }));
                 }
                 case "SENSOR_INFO_PIXEL_ARRAY_SIZE" -> {
-                    DeviceProfileConfig p = ctx.profile();
-                    int[] rear = (p.model != null && (p.model.contains("S92") || p.model.contains("Ultra")))
-                            ? new int[] { 4080, 3060 }
-                            : new int[] { 4000, 3000 };
+                    int[] rear = resolveRearCameraArray(ctx.profile());
                     int[] dims = "1".equals(camId) ? new int[] { 3264, 2448 } : rear;
                     yield JniDispatchResult.handled(vm.resolveClass("android/util/Size").newObject(dims));
                 }
@@ -482,10 +485,7 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         r.onStaticIntField(NAME, "android/graphics/ImageFormat->JPEG:I", (vm, c, s) -> JniDispatchResult.handled(256));
         r.onStaticIntField(NAME, "android/graphics/ImageFormat->YUV_420_888:I", (vm, c, s) -> JniDispatchResult.handled(35));
         r.onObjectMethod(NAME, "android/hardware/camera2/params/StreamConfigurationMap->getOutputSizes(I)[Landroid/util/Size;", (vm, o, s, a) -> {
-            DeviceProfileConfig p = ctx.profile();
-            int[] maxDims = (p.model != null && (p.model.contains("S92") || p.model.contains("Ultra")))
-                    ? new int[] { 4080, 3060 }
-                    : new int[] { 4000, 3000 };
+            int[] maxDims = resolveRearCameraArray(ctx.profile());
             DvmClass szCls = vm.resolveClass("android/util/Size");
             return JniDispatchResult.handled(new ArrayObject(
                     szCls.newObject(maxDims),
@@ -493,10 +493,7 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                     szCls.newObject(new int[] { 1280, 720 })));
         });
         r.onObjectMethod(NAME, "android/hardware/camera2/params/StreamConfigurationMap->getOutputSizes(Ljava/lang/Class;)[Landroid/util/Size;", (vm, o, s, a) -> {
-            DeviceProfileConfig p = ctx.profile();
-            int[] maxDims = (p.model != null && (p.model.contains("S92") || p.model.contains("Ultra")))
-                    ? new int[] { 4080, 3060 }
-                    : new int[] { 4000, 3000 };
+            int[] maxDims = resolveRearCameraArray(ctx.profile());
             DvmClass szCls = vm.resolveClass("android/util/Size");
             return JniDispatchResult.handled(new ArrayObject(
                     szCls.newObject(maxDims),
@@ -522,6 +519,29 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                 (vm, o, s, a) -> JniDispatchResult.handled(o != null && o.getValue() instanceof float[] fa ? fa[0] : 0.0f));
         r.onFloatMethod(NAME, "android/util/SizeF->getHeight()F",
                 (vm, o, s, a) -> JniDispatchResult.handled(o != null && o.getValue() instanceof float[] fa ? fa[1] : 0.0f));
+    }
+
+    private static int resolveCameraCount(DeviceProfileConfig p) {
+        String b = p != null && p.board != null ? p.board.toLowerCase(java.util.Locale.ROOT) : "";
+        return switch (b) {
+            case "sun", "pineapple", "kalama", "erd9945", "s5e9945", "mt6989", "mt6991", "zumapro", "zuma" -> 4;
+            case "cliffs", "volcano", "taro", "cape", "sm7475", "crow", "mt6897", "mt6895", "mt6985", "mt6983", "erd8845", "s5e8845", "erd8835", "s5e8835", "gs201" -> 3;
+            default -> 2;
+        };
+    }
+
+    private static int[] resolveRearCameraArray(DeviceProfileConfig p) {
+        int tier = resolveCameraCount(p);
+        String m = p != null && p.model != null ? p.model : "";
+        if (tier >= 4) {
+            if (m.contains("S92") || m.contains("S93") || m.contains("Ultra")) return new int[] { 4080, 3060 };
+            if (m.contains("Pixel")) return new int[] { 4080, 3072 };
+            return new int[] { 4624, 3468 };
+        }
+        if (tier == 3) {
+            return new int[] { 4000, 3000 };
+        }
+        return new int[] { 3264, 2448 };
     }
 
     private static void registerMediaDrmAndKeystore(ModularJniRouter r, JniMockContext ctx) {
