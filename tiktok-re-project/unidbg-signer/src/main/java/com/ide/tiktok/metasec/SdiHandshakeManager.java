@@ -61,8 +61,6 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 public final class SdiHandshakeManager implements AutoCloseable {
-    private static final String METASEC_LICENSE = "Zs81WLZ0TYDnPHhokfrih9f2UVKMYsD6ygiN+al3YbsQTM5dSPr+VANPNr2yt/6QZ3JuYhSmDYBLiuwMS3cvrr+1/8cAwLDSGF69eSzBCn1V3+2mBLMP7NPqp1q3bRDYgEewnEm4DNlPCPW5U2nedHmDVvrEKzBMl8RWBPCnBmvNXNMcPonBLsZYQk+XnBO5ZUm5rFr56W5sezAigX8gmCIS9kaPMASRFaEb65F/f8pFvVlEWoxkWkVeUf8Z9pPT0ZaRrezEtk4JvuNwLu0lL1UHdxpc+feECCxfrESn8hKSFDyzg1zQ0YNT+ILxVw34ElmJ30SP74RN/dhjNJ5pDBtlu+RNtU1ebPwnGxtu79WacDkiCJjsmdrzGrGwbQ4nBl8bugOKsWV4FF/60FPwpZ8iZ+M=";
-    private static final String DEFAULT_MS_SETTINGS_ANDROID = "5d3a57922d5da57e49f3625d79d0d4669632612f6582c496d8487843468bbb85fcbe5f71fde92348b08d9efdd9971c3040dcbab55c2b2843";
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String WORKER_EVENT_PREFIX = "@@SDI_EVT@@";
     private static final int MAX_CONCURRENT_SESSIONS = Math.max(1, Integer.getInteger("metasec.sdi.maxSessions", 4));
@@ -581,6 +579,7 @@ public final class SdiHandshakeManager implements AutoCloseable {
 
         void run() {
             Path workDir = null;
+            boolean safeWorkDir = false;
             try {
                 stdinReader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
                 String initLine = stdinReader.readLine();
@@ -588,7 +587,13 @@ public final class SdiHandshakeManager implements AutoCloseable {
                     return;
                 }
                 JsonNode init = JSON.readTree(initLine);
-                workDir = Path.of(init.path("work_dir").asText(""));
+                String rawWorkDir = init.path("work_dir").asText("").trim();
+                if (rawWorkDir.isEmpty()) {
+                    workDir = Files.createTempDirectory("sdi-hs-");
+                } else {
+                    workDir = Path.of(rawWorkDir).toAbsolutePath().normalize();
+                }
+                safeWorkDir = isSafeTempWorkDir(workDir);
                 Files.createDirectories(workDir);
                 includeRiReport = init.path("include_ri_report").asBoolean(false);
                 DeviceProfileConfig profile = DeviceProfileConfig.fromJson(init.get("profile"));
@@ -647,11 +652,14 @@ public final class SdiHandshakeManager implements AutoCloseable {
                         .install(new SystemServicesJniTemplate())
                         .install(new MetaSecBridgeJniTemplate());
                 vm.setJni(router);
-                new NativeMemoryGuard(emu, vm);
+                NativeMemoryGuard sdiGuard = new NativeMemoryGuard(emu, vm);
                 new AndroidModule(emu, vm).register(memory);
                 new MediaNdkModule(emu, vm).register(memory);
                 new JniGraphics(emu, vm).register(memory);
-                new NpthDlVirtualModule(emu, vm).register(memory);
+                NpthDlVirtualModule npth = new NpthDlVirtualModule(emu, vm);
+                npth.register(memory);
+                vfs.setNpthDlModule(npth);
+                NpthDlVirtualModule.installArtMethodBridge(emu, vm, () -> profile, jniCtx);
                 DvmClass k = vm.resolveClass("ms/bd/o/k");
                 DvmClass a0 = vm.resolveClass("ms/bd/o/a0", k);
                 vm.resolveClass("com/bytedance/mobsec/metasec/ov/MS", a0);
@@ -677,6 +685,17 @@ public final class SdiHandshakeManager implements AutoCloseable {
                     callNative(emu, vm, k, MetaSecEngine.OP_SET_INSTALL_ID, 0, h, profile.installId, appCtx);
                     int mode = DeviceProfileConfig.isValidCollectMode(profile.collectMode) ? profile.collectMode : 504;
                     callNative(emu, vm, k, MetaSecEngine.OP_SET_COLLECT_MODE, mode, h, null, null);
+                    if (profile.msSettingsAndroid != null && !profile.msSettingsAndroid.isEmpty()) {
+                        callNative(
+                                emu,
+                                vm,
+                                k,
+                                MetaSecEngine.OP_UPDATE_MS_SETTINGS,
+                                0,
+                                h,
+                                "ms_settings_android",
+                                new StringObject(vm, profile.msSettingsAndroid));
+                    }
                     callNative(emu, vm, k, MetaSecEngine.OP_HANDLER_N2, 0, h, "cold_start", appCtx);
                 }
                 emu.getThreadDispatcher().runThreads(35_000L, TimeUnit.MILLISECONDS);
@@ -694,11 +713,27 @@ public final class SdiHandshakeManager implements AutoCloseable {
                 }
                 emitError(detail);
             } finally {
-                deleteTreeQuietly(workDir);
+                if (safeWorkDir) {
+                    deleteTreeQuietly(workDir);
+                }
                 System.out.flush();
                 System.err.flush();
                 Runtime.getRuntime().halt(0);
             }
+        }
+
+        private static boolean isSafeTempWorkDir(Path dir) {
+            if (dir == null || dir.getNameCount() < 2) {
+                return false;
+            }
+            Path norm = dir.toAbsolutePath().normalize();
+            String tmpProp = System.getProperty("java.io.tmpdir", "").trim();
+            if (tmpProp.isEmpty()) {
+                return false;
+            }
+            Path sysTmp = Path.of(tmpProp).toAbsolutePath().normalize();
+            String leaf = norm.getFileName() != null ? norm.getFileName().toString() : "";
+            return norm.startsWith(sysTmp) && !norm.equals(sysTmp) && leaf.startsWith("sdi-hs-");
         }
 
         private JniMockContext.HttpRelayResponse onHttpRelay(String url, byte[] body, String reqTag) {
@@ -803,14 +838,36 @@ public final class SdiHandshakeManager implements AutoCloseable {
         }
 
         private static String buildConfigJson(DeviceProfileConfig p) {
+            ApkVersionSignatureSpec.Spec spec = ApkVersionSignatureSpec.forVersion(p.appVersion);
             String did = p.deviceId == null ? "" : p.deviceId;
             String iid = p.installId == null ? "" : p.installId;
             String ch = p.channel == null ? "googleplay" : p.channel;
             String aid = p.appId == null ? "1233" : p.appId;
-            String ver = p.sdkVersionStr == null ? "v05.02.09-alpha.3" : p.sdkVersionStr;
-            return "[\"" + aid + "\",\"\",\"\",\"" + METASEC_LICENSE + "\",\"" + ver + "\",\""
-                    + ch + "\",\"" + did + "\",\"\",\"" + iid + "\",\"\",\"0\",\"1\",\"5\",[],[\"ms_settings_android\",\""
-                    + DEFAULT_MS_SETTINGS_ANDROID + "\"]]";
+            String ver = (p.sdkVersionStr == null || p.sdkVersionStr.isEmpty()) ? spec.sdkVersionStr() : p.sdkVersionStr;
+            String msSettings = (p.msSettingsAndroid != null && !p.msSettingsAndroid.isEmpty())
+                    ? p.msSettingsAndroid
+                    : spec.defaultMsSettings();
+            java.util.List<Object> cfg = java.util.Arrays.asList(
+                    aid,
+                    "",
+                    "",
+                    spec.metasecLicense(),
+                    ver,
+                    ch,
+                    did,
+                    "",
+                    iid,
+                    "",
+                    "0",
+                    "1",
+                    "5",
+                    java.util.Arrays.asList(),
+                    java.util.Arrays.asList("ms_settings_android", msSettings));
+            try {
+                return JSON.writeValueAsString(cfg);
+            } catch (Exception e) {
+                throw new IllegalStateException("failed to serialize SDI config JSON", e);
+            }
         }
 
         private static File extractNative(String resourcePath, Path dest) throws Exception {

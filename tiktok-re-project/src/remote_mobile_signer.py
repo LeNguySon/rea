@@ -484,13 +484,16 @@ class RemoteMobileSignerClient:
         *,
         gzip: bool = True,
         mode: str = "native",
+        os_api: int | None = None,
         timeout: float = 10.0,
     ) -> bytes:
-        payload = {
+        payload: dict[str, Any] = {
             "mode": mode,
             "data_b64": base64.b64encode(data).decode("ascii"),
             "gzip": bool(gzip),
         }
+        if os_api is not None:
+            payload["os_api"] = int(os_api)
         res = self.request_mobile("/ttencrypt", payload, timeout=timeout)
         enc_b64 = res.get("encrypted_b64")
         if not res.get("ok") or not enc_b64:
@@ -577,7 +580,7 @@ class RemoteMobileSignerClient:
         request_path: str,
         timestamp_sec: int,
         dtoken_sign: str = "",
-        iteration_version: str = "0",
+        iteration_version: str = "1",
         timeout: float = 10.0,
     ) -> dict[str, str]:
         payload: dict[str, Any] = {

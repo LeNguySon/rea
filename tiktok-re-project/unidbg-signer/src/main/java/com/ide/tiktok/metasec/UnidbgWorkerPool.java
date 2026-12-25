@@ -1,8 +1,14 @@
 package com.ide.tiktok.metasec;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -33,6 +39,7 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
     private final int maxActive;
     private final long borrowTimeoutMs;
     private final ArrayBlockingQueue<T> idleQueue;
+    private final Set<T> borrowed = ConcurrentHashMap.newKeySet();
     private final Semaphore permits;
     private final AtomicInteger totalCreated = new AtomicInteger(0);
     private final AtomicInteger activeBorrowed = new AtomicInteger(0);
@@ -57,6 +64,7 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
         this.idleQueue = new ArrayBlockingQueue<>(this.maxActive);
         this.permits = new Semaphore(this.maxActive, true);
 
+        purgeStaleTempDirs(1_800_000L);
         for (int i = 0; i < this.minIdle; i++) {
             T worker = this.factory.create();
             this.totalCreated.incrementAndGet();
@@ -83,6 +91,7 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
                 worker = this.factory.create();
                 this.totalCreated.incrementAndGet();
             }
+            this.borrowed.add(worker);
             this.activeBorrowed.incrementAndGet();
             this.totalBorrows.incrementAndGet();
             success = true;
@@ -99,6 +108,7 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
             this.permits.release();
             return;
         }
+        this.borrowed.remove(worker);
         this.activeBorrowed.decrementAndGet();
         try {
             boolean reusable = !this.closed.get() && (this.resetHook == null || this.resetHook.resetAndValidate(worker));
@@ -113,6 +123,7 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
 
     public void invalidateObject(T worker) {
         if (worker != null) {
+            this.borrowed.remove(worker);
             this.activeBorrowed.decrementAndGet();
             this.totalRecycled.incrementAndGet();
             this.quietClose(worker);
@@ -148,6 +159,53 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
         T worker;
         while ((worker = this.idleQueue.poll()) != null) {
             this.quietClose(worker);
+        }
+        List<T> lingering = new ArrayList<>(this.borrowed);
+        this.borrowed.clear();
+        for (T active : lingering) {
+            this.quietClose(active);
+        }
+    }
+
+    public static void purgeStaleTempDirs(long maxAgeMs) {
+        String tmp = System.getProperty("java.io.tmpdir", "");
+        if (tmp == null || tmp.isBlank()) {
+            return;
+        }
+        long cutoff = System.currentTimeMillis() - Math.max(60_000L, maxAgeMs);
+        try (var entries = Files.list(Path.of(tmp))) {
+            entries.forEach(p -> {
+                String name = p.getFileName() != null ? p.getFileName().toString() : "";
+                boolean match = name.startsWith("tiktok-metasec-")
+                        || name.startsWith("tiktok-encryptor-")
+                        || name.startsWith("sdi-hs-")
+                        || name.startsWith("metasec-sw-")
+                        || (name.startsWith("jna-") && !Files.isRegularFile(p))
+                        || (name.startsWith("jna") && name.endsWith(".tmp"));
+                if (!match) {
+                    return;
+                }
+                try {
+                    long mtime = Files.getLastModifiedTime(p).toMillis();
+                    if (mtime > cutoff) {
+                        return;
+                    }
+                    if (Files.isDirectory(p)) {
+                        try (var walk = Files.walk(p)) {
+                            walk.sorted((a, b) -> b.compareTo(a)).forEach(f -> {
+                                try {
+                                    Files.deleteIfExists(f);
+                                } catch (Exception ignored) {
+                                }
+                            });
+                        }
+                    } else {
+                        Files.deleteIfExists(p);
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+        } catch (Exception ignored) {
         }
     }
 }

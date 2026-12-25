@@ -60,7 +60,7 @@ public final class ContextAndPackageJniTemplate implements JniMockTemplate {
 
         r.onIntField(NAME, "android/content/pm/PackageInfo->versionCode:I", (vm, o, s) -> JniDispatchResult.handled((int) ctx.profile().versionCode));
         r.onIntField(NAME, "android/content/pm/ApplicationInfo->targetSdkVersion:I", (vm, o, s) -> JniDispatchResult.handled(ctx.profile().sdkInt));
-        r.onIntField(NAME, "android/content/pm/ApplicationInfo->flags:I", (vm, o, s) -> JniDispatchResult.handled(0x00400001));
+        r.onIntField(NAME, "android/content/pm/ApplicationInfo->flags:I", (vm, o, s) -> JniDispatchResult.handled(0x00408004));
         r.onLongField(NAME, "android/content/pm/PackageInfo->firstInstallTime:J", (vm, o, s) -> JniDispatchResult.handled(ctx.profile().effectiveFirstInstallTimeMs()));
         r.onLongField(NAME, "android/content/pm/PackageInfo->lastUpdateTime:J", (vm, o, s) -> JniDispatchResult.handled(ctx.profile().effectiveLastUpdateTimeMs()));
 
@@ -75,15 +75,30 @@ public final class ContextAndPackageJniTemplate implements JniMockTemplate {
 
         // PackageManager & Signature methods
         r.onObjectMethod(NAME, "android/content/pm/PackageManager->getPackageInfo(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
-                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/content/pm/PackageInfo", new DvmClass[0]).newObject(ctx.profile())));
+                (vm, o, s, a) -> {
+                    DvmObject<?> pObj = a != null ? a.getObjectArg(0) : null;
+                    String pkg = pObj == null || pObj.getValue() == null ? "" : String.valueOf(pObj.getValue());
+                    if (!isAllowedPackageQuery(ctx.profile(), pkg)) {
+                        return JniDispatchResult.handled(null);
+                    }
+                    return JniDispatchResult.handled(vm.resolveClass("android/content/pm/PackageInfo", new DvmClass[0]).newObject(ctx.profile()));
+                });
         r.onObjectMethod(NAME, "android/content/pm/PackageManager->getApplicationInfo(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;",
-                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/content/pm/ApplicationInfo", new DvmClass[0]).newObject(ctx.profile())));
+                (vm, o, s, a) -> {
+                    DvmObject<?> pObj = a != null ? a.getObjectArg(0) : null;
+                    String pkg = pObj == null || pObj.getValue() == null ? "" : String.valueOf(pObj.getValue());
+                    if (!isAllowedPackageQuery(ctx.profile(), pkg)) {
+                        return JniDispatchResult.handled(null);
+                    }
+                    return JniDispatchResult.handled(vm.resolveClass("android/content/pm/ApplicationInfo", new DvmClass[0]).newObject(ctx.profile()));
+                });
         r.onBooleanMethod(NAME, "android/content/pm/PackageManager->hasSystemFeature(Ljava/lang/String;)Z", (vm, o, s, a) -> {
             DvmObject<?> fObj = a != null ? a.getObjectArg(0) : null;
             String feat = fObj == null ? "" : String.valueOf(fObj.getValue());
             boolean has = feat.contains("camera") || feat.contains("telephony") || feat.contains("wifi")
                     || feat.contains("bluetooth") || feat.contains("sensor") || feat.contains("opengles")
-                    || feat.contains("vulkan");
+                    || feat.contains("vulkan") || feat.contains("location") || feat.contains("fingerprint")
+                    || feat.contains("nfc");
             return JniDispatchResult.handled(has);
         });
         r.onObjectMethod(NAME, "android/content/pm/Signature->toByteArray()[B",
@@ -96,9 +111,13 @@ public final class ContextAndPackageJniTemplate implements JniMockTemplate {
         // java.io.File helper
         r.onBooleanMethod(NAME, "java/io/File->exists()Z", (vm, o, s, a) -> {
             Object val = o != null ? o.getValue() : null;
-            boolean exists = (val instanceof File f && f.exists())
-                    || (val instanceof String path && (path.startsWith("/data/user/0/") || path.startsWith("/data/app/")));
-            return JniDispatchResult.handled(exists);
+            if (val instanceof File f) {
+                return JniDispatchResult.handled(f.exists());
+            }
+            if (val instanceof String path) {
+                return JniDispatchResult.handled(isAllowedVirtualPath(ctx.profile(), path));
+            }
+            return JniDispatchResult.handled(false);
         });
 
         // Context / ContextWrapper / Application suffix-matched methods
@@ -189,7 +208,14 @@ public final class ContextAndPackageJniTemplate implements JniMockTemplate {
         r.onObjectMethodMatching(NAME, sig -> sig.endsWith("->registerReceiver(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;")
                         || sig.endsWith("->registerReceiver(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;I)Landroid/content/Intent;")
                         || sig.endsWith("->registerReceiver(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;)Landroid/content/Intent;"),
-                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/content/Intent").newObject("android.intent.action.BATTERY_CHANGED")));
+                (vm, o, s, a) -> {
+                    DvmObject<?> filterObj = a != null ? a.getObjectArg(1) : null;
+                    String action = filterObj != null && filterObj.getValue() != null ? String.valueOf(filterObj.getValue()) : "";
+                    if (action.contains("BATTERY_CHANGED") || "android.intent.action.BATTERY_CHANGED".equals(action)) {
+                        return JniDispatchResult.handled(vm.resolveClass("android/content/Intent").newObject("android.intent.action.BATTERY_CHANGED"));
+                    }
+                    return JniDispatchResult.handled(null);
+                });
         r.onVoidMethodMatching(NAME, sig -> sig.endsWith("->unregisterReceiver(Landroid/content/BroadcastReceiver;)V"),
                 (vm, c, s, a) -> JniDispatchResult.handled(null));
         r.onIntMethod(NAME, "android/content/Intent->getIntExtra(Ljava/lang/String;I)I", (vm, o, s, a) -> {
@@ -221,7 +247,18 @@ public final class ContextAndPackageJniTemplate implements JniMockTemplate {
             });
         }
         r.onBooleanMethod(NAME, "android/os/Bundle->containsKey(Ljava/lang/String;)Z",
-                (vm, o, s, a) -> JniDispatchResult.handled(true));
+                (vm, o, s, a) -> {
+                    DvmObject<?> kObj = a != null ? a.getObjectArg(0) : null;
+                    String key = kObj == null || kObj.getValue() == null ? "" : String.valueOf(kObj.getValue());
+                    Object bVal = o != null ? o.getValue() : null;
+                    if (bVal instanceof java.util.Map<?, ?> map) {
+                        return JniDispatchResult.handled(map.containsKey(key));
+                    }
+                    if ("battery".equals(bVal) || "android.intent.action.BATTERY_CHANGED".equals(bVal)) {
+                        return JniDispatchResult.handled(hasBatteryExtraKey(key));
+                    }
+                    return JniDispatchResult.handled(false);
+                });
         r.onBooleanMethod(NAME, "android/os/Bundle->isEmpty()Z",
                 (vm, o, s, a) -> JniDispatchResult.handled(false));
         r.onBooleanMethodMatching(NAME, sig -> "android/os/Bundle->getBoolean(Ljava/lang/String;)Z".equals(sig)
@@ -254,14 +291,56 @@ public final class ContextAndPackageJniTemplate implements JniMockTemplate {
                 (vm, o, s, a) -> JniDispatchResult.handled(null));
     }
 
+    private static boolean hasBatteryExtraKey(String key) {
+        return switch (key) {
+            case "level", "scale", "status", "plugged", "temperature", "voltage", "health", "present" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isAllowedPackageQuery(DeviceProfileConfig p, String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return false;
+        }
+        if (p != null && pkg.equals(p.packageName)) {
+            return true;
+        }
+        return "com.google.android.gms".equals(pkg)
+                || "com.android.vending".equals(pkg)
+                || "com.android.webview".equals(pkg)
+                || "com.google.android.webview".equals(pkg);
+    }
+
+    private static boolean isAllowedVirtualPath(DeviceProfileConfig p, String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        String low = path.toLowerCase(java.util.Locale.ROOT);
+        if (low.contains("magisk") || low.contains("xposed") || low.contains("frida")
+                || low.contains("autojs") || low.contains("supersu") || low.contains("substrate")
+                || low.contains("busybox") || low.startsWith("/su") || low.startsWith("/sbin/")) {
+            return false;
+        }
+        if (p == null) {
+            return false;
+        }
+        return path.equals(p.androidDataDir())
+                || path.startsWith(p.androidDataDir() + "/")
+                || path.equals(p.androidApkDir())
+                || path.startsWith(p.androidApkDir() + "/")
+                || path.equals(p.androidBaseApkPath())
+                || path.equals("/system/bin/app_process64")
+                || path.equals("/system/lib64/libc.so");
+    }
+
     private static int resolveBatteryInt(DeviceProfileConfig p, String key, int defVal) {
         return switch (key) {
             case "level" -> p.effectiveBatteryLevel();
             case "scale" -> 100;
             case "status" -> 3;
             case "plugged" -> 0;
-            case "temperature" -> 310;
-            case "voltage" -> 4120;
+            case "temperature" -> p.effectiveBatteryTemperatureDeciC();
+            case "voltage" -> p.effectiveBatteryVoltageMv();
             case "health" -> 2;
             case "present" -> 1;
             default -> defVal;

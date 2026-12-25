@@ -1,6 +1,8 @@
 package com.ide.tiktok.metasec;
 
 import com.github.unidbg.Emulator;
+import com.github.unidbg.Module;
+import com.github.unidbg.arm.backend.Backend;
 import com.github.unidbg.file.FileResult;
 import com.github.unidbg.file.IOResolver;
 import com.github.unidbg.file.linux.AndroidFileIO;
@@ -9,12 +11,20 @@ import com.github.unidbg.linux.android.SystemPropertyProvider;
 import com.github.unidbg.linux.file.ByteArrayFileIO;
 import com.github.unidbg.linux.file.DirectoryFileIO;
 import com.github.unidbg.linux.file.SimpleFileIO;
+import com.github.unidbg.memory.Memory;
+import com.github.unidbg.memory.MemoryBlock;
+import com.github.unidbg.memory.MemoryMap;
+import com.github.unidbg.pointer.UnidbgPointer;
+import com.sun.jna.Pointer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -22,21 +32,22 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import unicorn.UnicornConst;
 
-/**
- * Phase 3.2: Virtual File System (VFS) IOResolver & Android SystemPropertyHook.
- * Intercepts native open/read syscalls for /proc/cpuinfo, /proc/self/*, /proc/<pid>/*,
- * /system/build.prop, /proc/self/status (TracerPid: 0), /proc/self/auxv, /proc/self/mountinfo, and /proc/net/unix.
- */
 public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, SystemPropertyProvider {
     private static final Pattern PROC_PID_ALIAS = Pattern.compile("^/proc/\\d+/(?:task/\\d+/)?(maps|status|cmdline|wchan|auxv|stat|mountinfo)$");
     private static final Pattern PROC_SELF_TASK_ALIAS = Pattern.compile("^/proc/self/task/\\d+/(maps|status|stat|wchan)$");
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final int PROP_SLOT_BYTES = 256;
 
     private volatile DeviceProfileConfig profile;
     private volatile long loadedModuleBase = 0x122c0000L;
     private volatile long loadedModuleSize = 0x204000L;
+    private volatile Emulator<?> boundEmulator;
+    private volatile NpthDlVirtualModule npthDlModule;
     private final AtomicLong interceptedReadCount = new AtomicLong(0);
     private final Map<String, Long> pathHitCounts = new ConcurrentHashMap<>();
+    private final Map<String, MemoryBlock> propSlots = new ConcurrentHashMap<>();
 
     public SandboxVfsResolver(DeviceProfileConfig initialProfile) {
         this.profile = initialProfile != null ? initialProfile : DeviceProfileConfig.loadDefault();
@@ -49,6 +60,10 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
         if (size > 0L) {
             this.loadedModuleSize = size;
         }
+    }
+
+    public void setNpthDlModule(NpthDlVirtualModule npth) {
+        this.npthDlModule = npth;
     }
 
     public long getLoadedModuleBase() {
@@ -72,8 +87,13 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
     }
 
     public void setProfile(DeviceProfileConfig updated) {
-        if (updated != null) {
-            this.profile = updated;
+        if (updated == null) {
+            return;
+        }
+        this.profile = updated;
+        for (Map.Entry<String, MemoryBlock> e : this.propSlots.entrySet()) {
+            String v = getProperty(e.getKey());
+            writePropSlot(e.getValue().getPointer(), e.getKey(), v != null ? v : "");
         }
     }
 
@@ -90,10 +110,62 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
     }
 
     public SystemPropertyHook installSystemPropertyHook(Emulator<?> emulator) {
+        this.boundEmulator = emulator;
         SystemPropertyHook propHook = new SystemPropertyHook(emulator);
         propHook.setPropertyProvider(this);
         emulator.getMemory().addHookListener(propHook);
         return propHook;
+    }
+
+    @Override
+    public Pointer __system_property_find(String name) {
+        if (name == null) {
+            return null;
+        }
+        String val = getProperty(name);
+        if (val == null) {
+            return null;
+        }
+        Emulator<?> emu = this.boundEmulator;
+        MemoryBlock block = this.propSlots.computeIfAbsent(name, key -> {
+            if (emu != null) {
+                return emu.getMemory().malloc(PROP_SLOT_BYTES, true);
+            }
+            return null;
+        });
+        if (block != null) {
+            writePropSlot(block.getPointer(), name, val);
+            return block.getPointer();
+        }
+        return new com.sun.jna.Memory(PROP_SLOT_BYTES) {
+            {
+                byte[] valB = AndroidSystemPropertyResolver.clampPropValue(val).getBytes(StandardCharsets.UTF_8);
+                byte[] keyB = name.getBytes(StandardCharsets.UTF_8);
+                this.clear();
+                this.setInt(0L, (valB.length << 24) | 1);
+                this.write(4L, valB, 0, valB.length);
+                this.write(96L, keyB, 0, Math.min(keyB.length, 127));
+            }
+        };
+    }
+
+    private static void writePropSlot(UnidbgPointer ptr, String key, String value) {
+        if (ptr == null) {
+            return;
+        }
+        byte[] zeros = new byte[PROP_SLOT_BYTES];
+        ptr.write(0, zeros, 0, PROP_SLOT_BYTES);
+        byte[] valBytes = AndroidSystemPropertyResolver.clampPropValue(value).getBytes(StandardCharsets.UTF_8);
+        int serial = (valBytes.length << 24) | 1;
+        ptr.setInt(0, serial);
+        if (valBytes.length > 0) {
+            ptr.write(4, valBytes, 0, valBytes.length);
+        }
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        int kLen = Math.min(keyBytes.length, 127);
+        if (kLen > 0) {
+            ptr.write(96, keyBytes, 0, kLen);
+        }
     }
 
     @Override
@@ -102,94 +174,69 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             return null;
         }
         String cleanProc = pathname.trim().replaceAll("/+$", "");
-        if ("/proc".equals(cleanProc) || "/proc/self".equals(cleanProc)) {
+        if (cleanProc.isEmpty()) {
+            cleanProc = "/";
+        }
+        if (isBlockedAntiVmPath(cleanProc)) {
+            return FileResult.failed(2);
+        }
+        FileResult<AndroidFileIO> dirHit = resolveVirtualDirectory(cleanProc, oflags);
+        if (dirHit != null) {
             this.interceptedReadCount.incrementAndGet();
             this.pathHitCounts.merge(cleanProc, 1L, Long::sum);
-            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
-                    oflags,
-                    cleanProc,
-                    new DirectoryFileIO.DirectoryEntry(false, "self"),
-                    new DirectoryFileIO.DirectoryEntry(false, String.valueOf(this.profile.effectivePid()))));
+            return dirHit;
         }
-        if (cleanProc.matches("^/proc/(?:self|\\d+)/fd$")) {
+        if ("/dev/urandom".equals(cleanProc) || "/dev/random".equals(cleanProc)) {
             this.interceptedReadCount.incrementAndGet();
-            this.pathHitCounts.merge("/proc/self/fd", 1L, Long::sum);
-            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
-                    oflags,
-                    cleanProc,
-                    new DirectoryFileIO.DirectoryEntry(false, "0"),
-                    new DirectoryFileIO.DirectoryEntry(false, "1"),
-                    new DirectoryFileIO.DirectoryEntry(false, "2")));
+            this.pathHitCounts.merge(cleanProc, 1L, Long::sum);
+            return FileResult.success((AndroidFileIO) new LiveRandomFileIO(oflags, cleanProc));
         }
-        if (cleanProc.matches("^/proc/(?:self|\\d+)/task$")) {
+        if (cleanProc.matches("^/proc/(?:self|\\d+)/fd/[0-2]$")) {
             this.interceptedReadCount.incrementAndGet();
-            this.pathHitCounts.merge("/proc/self/task", 1L, Long::sum);
-            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
-                    oflags,
-                    cleanProc,
-                    new DirectoryFileIO.DirectoryEntry(false, String.valueOf(this.profile.effectivePid()))));
+            this.pathHitCounts.merge("/proc/self/fd/std", 1L, Long::sum);
+            return FileResult.success((AndroidFileIO) new ByteArrayFileIO(oflags, cleanProc, new byte[0]));
         }
+        if (cleanProc.equals(this.profile.androidBaseApkPath())) {
+            this.interceptedReadCount.incrementAndGet();
+            this.pathHitCounts.merge("base.apk", 1L, Long::sum);
+            return FileResult.success((AndroidFileIO) new ByteArrayFileIO(oflags, cleanProc, AndroidApkStubBuilder.buildMinimalApk(this.profile)));
+        }
+        if ("/system/bin/linker64".equals(cleanProc) && this.npthDlModule != null && this.npthDlModule.getLinkerElfImage().length > 0) {
+            this.interceptedReadCount.incrementAndGet();
+            this.pathHitCounts.merge(cleanProc, 1L, Long::sum);
+            return FileResult.success((AndroidFileIO) new ByteArrayFileIO(oflags, cleanProc, this.npthDlModule.getLinkerElfImage()));
+        }
+
         String norm = normalizeProcPath(pathname);
-        byte[] content = null;
-        switch (norm) {
-            case "/proc/cpuinfo":
-                content = buildProcCpuInfo(this.profile);
-                break;
-            case "/proc/self/maps":
-            case "/proc/self/task/maps":
-                content = buildProcSelfMaps(this.profile, this.loadedModuleBase, this.loadedModuleSize);
-                break;
-            case "/system/build.prop":
-            case "/vendor/build.prop":
-                content = buildSystemBuildProp(this.profile);
-                break;
-            case "/proc/self/status":
-                content = buildProcSelfStatus(this.profile);
-                break;
-            case "/proc/self/cmdline":
-                content = (this.profile.packageName + "\0").getBytes(StandardCharsets.UTF_8);
-                break;
-            case "/proc/self/wchan":
-                content = "0\n".getBytes(StandardCharsets.UTF_8);
-                break;
-            case "/proc/version":
-                content = ("Linux version " + this.profile.kernelVersion
-                        + " (build-user@build-host) (Android clang version 17.0.2) #1 SMP PREEMPT\n")
-                        .getBytes(StandardCharsets.UTF_8);
-                break;
-            case "/proc/meminfo":
-                content = buildProcMeminfo(this.profile);
-                break;
-            case "/proc/self/auxv":
-                content = buildProcSelfAuxv();
-                break;
-            case "/proc/self/stat":
-                content = buildProcStatForProfile(this.profile);
-                break;
-            case "/proc/self/mountinfo":
-            case "/proc/mounts":
-                content = buildProcSelfMountInfo();
-                break;
-            case "/proc/net/unix":
-                content = buildProcNetUnix();
-                break;
-            case "/sys/devices/system/cpu/possible":
-            case "/sys/devices/system/cpu/online":
-                content = buildCpuRange(this.profile);
-                break;
-            case "/proc/stat":
-                content = buildProcStat(this.profile);
-                break;
-            case "/sys/class/thermal/thermal_zone0/temp":
-                content = (this.profile.effectiveThermalMilliC() + "\n").getBytes(StandardCharsets.UTF_8);
-                break;
-            case "/proc/sys/kernel/random/boot_id":
-                content = (UUID.nameUUIDFromBytes(("boot:" + this.profile.androidId + ":" + this.profile.board)
-                        .getBytes(StandardCharsets.UTF_8)).toString() + "\n").getBytes(StandardCharsets.UTF_8);
-                break;
-            default:
-                break;
-        }
+        byte[] content = switch (norm) {
+            case "/proc/cpuinfo" -> buildProcCpuInfo(this.profile);
+            case "/proc/self/maps", "/proc/self/task/maps" ->
+                    buildProcSelfMaps(emulator, this.profile, this.loadedModuleBase, this.loadedModuleSize, this.npthDlModule);
+            case "/system/build.prop", "/vendor/build.prop" -> buildSystemBuildProp(this.profile);
+            case "/proc/self/status" -> buildProcSelfStatus(this.profile);
+            case "/proc/self/cmdline" -> (this.profile.packageName + "\0").getBytes(StandardCharsets.UTF_8);
+            case "/proc/self/wchan" -> "0\n".getBytes(StandardCharsets.UTF_8);
+            case "/proc/version" -> buildProcVersion(this.profile);
+            case "/proc/meminfo" -> buildProcMeminfo(this.profile);
+            case "/proc/self/auxv" -> buildProcSelfAuxv();
+            case "/proc/self/stat" -> buildProcStatForProfile(this.profile);
+            case "/proc/self/mountinfo" -> buildProcSelfMountInfo();
+            case "/proc/mounts" -> buildProcMounts();
+            case "/proc/net/unix" -> buildProcNetUnix(this.profile);
+            case "/sys/devices/system/cpu/possible", "/sys/devices/system/cpu/online" -> buildCpuRange(this.profile);
+            case "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq" ->
+                    resolveMaxCpuFreqKhz(this.profile).getBytes(StandardCharsets.UTF_8);
+            case "/sys/devices/soc0/soc_id" -> resolveSocId(this.profile).getBytes(StandardCharsets.UTF_8);
+            case "/sys/devices/soc0/family" -> resolveSocFamily(this.profile).getBytes(StandardCharsets.UTF_8);
+            case "/sys/devices/soc0/machine" -> ((this.profile.board == null ? "QCOM" : this.profile.board.toUpperCase(Locale.ROOT)) + "\n").getBytes(StandardCharsets.UTF_8);
+            case "/sys/devices/soc0/serial_number" -> String.format(Locale.ROOT, "%010d\n", this.profile.effectiveInode("soc0", 1_000_000_000L)).getBytes(StandardCharsets.UTF_8);
+            case "/proc/stat" -> buildProcStat(this.profile);
+            case "/sys/class/thermal/thermal_zone0/temp" -> (this.profile.effectiveThermalMilliC() + "\n").getBytes(StandardCharsets.UTF_8);
+            case "/proc/sys/kernel/random/boot_id" ->
+                    (UUID.nameUUIDFromBytes(("boot:" + this.profile.androidId + ":" + this.profile.board).getBytes(StandardCharsets.UTF_8)) + "\n")
+                            .getBytes(StandardCharsets.UTF_8);
+            default -> null;
+        };
         if (content != null) {
             this.interceptedReadCount.incrementAndGet();
             this.pathHitCounts.merge(norm, 1L, Long::sum);
@@ -198,49 +245,110 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
         return null;
     }
 
+    private FileResult<AndroidFileIO> resolveVirtualDirectory(String cleanProc, int oflags) {
+        if ("/proc".equals(cleanProc) || "/proc/self".equals(cleanProc)) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "self"),
+                    new DirectoryFileIO.DirectoryEntry(false, String.valueOf(this.profile.effectivePid()))));
+        }
+        if (cleanProc.matches("^/proc/(?:self|\\d+)/fd$")) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "0"),
+                    new DirectoryFileIO.DirectoryEntry(false, "1"),
+                    new DirectoryFileIO.DirectoryEntry(false, "2")));
+        }
+        if (cleanProc.matches("^/proc/(?:self|\\d+)/task$")) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, String.valueOf(this.profile.effectivePid()))));
+        }
+        if ("/".equals(cleanProc)) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "data"),
+                    new DirectoryFileIO.DirectoryEntry(false, "system"),
+                    new DirectoryFileIO.DirectoryEntry(false, "proc"),
+                    new DirectoryFileIO.DirectoryEntry(false, "sdcard")));
+        }
+        if ("/data".equals(cleanProc)) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "user"),
+                    new DirectoryFileIO.DirectoryEntry(false, "data"),
+                    new DirectoryFileIO.DirectoryEntry(false, "app")));
+        }
+        if ("/data/user".equals(cleanProc)) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "0")));
+        }
+        if ("/data/user/0".equals(cleanProc) || "/data/data".equals(cleanProc)) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, this.profile.packageName)));
+        }
+        if ("/storage".equals(cleanProc) || "/sdcard".equals(cleanProc)) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "Android")));
+        }
+        return null;
+    }
+
+    private static boolean isBlockedAntiVmPath(String path) {
+        String low = path.toLowerCase(Locale.ROOT);
+        return low.startsWith("/sbin/")
+                || low.equals("/sbin")
+                || low.startsWith("/su/")
+                || low.equals("/su")
+                || low.endsWith("/su")
+                || low.endsWith("/busybox")
+                || low.contains("magisk")
+                || low.contains("xposed")
+                || low.contains("frida")
+                || low.contains("autojs")
+                || low.startsWith("/sys/class/net/tun0");
+    }
+
+    public static byte[] buildProcVersion(DeviceProfileConfig p) {
+        String kVer = (p.kernelVersion == null || p.kernelVersion.isEmpty())
+                ? "6.1.57-android14-11-g8d713f9e-ab11428910"
+                : p.kernelVersion;
+        String host = (p.buildHost == null || p.buildHost.isEmpty()) ? "build-host" : p.buildHost;
+        String user = (p.buildUser == null || p.buildUser.isEmpty()) ? "android-build" : p.buildUser;
+        String hdr = ResilientARM64SyscallHandler.formatKernelVersionHeader(p);
+        String ver = "Linux version " + kVer + " (" + user + "@" + host + ") " + hdr + "\n";
+        return ver.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static String resolveSocId(DeviceProfileConfig p) {
+        String hw = p.cpuHardware == null ? "" : p.cpuHardware.toLowerCase(Locale.ROOT);
+        if (hw.contains("sm8650")) return "557\n";
+        if (hw.contains("sm7475")) return "591\n";
+        if (hw.contains("mt6")) return "6877\n";
+        return (420 + (p.effectivePid() % 180)) + "\n";
+    }
+
+    private static String resolveSocFamily(DeviceProfileConfig p) {
+        String hw = p.cpuHardware == null ? "" : p.cpuHardware.toLowerCase(Locale.ROOT);
+        if (hw.contains("mt")) return "MediaTek\n";
+        if (hw.contains("exynos")) return "Exynos\n";
+        if (hw.contains("tensor")) return "Google Tensor\n";
+        return "Snapdragon\n";
+    }
+
+    private static String resolveMaxCpuFreqKhz(DeviceProfileConfig p) {
+        String hw = p.cpuHardware == null ? "" : p.cpuHardware.toLowerCase(Locale.ROOT);
+        if (hw.contains("sm8650")) return "3302400\n";
+        if (hw.contains("sm7475")) return "2918400\n";
+        return "2803200\n";
+    }
+
     @Override
     public String getProperty(String key) {
-        if (key == null) {
-            return null;
-        }
-        DeviceProfileConfig p = this.profile;
-        return switch (key) {
-            case "ro.product.brand", "ro.product.system.brand", "ro.product.vendor.brand" -> p.brand;
-            case "ro.product.manufacturer", "ro.product.system.manufacturer" -> p.manufacturer;
-            case "ro.product.model", "ro.product.system.model", "ro.product.vendor.model" -> p.model;
-            case "ro.product.name", "ro.product.system.name" -> p.product;
-            case "ro.product.device", "ro.product.system.device", "ro.build.product" -> p.device;
-            case "ro.hardware", "ro.boot.hardware" -> p.hardware;
-            case "ro.board.platform", "ro.product.board" -> p.board;
-            case "ro.build.fingerprint", "ro.system.build.fingerprint", "ro.vendor.build.fingerprint" -> p.fingerprint;
-            case "ro.build.id" -> p.buildId;
-            case "ro.build.date.utc" -> p.effectiveBuildDateUtc();
-            case "ro.build.version.incremental", "ro.system.build.version.incremental" -> p.effectiveIncremental();
-            case "ro.build.display.id" -> p.display;
-            case "ro.build.version.release", "ro.system.build.version.release" -> p.osRelease;
-            case "ro.build.version.sdk", "ro.system.build.version.sdk" -> String.valueOf(p.sdkInt);
-            case "ro.build.version.security_patch" -> p.securityPatch;
-            case "ro.build.tags" -> p.buildTags;
-            case "ro.build.type" -> p.buildType;
-            case "ro.build.user" -> p.buildUser;
-            case "ro.build.host" -> p.buildHost;
-            case "ro.product.cpu.abi", "ro.product.cpu.abilist" -> p.hostAbi;
-            case "ro.sf.lcd_density" -> String.valueOf(p.densityDpi);
-            case "ro.debuggable" -> "0";
-            case "ro.secure" -> "1";
-            case "ro.boot.verifiedbootstate" -> "green";
-            case "ro.boot.flash.locked" -> "1";
-            case "ro.boot.vbmeta.device_state" -> "locked";
-            case "sys.usb.state", "sys.usb.config" -> "none";
-            case "init.svc.adbd" -> "stopped";
-            case "gsm.sim.operator.numeric", "gsm.operator.numeric" -> p.simOperator;
-            case "gsm.sim.operator.alpha", "gsm.operator.alpha" -> p.networkOperatorName;
-            case "gsm.sim.operator.iso-country", "gsm.operator.iso-country" -> p.simCountryIso;
-            case "ro.mediatek.platform" -> (p.board != null && p.board.toLowerCase().startsWith("mt")) ? p.board : "";
-            case "ro.arch" -> (p.board != null && p.board.toLowerCase().startsWith("exynos")) ? p.board : "";
-            case "ro.chipname", "ro.hardware.chipname" -> p.board != null ? p.board : "";
-            default -> "";
-        };
+        return AndroidSystemPropertyResolver.resolve(this.profile, key, "");
     }
 
     public static byte[] buildProcMeminfo(DeviceProfileConfig p) {
@@ -261,32 +369,41 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
 
     public static byte[] buildProcStatForProfile(DeviceProfileConfig p) {
         int pid = p.effectivePid();
+        int ppid = p.effectiveZygotePpid();
+        int threads = p.effectiveThreadCount();
         long startTicks = 9_000L + (pid % 8_000);
+        long utime = 640L + (pid % 1_900);
+        long stime = 180L + (ppid % 520);
         long vSize = p.effectiveRamTotalKb() * 1400L;
-        String line = pid + " (" + p.packageName + ") S 942 942 0 0 -1 1077936448 48210 0 120 0 1420 380 0 0 20 0 42 0 "
-                + startTicks + " " + vSize + " 54120 18446744073709551615 1 1 0 0 0 0 4612 0 1073775864 0 0 0 17 3 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+        String line = pid + " (" + p.packageName + ") S " + ppid + " " + ppid
+                + " 0 0 -1 1077936448 48210 0 120 0 " + utime + " " + stime + " 0 0 20 0 "
+                + threads + " 0 " + startTicks + " " + vSize
+                + " 54120 18446744073709551615 1 1 0 0 0 0 4612 0 1073775864 0 0 0 17 3 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
         return line.getBytes(StandardCharsets.UTF_8);
     }
 
     public static byte[] buildProcCpuInfo(DeviceProfileConfig p) {
-        String hw = p.cpuHardware == null ? "" : p.cpuHardware.toLowerCase();
-        String board = p.board == null ? "" : p.board.toLowerCase();
+        String hw = p.cpuHardware == null ? "" : p.cpuHardware.toLowerCase(Locale.ROOT);
+        String board = p.board == null ? "" : p.board.toLowerCase(Locale.ROOT);
         boolean isQcom = hw.contains("qualcomm") || hw.contains("sm") || board.contains("pineapple") || board.contains("marble") || board.contains("kalama");
         boolean isMtk = board.startsWith("mt") || hw.contains("mediatek") || hw.contains("mt");
+        boolean isExynos = board.startsWith("s5e") || board.contains("exynos") || hw.contains("exynos");
         String bogomips = isMtk ? "26.00" : (isQcom ? "38.40" : "49.15");
-        String implementer = isQcom && (hw.contains("sm8650") || hw.contains("sm7475") || hw.contains("pineapple") || hw.contains("marble")) ? "0x41" : (isMtk ? "0x41" : "0x41");
+        String littleImpl = "0x41";
+        String bigImpl = isExynos ? "0x53" : (isQcom ? "0x51" : "0x41");
         String littlePart = isMtk ? "0xd05" : (hw.contains("sm8650") ? "0xd80" : "0xd46");
-        String midPart = hw.contains("sm8650") ? "0xd81" : (hw.contains("sm7475") ? "0xd47" : "0xd47");
+        String midPart = hw.contains("sm8650") ? "0xd81" : "0xd47";
         String bigPart = hw.contains("sm8650") ? "0xd82" : (hw.contains("sm7475") ? "0xd44" : "0xd48");
         StringBuilder sb = new StringBuilder();
         sb.append("Processor\t: AArch64 Processor rev 1 (").append(p.cpuArch).append(")\n");
         int cores = Math.max(4, p.cpuCores);
         for (int i = 0; i < cores; i++) {
             String part = i < 4 ? littlePart : (i < cores - 1 ? midPart : bigPart);
+            String impl = i < 4 ? littleImpl : bigImpl;
             sb.append("processor\t: ").append(i).append("\n");
             sb.append("BogoMIPS\t: ").append(bogomips).append("\n");
             sb.append("Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp\n");
-            sb.append("CPU implementer\t: ").append(implementer).append("\n");
+            sb.append("CPU implementer\t: ").append(impl).append("\n");
             sb.append("CPU architecture: 8\n");
             sb.append("CPU variant\t: 0x2\n");
             sb.append("CPU part\t: ").append(part).append("\n");
@@ -297,46 +414,135 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
     }
 
     public static byte[] buildProcSelfMaps(DeviceProfileConfig p) {
-        return buildProcSelfMaps(p, 0x122c0000L, 0x204000L);
+        return buildProcSelfMaps(null, p, 0x122c0000L, 0x204000L, null);
     }
 
     public static byte[] buildProcSelfMaps(DeviceProfileConfig p, long moduleBase, long moduleSize) {
-        String pkg = p.packageName;
+        return buildProcSelfMaps(null, p, moduleBase, moduleSize, null);
+    }
+
+    public static byte[] buildProcSelfMaps(
+            Emulator<?> emulator,
+            DeviceProfileConfig p,
+            long moduleBase,
+            long moduleSize,
+            NpthDlVirtualModule npth
+    ) {
         String apkDir = p.androidApkDir();
         long inoMs = p.effectiveInode("libmetasec_ov.so", 310_000L);
-        long inoEnc = p.effectiveInode("libEncryptor.so", 310_000L);
         long inoCxx = p.effectiveInode("libc++_shared.so", 310_000L);
-        long inoArt = p.effectiveInode("boot.art", 90_000L);
+        if (emulator != null && emulator.getMemory() != null) {
+            Memory mem = emulator.getMemory();
+            StringBuilder sb = new StringBuilder();
+            long stackTop = mem.getStackBase();
+            long stackBottom = Math.max(0L, stackTop - mem.getStackSize());
+            long linkerBase = npth != null ? npth.getLinkerBase() : 0L;
+            long linkerEnd = linkerBase > 0L ? linkerBase + npth.getLinkerSize() : 0L;
+            for (MemoryMap mm : mem.getMemoryMap()) {
+                long s = mm.base;
+                long e = mm.base + mm.size;
+                if (linkerBase > 0L
+                        && s == linkerBase
+                        && e == linkerEnd
+                        && linkerEnd - linkerBase > NpthDlVirtualModule.ELF_RX_SIZE) {
+                    long mid = linkerBase + NpthDlVirtualModule.ELF_RX_SIZE;
+                    sb.append(String.format(
+                            Locale.ROOT,
+                            "%x-%x r-xp 00000000 07:38 %d                             /system/bin/linker64\n",
+                            s,
+                            mid,
+                            p.effectiveInode("linker64", 110L)));
+                    sb.append(String.format(
+                            Locale.ROOT,
+                            "%x-%x rw-p 00000000 00:00 0                                  [anon:.bss]\n",
+                            mid,
+                            e));
+                    continue;
+                }
+                String perms = protString(mm.prot);
+                String label = resolveRegionLabel(mem, p, apkDir, inoMs, inoCxx, linkerBase, linkerEnd, stackBottom, stackTop, s, e);
+                sb.append(String.format(Locale.ROOT, "%x-%x %s\n", s, e, label.isEmpty() ? (perms + " 00000000 00:00 0") : (perms + " " + label)));
+            }
+            if (stackBottom > 0L && stackTop > stackBottom) {
+                boolean stackIncluded = false;
+                for (MemoryMap mm : mem.getMemoryMap()) {
+                    if (mm.base <= stackBottom && (mm.base + mm.size) >= stackTop) {
+                        stackIncluded = true;
+                        break;
+                    }
+                }
+                if (!stackIncluded) {
+                    sb.append(String.format(Locale.ROOT, "%x-%x rw-p 00000000 00:00 0                              [stack]\n", stackBottom, stackTop));
+                }
+            }
+            return sb.toString().getBytes(StandardCharsets.UTF_8);
+        }
         long base = moduleBase > 0L ? moduleBase : 0x122c0000L;
         long size = moduleSize > 0x1dc000L ? moduleSize : 0x204000L;
         long rxEnd = base + 0x1d8000L;
         long rwStart = base + 0x1dc000L;
         long rwEnd = (base + size + 0xfffL) & ~0xfffL;
-        String maps = String.format("%x-%x r-xp 00000000 fe:22 %d                             %s/lib/arm64/libmetasec_ov.so\n", base, rxEnd, inoMs, apkDir)
-                + String.format("%x-%x rw-p 001d8000 fe:22 %d                             %s/lib/arm64/libmetasec_ov.so\n", rwStart, rwEnd, inoMs, apkDir)
-                + "12c00000-13000000 rw-p 00000000 00:00 0                                  [anon:dalvik-main space (region space)]\n"
-                + String.format("6f800000-6fa80000 rw-p 00000000 fe:09 %d                             /data/dalvik-cache/arm64/system@framework@boot.art\n", inoArt)
-                + "7540400000-7540411000 r-xp 00000000 fe:22 " + inoEnc + "                         " + apkDir + "/lib/arm64/libEncryptor.so\n"
-                + "7540421000-7540423000 rw-p 00011000 fe:22 " + inoEnc + "                         " + apkDir + "/lib/arm64/libEncryptor.so\n"
-                + "7540600000-75406e1000 r-xp 00000000 fe:22 " + inoCxx + "                         " + apkDir + "/lib/arm64/libc++_shared.so\n"
-                + "76e0000000-76e00c8000 r-xp 00000000 07:38 89                             /apex/com.android.runtime/lib64/bionic/libc.so\n"
-                + "76e0100000-76e0134000 r-xp 00000000 07:38 92                             /apex/com.android.runtime/lib64/bionic/libm.so\n"
-                + "76e0180000-76e0188000 r-xp 00000000 07:38 95                             /apex/com.android.runtime/lib64/bionic/libdl.so\n"
-                + "76e0200000-76e0340000 r-xp 00000000 07:38 104                            /apex/com.android.art/lib64/libart.so\n"
-                + "76f0000000-76f0038000 r-xp 00000000 07:38 112                            /system/bin/linker64\n"
-                + "7ff0000000-7ff0800000 rw-p 00000000 00:00 0                              [stack]\n";
+        String maps = String.format(Locale.ROOT, "%x-%x r-xp 00000000 fe:22 %d                             %s/lib/arm64/libmetasec_ov.so\n", base, rxEnd, inoMs, apkDir)
+                + String.format(Locale.ROOT, "%x-%x rw-p 001d8000 fe:22 %d                             %s/lib/arm64/libmetasec_ov.so\n", rwStart, rwEnd, inoMs, apkDir)
+                + "e4b00000-e5000000 rw-p 00000000 00:00 0                                  [stack]\n";
         return maps.getBytes(StandardCharsets.UTF_8);
     }
 
-    /** Build 64-bit little-endian ELF auxiliary vector (/proc/self/auxv) matching /proc/cpuinfo AT_HWCAP (0x119fff). */
+    private static String protString(int prot) {
+        char r = (prot & UnicornConst.UC_PROT_READ) != 0 ? 'r' : '-';
+        char w = (prot & UnicornConst.UC_PROT_WRITE) != 0 ? 'w' : '-';
+        char x = (prot & UnicornConst.UC_PROT_EXEC) != 0 ? 'x' : '-';
+        return "" + r + w + x + "p";
+    }
+
+    private static String resolveRegionLabel(
+            Memory mem,
+            DeviceProfileConfig p,
+            String apkDir,
+            long inoMs,
+            long inoCxx,
+            long linkerBase,
+            long linkerEnd,
+            long stackBottom,
+            long stackTop,
+            long segStart,
+            long segEnd
+    ) {
+        if (linkerBase > 0L && segStart >= linkerBase && segEnd <= linkerEnd) {
+            long off = segStart - linkerBase;
+            return String.format(Locale.ROOT, "%08x 07:38 %d                             /system/bin/linker64", off, p.effectiveInode("linker64", 110L));
+        }
+        if (stackBottom > 0L && segStart >= stackBottom && segEnd <= stackTop) {
+            return "00000000 00:00 0                                  [stack]";
+        }
+        for (Module m : mem.getLoadedModules()) {
+            long mEnd = m.base + m.size;
+            if (segStart >= m.base && segEnd <= mEnd) {
+                long off = segStart - m.base;
+                String name = m.name == null ? "" : m.name;
+                if (name.contains("libmetasec_ov")) {
+                    return String.format(Locale.ROOT, "%08x fe:22 %d                             %s/lib/arm64/libmetasec_ov.so", off, inoMs, apkDir);
+                }
+                if (name.contains("libc++_shared")) {
+                    return String.format(Locale.ROOT, "%08x fe:22 %d                             %s/lib/arm64/libc++_shared.so", off, inoCxx, apkDir);
+                }
+                if (name.contains("libEncryptor")) {
+                    return String.format(Locale.ROOT, "%08x fe:22 %d                             %s/lib/arm64/libEncryptor.so", off, p.effectiveInode("libEncryptor.so", 310_000L), apkDir);
+                }
+                return String.format(Locale.ROOT, "%08x 07:38 %d                             /apex/com.android.runtime/lib64/bionic/%s", off, p.effectiveInode(name, 80L), name);
+            }
+        }
+        return "";
+    }
+
     public static byte[] buildProcSelfAuxv() {
         ByteBuffer buf = ByteBuffer.allocate(8 * 16).order(ByteOrder.LITTLE_ENDIAN);
-        buf.putLong(6L).putLong(4096L);       // AT_PAGESZ = 4096
-        buf.putLong(16L).putLong(0x119fffL);  // AT_HWCAP = fp|asimd|evtstrm|aes|pmull|sha1|sha2|crc32|atomics|fphp|asimdhp
-        buf.putLong(26L).putLong(0x18fL);     // AT_HWCAP2 = dcpop|asimdrdm|lrcpc|asimddp
-        buf.putLong(17L).putLong(100L);       // AT_CLKTCK = 100
-        buf.putLong(23L).putLong(0L);         // AT_SECURE = 0
-        buf.putLong(0L).putLong(0L);          // AT_NULL
+        buf.putLong(6L).putLong(4096L);
+        buf.putLong(16L).putLong(0x119fffL);
+        buf.putLong(26L).putLong(0x18fL);
+        buf.putLong(17L).putLong(100L);
+        buf.putLong(23L).putLong(0L);
+        buf.putLong(0L).putLong(0L);
         return buf.array();
     }
 
@@ -349,10 +555,21 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
         return mounts.getBytes(StandardCharsets.UTF_8);
     }
 
-    public static byte[] buildProcNetUnix() {
+    public static byte[] buildProcMounts() {
+        String mounts = "/dev/block/dm-0 / erofs ro,seclabel,relatime 0 0\n"
+                + "/dev/block/dm-1 /system_ext erofs ro,seclabel,relatime 0 0\n"
+                + "/dev/block/dm-2 /product erofs ro,seclabel,relatime 0 0\n"
+                + "/dev/block/dm-3 /vendor erofs ro,seclabel,relatime 0 0\n"
+                + "/dev/block/by-name/userdata /data f2fs rw,seclabel,nosuid,nodev,noatime 0 0\n";
+        return mounts.getBytes(StandardCharsets.UTF_8);
+    }
+
+    public static byte[] buildProcNetUnix(DeviceProfileConfig p) {
+        long ino1 = p.effectiveInode("logdw", 12_000L);
+        long ino2 = p.effectiveInode("zygote", 12_000L);
         String netUnix = "Num       RefCount Protocol Flags    Type St Inode Path\n"
-                + "0000000000000000: 00000002 00000000 00010000 0001 01 18421 /dev/socket/logdw\n"
-                + "0000000000000000: 00000002 00000000 00010000 0001 01 19204 /dev/socket/zygote\n";
+                + "0000000000000000: 00000002 00000000 00010000 0001 01 " + ino1 + " /dev/socket/logdw\n"
+                + "0000000000000000: 00000002 00000000 00010000 0001 01 " + ino2 + " /dev/socket/zygote\n";
         return netUnix.getBytes(StandardCharsets.UTF_8);
     }
 
@@ -363,16 +580,21 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
 
     public static byte[] buildProcStat(DeviceProfileConfig p) {
         int cores = Math.max(4, p.cpuCores);
-        long btime = Math.max(1_700_000_000L, (System.currentTimeMillis() / 1000L) - 86_400L);
+        long wallMs = p.requestTimestampMs > 0L
+                ? (p.requestTimestampMs < 10_000_000_000L ? p.requestTimestampMs * 1000L : p.requestTimestampMs)
+                : System.currentTimeMillis();
+        long uptimeSec = Math.max(1L, p.effectiveBootUptimeMs() / 1000L);
+        long btime = Math.max(1_700_000_000L, (wallMs / 1000L) - uptimeSec);
+        int pid = p.effectivePid();
         StringBuilder sb = new StringBuilder();
-        sb.append("cpu  142810 18420 92410 1842910 3120 0 4210 0 0 0\n");
+        sb.append("cpu  ").append(120_000 + (pid % 40_000)).append(" 18420 92410 1842910 3120 0 4210 0 0 0\n");
         for (int i = 0; i < cores; i++) {
-            sb.append("cpu").append(i).append(" 18210 2310 11420 230410 390 0 520 0 0 0\n");
+            sb.append("cpu").append(i).append(' ').append(16_000 + (pid % 5_000) + i * 137).append(" 2310 11420 230410 390 0 520 0 0 0\n");
         }
         sb.append("intr 8421024 0 0 0\n");
-        sb.append("ctxt 19482104\n");
+        sb.append("ctxt ").append(18_482_104 + (pid * 31)).append("\n");
         sb.append("btime ").append(btime).append("\n");
-        sb.append("processes 24810\n");
+        sb.append("processes ").append(20_810 + (pid % 7_000)).append("\n");
         sb.append("procs_running 2\n");
         sb.append("procs_blocked 0\n");
         return sb.toString().getBytes(StandardCharsets.UTF_8);
@@ -413,19 +635,21 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
 
     public static byte[] buildProcSelfStatus(DeviceProfileConfig p) {
         int pid = p.effectivePid();
+        int ppid = p.effectiveZygotePpid();
         int uid = p.effectiveUid();
+        int threads = p.effectiveThreadCount();
         String status = "Name:\t" + p.packageName + "\n"
                 + "Umask:\t0077\n"
                 + "State:\tR (running)\n"
                 + "Tgid:\t" + pid + "\n"
                 + "Ngid:\t0\n"
                 + "Pid:\t" + pid + "\n"
-                + "PPid:\t942\n"
+                + "PPid:\t" + ppid + "\n"
                 + "TracerPid:\t0\n"
                 + "Uid:\t" + uid + "\t" + uid + "\t" + uid + "\t" + uid + "\n"
                 + "Gid:\t" + uid + "\t" + uid + "\t" + uid + "\t" + uid + "\n"
                 + "FDSize:\t512\n"
-                + "Threads:\t42\n"
+                + "Threads:\t" + threads + "\n"
                 + "Seccomp:\t2\n";
         return status.getBytes(StandardCharsets.UTF_8);
     }
@@ -487,5 +711,28 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                 return FileResult.failed(5);
             }
         };
+    }
+
+    private static final class LiveRandomFileIO extends ByteArrayFileIO {
+        private LiveRandomFileIO(int oflags, String path) {
+            super(oflags, path, nextRandomBytes(64));
+        }
+
+        private static byte[] nextRandomBytes(int len) {
+            byte[] b = new byte[Math.max(1, len)];
+            SECURE_RANDOM.nextBytes(b);
+            return b;
+        }
+
+        @Override
+        public int read(Backend backend, Pointer buffer, int count) {
+            int n = Math.min(Math.max(0, count), 4096);
+            if (n > 0) {
+                byte[] b = new byte[n];
+                SECURE_RANDOM.nextBytes(b);
+                buffer.write(0, b, 0, n);
+            }
+            return n;
+        }
     }
 }

@@ -3,16 +3,14 @@ package com.ide.tiktok.metasec.jni;
 import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.ide.tiktok.metasec.DeviceProfileConfig;
 import java.nio.file.Path;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
-/**
- * Shared dynamic context passed to all Modular JNI Mock Templates.
- * Guarantees stateless per-request DeviceProfileConfig rotation and monotonic SystemClock advancement.
- */
 public final class JniMockContext {
-    private static final long PROCESS_START_WALL_MS = System.currentTimeMillis();
+    private static final long PROCESS_START_WALL_MS = Long.getLong("metasec.processStartWallMs", System.currentTimeMillis());
     private static final long PROCESS_START_NANO = System.nanoTime();
 
     public record HttpRelayResponse(int statusCode, byte[] body) {}
@@ -28,6 +26,9 @@ public final class JniMockContext {
     private final Map<String, String> prefStore;
     private final AtomicLong sessionHandle;
     private final AtomicLong threadTimeCalls = new AtomicLong(0L);
+    private final AtomicLong maxBootMs = new AtomicLong(0L);
+    private final AtomicLong minElapsedNanos = new AtomicLong(0L);
+    private final Map<Object, Long> artMethodPtrs = Collections.synchronizedMap(new IdentityHashMap<>());
     private final HttpRelayCallback httpRelayCallback;
 
     public JniMockContext(
@@ -76,8 +77,32 @@ public final class JniMockContext {
         return this.sessionHandle;
     }
 
+    public static long processStartWallMs() {
+        return PROCESS_START_WALL_MS;
+    }
+
     public HttpRelayCallback httpRelayCallback() {
         return this.httpRelayCallback;
+    }
+
+    public void recordArtMethodPtr(Object dvmMethod, long artPtr) {
+        if (dvmMethod != null && artPtr != 0L) {
+            this.artMethodPtrs.put(dvmMethod, artPtr);
+        }
+    }
+
+    public long lookupArtMethodPtr(Object dvmMethod) {
+        if (dvmMethod == null) {
+            return 0L;
+        }
+        Long ptr = this.artMethodPtrs.get(dvmMethod);
+        return ptr != null ? ptr : 0L;
+    }
+
+    public static long rawMonotonicElapsedNanos(DeviceProfileConfig p) {
+        long bootMs = p != null ? p.effectiveBootUptimeMs() : 1_845_200L;
+        long deltaNs = Math.max(0L, System.nanoTime() - PROCESS_START_NANO);
+        return (bootMs * 1_000_000L) + deltaNs;
     }
 
     public long currentTimeMillis() {
@@ -98,17 +123,16 @@ public final class JniMockContext {
     }
 
     public long elapsedRealtimeMillis() {
-        DeviceProfileConfig p = this.profile();
-        long bootMs = p != null ? p.effectiveBootUptimeMs() : 1_845_200L;
-        long deltaMs = Math.max(0L, System.currentTimeMillis() - PROCESS_START_WALL_MS);
-        return bootMs + deltaMs;
+        return elapsedRealtimeNanos() / 1_000_000L;
     }
 
     public long elapsedRealtimeNanos() {
         DeviceProfileConfig p = this.profile();
-        long bootMs = p != null ? p.effectiveBootUptimeMs() : 1_845_200L;
+        long profBootMs = p != null ? p.effectiveBootUptimeMs() : 1_845_200L;
+        long bootMs = this.maxBootMs.accumulateAndGet(profBootMs, Math::max);
         long deltaNs = Math.max(0L, System.nanoTime() - PROCESS_START_NANO);
-        return (bootMs * 1_000_000L) + deltaNs;
+        long raw = (bootMs * 1_000_000L) + deltaNs;
+        return this.minElapsedNanos.accumulateAndGet(raw, (prev, next) -> Math.max(prev + 1L, next));
     }
 
     public long processStartElapsedRealtimeMillis() {

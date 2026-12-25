@@ -83,6 +83,10 @@ def resolve_unidbg_ttencrypt_url(endpoint: str | None = None) -> str:
 # 1. ANDROID AOSP `java.util.zip.GZIPOutputStream` PARITY COMPRESSOR
 # ============================================================================
 
+def gzip_os_byte_for_sdk_int(os_api: int | None) -> int:
+    return 0xFF if (os_api is not None and int(os_api) >= 35) else 0x00
+
+
 def aosp_gzip_compress(data: bytes, level: int = 6, *, os_byte: int = 0x00) -> bytes:
     compressor = zlib.compressobj(
         level=level,
@@ -188,9 +192,9 @@ def expected_native_ttencrypt_length(raw_or_gz_len: int, *, is_already_gzipped: 
 # 2. TTENCRYPT NATIVE (UNIDBG `libEncryptor.so`) & PYTHON FALLBACK
 # ============================================================================
 
-def tt_encrypt(data: bytes, compress: bool = True, key: bytes | None = None) -> bytes:
+def tt_encrypt(data: bytes, compress: bool = True, key: bytes | None = None, *, os_api: int | None = None) -> bytes:
     """Pure-Python reference framing ('tc\\x05\\x00' + SHA-512 + AES-128-CBC) with AOSP GZIP header."""
-    payload = aosp_gzip_compress(data) if compress else data
+    payload = aosp_gzip_compress(data, os_byte=gzip_os_byte_for_sdk_int(os_api)) if compress else data
     seed = key if key is not None else os.urandom(16)
     digest = hashlib.sha512(seed).digest()
     aes_key, aes_iv = digest[:16], digest[16:32]
@@ -220,18 +224,23 @@ def unidbg_tt_encrypt(
     compress: bool = True,
     endpoint: str = DEFAULT_UNIDBG_TTENCRYPT_URL,
     timeout: float = 5.0,
+    *,
+    os_api: int | None = None,
 ) -> bytes:
     """Encrypt payload via native `libEncryptor.so` running in Cloud or local Unidbg (`tc\\x05\\x10\\x00\\x00`)."""
     from .remote_mobile_signer import REMOTE_MOBILE_SIGNER, is_cloud_mobile_signing_enabled
 
+    os_byte = gzip_os_byte_for_sdk_int(os_api)
     if is_cloud_mobile_signing_enabled():
-        inner = aosp_gzip_compress(data) if compress else data
-        return REMOTE_MOBILE_SIGNER.ttencrypt(inner, gzip=False, mode="native", timeout=timeout)
-    inner = aosp_gzip_compress(data) if compress else data
-    payload = {
+        inner = aosp_gzip_compress(data, os_byte=os_byte) if compress else data
+        return REMOTE_MOBILE_SIGNER.ttencrypt(inner, gzip=False, mode="native", os_api=os_api, timeout=timeout)
+    inner = aosp_gzip_compress(data, os_byte=os_byte) if compress else data
+    payload: dict[str, Any] = {
         "data_b64": base64.b64encode(inner).decode("ascii"),
         "gzip": False,
     }
+    if os_api is not None:
+        payload["sdk_int"] = int(os_api)
     try:
         from .signer import UNIDBG_KEEPALIVE_POOL, resolve_unidbg_endpoints
     except Exception as exc:
@@ -262,15 +271,15 @@ class UnidbgEncryptor:
         self.endpoint = endpoint
         self.fallback_python = fallback_python
 
-    def encrypt(self, data: bytes, compress: bool = True) -> bytes:
+    def encrypt(self, data: bytes, compress: bool = True, *, os_api: int | None = None) -> bytes:
         from .signer import is_strict_signing
 
         try:
-            return unidbg_tt_encrypt(data, compress=compress, endpoint=self.endpoint)
+            return unidbg_tt_encrypt(data, compress=compress, endpoint=self.endpoint, os_api=os_api)
         except Exception:
             if is_strict_signing(self.fallback_python):
                 raise
-            return tt_encrypt(data, compress=compress)
+            return tt_encrypt(data, compress=compress, os_api=os_api)
 
 
 def maybe_encrypt_body(
@@ -279,6 +288,8 @@ def maybe_encrypt_body(
     use_unidbg: bool = False,
     ttencrypt_url: str | None = None,
     fallback_python: bool = True,
+    *,
+    os_api: int | None = None,
 ) -> tuple[bytes, bool]:
     """Mirror `TypedByteArray.interceptRequestBody()`: only encrypt if `0 < len <= 102400`."""
     if not encrypt or not data or len(data) > MAX_TTENCRYPT_BODY_BYTES:
@@ -286,18 +297,19 @@ def maybe_encrypt_body(
     from .remote_mobile_signer import REMOTE_MOBILE_SIGNER, is_cloud_mobile_signing_enabled
     from .signer import is_strict_signing
 
+    os_byte = gzip_os_byte_for_sdk_int(os_api)
     if is_cloud_mobile_signing_enabled():
-        inner = aosp_gzip_compress(data)
-        return REMOTE_MOBILE_SIGNER.ttencrypt(inner, gzip=False, mode="native"), True
+        inner = aosp_gzip_compress(data, os_byte=os_byte)
+        return REMOTE_MOBILE_SIGNER.ttencrypt(inner, gzip=False, mode="native", os_api=os_api), True
     strict = is_strict_signing(fallback_python)
     if use_unidbg or strict:
         eff_url = resolve_unidbg_ttencrypt_url(ttencrypt_url)
         try:
-            return unidbg_tt_encrypt(data, compress=True, endpoint=eff_url), True
+            return unidbg_tt_encrypt(data, compress=True, endpoint=eff_url, os_api=os_api), True
         except Exception:
             if strict:
                 raise
-    return tt_encrypt(data), True
+    return tt_encrypt(data, os_api=os_api), True
 
 
 def compute_x_ss_stub(body: bytes) -> str:
@@ -506,6 +518,7 @@ def encode_dd6_tt_info_url(
     fallback_python: bool = True,
     android_b64_wrap: bool = True,
     os_byte: int = 0x00,
+    os_api: int | None = None,
 ) -> str:
     parsed = urllib.parse.urlparse(url)
     if not parsed.query:
@@ -516,21 +529,23 @@ def encode_dd6_tt_info_url(
     for k in DD6_RETAINED_QUERY_KEYS:
         if k in qmap and qmap[k]:
             retained.append((k, qmap[k]))
+    eff_os_byte = gzip_os_byte_for_sdk_int(os_api) if (os_api is not None and os_byte == 0x00) else os_byte
     raw_query_bytes = parsed.query.encode("utf-8")
-    packed = aosp_gzip_compress(raw_query_bytes, os_byte=os_byte) if use_gzip else raw_query_bytes
+    packed = aosp_gzip_compress(raw_query_bytes, os_byte=eff_os_byte) if use_gzip else raw_query_bytes
     if encrypt:
         from .remote_mobile_signer import REMOTE_MOBILE_SIGNER, is_cloud_mobile_signing_enabled
         from .signer import is_strict_signing
 
         strict = is_strict_signing(fallback_python)
         if is_cloud_mobile_signing_enabled():
-            packed = REMOTE_MOBILE_SIGNER.ttencrypt(packed, gzip=False, mode="native")
+            packed = REMOTE_MOBILE_SIGNER.ttencrypt(packed, gzip=False, mode="native", os_api=os_api)
         elif use_unidbg or strict:
             try:
                 packed = unidbg_tt_encrypt(
                     packed,
                     compress=False,
                     endpoint=resolve_unidbg_ttencrypt_url(ttencrypt_url),
+                    os_api=os_api,
                 )
             except Exception:
                 if strict:

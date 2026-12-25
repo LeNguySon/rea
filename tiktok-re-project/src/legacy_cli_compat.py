@@ -188,14 +188,16 @@ class SynthesizedLegacyProfile:
         dm = data.get("display_metrics") or {}
         ts = data.get("telephony_snapshot") or {}
         ss = data.get("sensor_snapshot") or {}
-        res_str = str(data.get("resolution") or "1080*2340")
-        w, h = (int(x) for x in res_str.split("*")[:2]) if "*" in res_str else (1080, 2340)
+        pool = get_authentic_oem_pool()
+        def_oem = next((sp for sp in pool if sp.model != "Pixel 7"), pool[0])
+        res_str = str(data.get("resolution") or f"{def_oem.width_px}*{def_oem.height_px}")
+        w, h = (int(x) for x in res_str.split("*")[:2]) if "*" in res_str else (def_oem.width_px, def_oem.height_px)
         return cls(
             profile_id=str(data.get("profile_id") or "prof-01"),
-            manufacturer=str(data.get("manufacturer") or data.get("device_brand") or "samsung"),
-            model=str(data.get("model") or data.get("device_model") or "SM-S928B"),
-            product=str(data.get("product") or data.get("device_name") or "e3qxxx"),
-            soc_board=str(data.get("soc_board") or data.get("hardware") or "SM8650"),
+            manufacturer=str(data.get("manufacturer") or data.get("device_brand") or def_oem.manufacturer),
+            model=str(data.get("model") or data.get("device_model") or def_oem.model),
+            product=str(data.get("product") or data.get("device_name") or def_oem.product),
+            soc_board=str(data.get("soc_board") or data.get("hardware") or def_oem.soc_board),
             android_id=str(data.get("android_id") or data.get("openudid") or "a1b2c3d4e5f60718"),
             imei=str(data.get("imei") or "354879102468135"),
             mac_address=str(data.get("mac_address") or "C0:BD:C8:12:34:56"),
@@ -226,7 +228,7 @@ class SynthesizedLegacyProfile:
 def synthesize_device_profile(
     profile_id: str = "prof-synth-01",
     seed: str = "master-seed-v1.1",
-    soc: str = "SM8650",
+    soc: str = "",
     *,
     target_soc: str = "",
     model_key: str = "",
@@ -298,9 +300,9 @@ class TikTokPinnedDevice:
     openudid: str
     cdid: str
     clientuuid: str = ""
-    model: str = "SM-S928B"
-    brand: str = "samsung"
-    product: str = "e3qxxx"
+    model: str = ""
+    brand: str = ""
+    product: str = ""
     build_fingerprint: str = ""
     os_version: str = "14"
     os_api: int = 34
@@ -425,7 +427,7 @@ class TikTokDeviceAccountManager:
     def pin_device_to_account(self, account_id: str, device_id: str) -> None:
         self._pinned_by_account[str(account_id)] = str(device_id)
 
-    def create_device(self, model: str = "SM-S928B", country_code: str = "us", proxy_url: str = "") -> TikTokPinnedDevice:
+    def create_device(self, model: str = "", country_code: str = "us", proxy_url: str = "") -> TikTokPinnedDevice:
         prof = generate_realistic_device(region=(country_code or "US").upper(), proxy_url=proxy_url or None)
         did = generate_dynamic_device_id(prof.openudid)
         iid = generate_dynamic_install_id(prof.openudid)
@@ -2797,10 +2799,13 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "config":
+        from .apk_spec import get_apk_version_spec
+
+        cfg_spec = get_apk_version_spec(None)
         out = {
-            "app_id": 1233,
-            "version_name": "36.5.4",
-            "version_code": "2023605040",
+            "app_id": cfg_spec.app_id,
+            "version_name": cfg_spec.app_version,
+            "version_code": str(cfg_spec.version_code),
             "sign_server_url": DEFAULT_UNIDBG_URL,
             "default_db_path": str(DEFAULT_DB_PATH),
             "resilience_enabled": True,

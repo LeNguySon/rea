@@ -1551,6 +1551,7 @@ class TikTokBrowserToMobileSessionBridge:
                 device_token=tok,
                 request_path=Endpoints.DSIGN_DEVICE_GUARD,
                 timestamp_sec=base_ts,
+                dtoken_sign=self.sdk._dtoken_sign,
             )
             dsign_req = self.sdk.prepare_api_request(
                 "POST",

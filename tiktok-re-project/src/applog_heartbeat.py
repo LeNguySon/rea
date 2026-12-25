@@ -16,6 +16,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Any, Final
 
+from .apk_spec import get_apk_version_spec
 from .hardware_dna import resolve_physical_screen_metrics
 
 if TYPE_CHECKING:
@@ -156,9 +157,9 @@ def _build_base_applog_header(
         "app_language": profile.language,
         "app_name": "musical_ly",
         "app_region": profile.region,
-        "app_version": "36.5.4",
+        "app_version": (spec := get_apk_version_spec(getattr(profile, "app_version", None))).app_version,
         "app_version_minor": "",
-        "ab_version": "36.5.4",
+        "ab_version": spec.app_version,
         "access": profile.access or "wifi",
         "carrier": profile.carrier,
         "carrier_region": carrier_reg,
@@ -177,7 +178,7 @@ def _build_base_applog_header(
         "display_name": "TikTok",
         "install_id": install_id,
         "language": profile.language,
-        "manifest_version_code": 2023605040,
+        "manifest_version_code": spec.manifest_version_code,
         "mcc_mnc": profile.mcc_mnc,
         "not_request_sender": profile.not_request_sender,
         "openudid": profile.openudid,
@@ -188,6 +189,7 @@ def _build_base_applog_header(
 
 
 def _enrich_applog_locale_and_sdk_header(header: dict[str, Any], profile: DeviceProfile) -> None:
+    spec = get_apk_version_spec(getattr(profile, "app_version", None))
     header.update(
         {
             "package": "com.zhiliaoapp.musically",
@@ -209,8 +211,8 @@ def _enrich_applog_locale_and_sdk_header(header: dict[str, Any], profile: Device
             "timezone_offset": str(profile.tz_offset),
             "tz_name": profile.tz_name,
             "tz_offset": profile.tz_offset,
-            "update_version_code": 2023605040,
-            "version_code": 2023605040,
+            "update_version_code": spec.version_code,
+            "version_code": spec.version_code,
         }
     )
 

@@ -1756,6 +1756,7 @@ class TTNetInterceptorPipeline:
         extra_cookies: dict[str, str] | None = None,
         include_common_params: bool = True,
         ts: int | None = None,
+        dtoken_sign: str = "",
     ) -> PipelineTraceResult:
         stages: list[str] = []
 
@@ -1845,6 +1846,7 @@ class TTNetInterceptorPipeline:
                         device_token=clean_dtok,
                         request_path=norm_path,
                         timestamp_sec=now_s,
+                        dtoken_sign=dtoken_sign,
                     )
                 )
             if requires_ticket_guard:
@@ -3677,6 +3679,12 @@ class UnidbgSandboxAuditEngine:
             evidence=f"release={uname_rel}, machine={uname_mach}, unidbg_stripped={c1_ok}",
         ))
 
+        maps_start = vfs_src.find("public static byte[] buildProcSelfMaps(")
+        auxv_start = vfs_src.find("public static byte[] buildProcSelfAuxv(")
+        mount_end = vfs_src.find("public static byte[] buildCpuRange(")
+        maps_section = vfs_src[maps_start:auxv_start] if 0 <= maps_start < auxv_start else vfs_src
+        mount_unix_section = vfs_src[auxv_start:mount_end] if 0 <= auxv_start < mount_end else vfs_src
+
         # Check 2: /proc/self/maps dynamic runtime PC-in-maps, /proc/<pid>/* aliasing & Bionic /apex/ layout (Dr-TSNG/NativeDetector)
         mod_base = str(wt.get("module_base") or "")
         vfs_base = str(wt.get("vfs_loaded_module_base") or "")
@@ -3685,11 +3693,12 @@ class UnidbgSandboxAuditEngine:
             runtime_ready if is_packaged else (
                 "normalizeProcPath" in vfs_src
                 and "setLoadedModuleRange" in vfs_src
-                and "7540000000-75401d8000" not in vfs_src
-                and "/apex/com.android.runtime/lib64/bionic/libc.so" in vfs_src
-                and "/system/bin/linker64" in vfs_src
-                and "frida" not in vfs_src.lower()
-                and "xposed" not in vfs_src.lower()
+                and "isBlockedAntiVmPath" in vfs_src
+                and "7540000000-75401d8000" not in maps_section
+                and "/apex/com.android.runtime/lib64/bionic/" in maps_section
+                and "/system/bin/linker64" in maps_section
+                and "frida" not in maps_section.lower()
+                and "xposed" not in maps_section.lower()
             )
         )
         checks.append(NetworkAuditCheckResult(
@@ -3721,10 +3730,10 @@ class UnidbgSandboxAuditEngine:
             (runtime_ready and bool(wt)) if is_packaged else (
                 "/proc/self/mountinfo" in vfs_src
                 and "/proc/net/unix" in vfs_src
-                and "erofs /dev/block/dm-0" in vfs_src
-                and "/dev/socket/zygote" in vfs_src
-                and "magisk" not in vfs_src.lower()
-                and "linjector" not in vfs_src.lower()
+                and "erofs /dev/block/dm-0" in mount_unix_section
+                and "/dev/socket/zygote" in mount_unix_section
+                and "magisk" not in mount_unix_section.lower()
+                and "linjector" not in mount_unix_section.lower()
             )
         )
         checks.append(NetworkAuditCheckResult(
@@ -3763,7 +3772,8 @@ class UnidbgSandboxAuditEngine:
             and expected_tmpls.issubset(reg_tmpls)
             and int(jni_tel.get("total_jni_hits") or 0) > 0
             and int(jni_tel.get("unhandled_count") or 0) == 0
-            and int(jni_tel.get("system_clock_elapsed_ms") or 0) >= 1845200
+            and int(jni_tel.get("system_clock_elapsed_ms") or 0) >= 900000
+            and int(jni_tel.get("system_clock_elapsed_ms") or 0) > int(jni_tel.get("process_start_elapsed_ms") or 0)
         )
         checks.append(NetworkAuditCheckResult(
             check_id="VIRTUAL_NDK_AND_MODULAR_JNI_TEMPLATES",

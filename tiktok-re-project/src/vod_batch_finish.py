@@ -11,6 +11,8 @@ import re
 import time
 from typing import Any, Final
 
+from .apk_spec import get_apk_version_spec
+
 MIN_DYNAMIC_SLICE_BYTES: Final[int] = 262_144
 MAX_DYNAMIC_SLICE_BYTES: Final[int] = 4_194_304
 DEFAULT_LOW_SLICE_BYTES: Final[int] = 1_048_576
@@ -205,10 +207,13 @@ def build_multi_media_data(
     bitrate = max(1, int(video_meta.get("bitrate") or 4_500_000))
     fps, duration_ms = max(1, int(round(float(video_meta.get("fps") or 30)))), max(1000, int(video_meta.get("duration_ms") or 7000))
     os_ver, encode_type = _extract_os_version(profile), _normalize_encode_type(hw_codec)
-    dev_model = str(getattr(profile, "device_model", "") or "23049PCD8G").strip()
-    dev_brand = str(getattr(profile, "device_brand", "") or "POCO").strip()
-    soc_hw = str(getattr(profile, "hardware", "") or getattr(profile, "soc_board", "") or "qcom").strip()
-    app_ver = str(getattr(profile, "app_version", "") or "36.5.4").strip()
+    dev_model = str(getattr(profile, "device_model", "") or "").strip()
+    if not dev_model:
+        raise ValueError("build_multi_media_data requires profile with device_model")
+    dev_brand = str(getattr(profile, "device_brand", "") or "").strip() or dev_model
+    soc_hw = str(getattr(profile, "hardware", "") or getattr(profile, "soc_board", "") or "").strip()
+    spec = get_apk_version_spec(getattr(profile, "app_version", None))
+    app_ver = spec.app_version
     payload: dict[str, Any] = {
         "te_os": 1, "te_ve_version": "16.5.0.0", "te_system": f"Android {os_ver}", "te_user_device": dev_model,
         "te_is_fast_import": 1, "te_import_resolution": f"{width}*{height}", "te_import_video_bit_rate": bitrate,

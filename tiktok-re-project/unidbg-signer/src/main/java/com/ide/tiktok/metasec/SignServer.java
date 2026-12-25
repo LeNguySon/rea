@@ -35,7 +35,7 @@ public final class SignServer {
     private static volatile Map<String, Object> cachedWorkerTelemetry = Map.of();
     private static volatile String cachedEncryptorBackendClass = "disabled";
 
-    private static void updateCachedHealth(MetaSecEngine engine) {
+    private static void updateCachedHealth(MetaSecWorker engine) {
         if (engine == null) {
             return;
         }
@@ -44,10 +44,26 @@ public final class SignServer {
         cachedWorkerTelemetry = new LinkedHashMap<>(engine.telemetrySnapshot());
     }
 
-    private static void markEngineHealthy(MetaSecEngine engine) {
+    private static void markEngineHealthy(MetaSecWorker engine) {
         if (engine != null && engine.isReady()) {
             updateCachedHealth(engine);
         }
+    }
+
+    private static boolean useSignWorkerSubprocess(String requestedBackend) {
+        String cfg = System.getProperty(
+                "metasec.workerProcess",
+                System.getenv().getOrDefault("METASEC_WORKER_PROCESS", "auto"))
+                .trim()
+                .toLowerCase(Locale.ROOT);
+        if ("true".equals(cfg)) {
+            return true;
+        }
+        if ("false".equals(cfg)) {
+            return false;
+        }
+        boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        return isWin && !"dynarmic".equals(requestedBackend);
     }
 
     private static boolean isMutableProfileEnabled() {
@@ -65,7 +81,7 @@ public final class SignServer {
         int port = Integer.parseInt(System.getProperty("metasec.port", args.length > 0 ? args[0] : "5099"));
         int minIdle = Integer.getInteger("metasec.pool.minIdle", 1);
         int maxActive = Integer.getInteger("metasec.pool.maxActive", 4);
-        long borrowTimeoutMs = Long.getLong("metasec.pool.borrowTimeoutMs", 4500L);
+        long borrowTimeoutMs = Long.getLong("metasec.pool.borrowTimeoutMs", 8000L);
         String metasecBackend = System.getProperty("metasec.backend",
                 System.getenv().getOrDefault("METASEC_BACKEND", "unicorn2")).trim().toLowerCase(Locale.ROOT);
         if (metasecBackend.isEmpty()) {
@@ -88,17 +104,21 @@ public final class SignServer {
                     "METASEC_INTERNAL_SECRET must be configured (set METASEC_ALLOW_INSECURE_NO_SECRET=true for local dev)");
         }
 
+        final boolean subprocessWorker = useSignWorkerSubprocess(requestedMetasecBackend);
         System.out.println("[metasec] booting UnidbgWorkerPool (metasec_backend=" + requestedMetasecBackend
                 + ", encryptor_backend=" + requestedEncryptorBackend
+                + ", worker_process=" + subprocessWorker
                 + ", minIdle=" + minIdle + ", maxActive=" + maxActive + ")...");
-        UnidbgWorkerPool<MetaSecEngine> metaSecPool = new UnidbgWorkerPool<>(
+        UnidbgWorkerPool<MetaSecWorker> metaSecPool = new UnidbgWorkerPool<>(
                 "metasec-ov",
                 minIdle,
                 maxActive,
                 borrowTimeoutMs,
                 () -> {
-                    MetaSecEngine eng;
-                    if (tryMetasecDynarmicFirst) {
+                    MetaSecWorker eng;
+                    if (subprocessWorker) {
+                        eng = new SubprocessMetaSecWorker(() -> defaultProfile, requestedMetasecBackend);
+                    } else if (tryMetasecDynarmicFirst) {
                         try {
                             eng = new MetaSecEngine(() -> defaultProfile, "dynarmic");
                         } catch (Throwable dynErr) {
@@ -111,7 +131,7 @@ public final class SignServer {
                     updateCachedHealth(eng);
                     return eng;
                 },
-                MetaSecEngine::resetAfterRequest
+                MetaSecWorker::resetAfterRequest
         );
 
         UnidbgWorkerPool<EncryptorEngine> encryptorPool = null;
@@ -183,7 +203,7 @@ public final class SignServer {
 
     private static void route(
             HttpServerExchange ex,
-            UnidbgWorkerPool<MetaSecEngine> metaSecPool,
+            UnidbgWorkerPool<MetaSecWorker> metaSecPool,
             UnidbgWorkerPool<EncryptorEngine> encPool,
             SdiHandshakeManager sdiManager
     ) throws Exception {
@@ -232,7 +252,7 @@ public final class SignServer {
 
     private static void handleHealth(
             HttpServerExchange ex,
-            UnidbgWorkerPool<MetaSecEngine> metaSecPool,
+            UnidbgWorkerPool<MetaSecWorker> metaSecPool,
             UnidbgWorkerPool<EncryptorEngine> encPool
     ) throws IOException {
         Map<String, Object> body = new LinkedHashMap<>();
@@ -342,8 +362,8 @@ public final class SignServer {
         }
     }
 
-    private static void handleSnapshotRestore(HttpServerExchange ex, UnidbgWorkerPool<MetaSecEngine> pool) throws IOException {
-        MetaSecEngine engine = null;
+    private static void handleSnapshotRestore(HttpServerExchange ex, UnidbgWorkerPool<MetaSecWorker> pool) throws IOException {
+        MetaSecWorker engine = null;
         try {
             engine = pool.borrowObject();
             Map<String, Object> res = engine.restoreCoWSnapshot();
@@ -387,7 +407,10 @@ public final class SignServer {
         String cookie = textOrDefault(req, "cookie", "");
         String parsedUrl = textOrNull(req, "url");
         if (parsedUrl == null || parsedUrl.isEmpty()) {
-            String host = textOrDefault(req, "host", "https://api16-normal-useast5.tiktokv.us");
+            String host = textOrNull(req, "host");
+            if (host == null || host.isBlank()) {
+                throw new IllegalArgumentException("sign request requires url or host");
+            }
             String path = textOrDefault(req, "path", "/");
             parsedUrl = host.contains("://") ? host : "https://" + host;
             if (!path.startsWith("/")) {
@@ -545,7 +568,7 @@ public final class SignServer {
         return new ParsedSignRequest(parsedUrl, parsedDid, parsedIid, parsedStub, reqProfile, flat.toArray(new String[0]));
     }
 
-    private static void handleSign(HttpServerExchange ex, UnidbgWorkerPool<MetaSecEngine> pool) throws IOException {
+    private static void handleSign(HttpServerExchange ex, UnidbgWorkerPool<MetaSecWorker> pool) throws IOException {
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
             writeJson(ex, 405, Map.of("ok", false, "error", "POST required"));
             return;
@@ -565,7 +588,7 @@ public final class SignServer {
             return;
         }
 
-        MetaSecEngine engine = null;
+        MetaSecWorker engine = null;
         boolean invalidate = false;
         try {
             engine = pool.borrowObject();
@@ -610,7 +633,7 @@ public final class SignServer {
         }
     }
 
-    private static void handleFrameSign(HttpServerExchange ex, UnidbgWorkerPool<MetaSecEngine> pool) throws IOException {
+    private static void handleFrameSign(HttpServerExchange ex, UnidbgWorkerPool<MetaSecWorker> pool) throws IOException {
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
             writeJson(ex, 405, Map.of("ok", false, "error", "POST required"));
             return;
@@ -649,7 +672,7 @@ public final class SignServer {
             return;
         }
 
-        MetaSecEngine engine = null;
+        MetaSecWorker engine = null;
         boolean invalidate = false;
         try {
             engine = pool.borrowObject();
@@ -715,6 +738,8 @@ public final class SignServer {
             int parsedSdk = defaultProfile.sdkInt;
             if (req.has("sdk_int")) {
                 parsedSdk = req.get("sdk_int").asInt(parsedSdk);
+            } else if (req.has("os_api")) {
+                parsedSdk = req.get("os_api").asInt(parsedSdk);
             } else if (req.has("device_profile") && req.get("device_profile").isObject()) {
                 JsonNode dp = req.get("device_profile");
                 if (dp.has("sdkInt")) {
@@ -773,7 +798,7 @@ public final class SignServer {
 
     private static void handleSignEnvelope(
             HttpServerExchange ex,
-            UnidbgWorkerPool<MetaSecEngine> metaSecPool,
+            UnidbgWorkerPool<MetaSecWorker> metaSecPool,
             UnidbgWorkerPool<EncryptorEngine> encPool
     ) throws IOException {
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
@@ -843,7 +868,7 @@ public final class SignServer {
             }
         }
 
-        MetaSecEngine engine = null;
+        MetaSecWorker engine = null;
         boolean invalidate = false;
         try {
             engine = metaSecPool.borrowObject();
@@ -942,11 +967,11 @@ public final class SignServer {
         }
     }
 
-    private static String resolveTokenViaPool(UnidbgWorkerPool<MetaSecEngine> pool, DeviceProfileConfig cfg) {
+    private static String resolveTokenViaPool(UnidbgWorkerPool<MetaSecWorker> pool, DeviceProfileConfig cfg) {
         if (pool == null || cfg == null) {
             return "";
         }
-        MetaSecEngine engine = null;
+        MetaSecWorker engine = null;
         boolean invalidate = false;
         try {
             engine = pool.borrowObject();

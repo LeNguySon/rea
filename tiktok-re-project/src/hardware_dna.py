@@ -945,6 +945,8 @@ class AndroidDumpsImporter:
                 return val
             return default
 
+        pool_oems = get_authentic_oem_pool()
+        fallback_oem = next((s for s in pool_oems if s.model != "Pixel 7"), pool_oems[0])
         brand = pick(
             "ro.product.brand_for_attestation",
             "ro.product.odm.brand",
@@ -952,7 +954,7 @@ class AndroidDumpsImporter:
             "ro.product.brand",
             "ro.product.product.brand",
             "ro.product.system.brand",
-            default="samsung",
+            default=fallback_oem.brand,
             skip_generic=True,
         )
         manufacturer = pick(
@@ -972,7 +974,7 @@ class AndroidDumpsImporter:
             "ro.product.model",
             "ro.product.product.model",
             "ro.product.system.model",
-            default="SM-S928B",
+            default=fallback_oem.model,
             skip_generic=True,
         )
         product = pick(
@@ -982,7 +984,7 @@ class AndroidDumpsImporter:
             "ro.product.name",
             "ro.product.product.name",
             "ro.product.system.name",
-            default="e3qxxx",
+            default=fallback_oem.product,
             skip_generic=True,
         )
         device = pick(
@@ -992,7 +994,7 @@ class AndroidDumpsImporter:
             "ro.product.device",
             "ro.product.product.device",
             "ro.product.system.device",
-            default="e3q",
+            default=fallback_oem.device,
             skip_generic=True,
         )
         soc_board = (
@@ -1001,7 +1003,7 @@ class AndroidDumpsImporter:
                 "ro.board.platform",
                 "ro.product.board",
                 "ro.hardware.chipname",
-                default="pineapple",
+                default=fallback_oem.soc_board,
                 skip_generic=True,
             )
         ).lower()
@@ -1156,23 +1158,25 @@ class AndroidDumpsImporter:
             except Exception:
                 pass
 
-        brand = str(obj.get("BRAND") or fp_brand or "google")
+        pool_oems = get_authentic_oem_pool()
+        default_oem = next((s for s in pool_oems if s.model != "Pixel 7"), pool_oems[0])
+        brand = str(obj.get("BRAND") or fp_brand or default_oem.brand)
         manufacturer = str(obj.get("MANUFACTURER") or brand)
-        model = str(obj.get("MODEL") or "Pixel 8")
-        product = str(obj.get("PRODUCT") or fp_prod or "shiba")
+        model = str(obj.get("MODEL") or default_oem.model)
+        product = str(obj.get("PRODUCT") or fp_prod or default_oem.product)
         device = str(obj.get("DEVICE") or fp_dev or product)
-        release = str(obj.get("RELEASE") or fp_rel or "14")
-        build_id = str(obj.get("ID") or fp_id or "UD1A.230803.041")
-        inc = str(obj.get("INCREMENTAL") or fp_inc or "10753856")
-        sec_patch = str(obj.get("SECURITY_PATCH") or "2024-05-05")
-        rel_int = int(release.split(".")[0]) if release.split(".")[0].isdigit() else 14
+        release = str(obj.get("RELEASE") or fp_rel or default_oem.os_version)
+        build_id = str(obj.get("ID") or fp_id or default_oem.build_id)
+        inc = str(obj.get("INCREMENTAL") or fp_inc or default_oem.build_incremental)
+        sec_patch = str(obj.get("SECURITY_PATCH") or default_oem.security_patch)
+        rel_int = int(release.split(".")[0]) if release.split(".")[0].isdigit() else int(default_oem.os_version.split(".")[0])
         sdk_map = {11: 30, 12: 31, 13: 33, 14: 34, 15: 35, 16: 36}
-        sdk_int = sdk_map.get(rel_int, 34)
+        sdk_int = sdk_map.get(rel_int, default_oem.os_api)
 
         inferred_board = soc_board or (
             "zuma" if device in ("shiba", "husky", "akita")
             else "gs201" if device in ("panther", "cheetah", "lynx")
-            else "pineapple"
+            else next((s.soc_board for s in pool_oems if s.device == device or s.model == model), default_oem.soc_board)
         )
         props = {
             "ro.product.brand": brand,

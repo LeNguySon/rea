@@ -8,6 +8,7 @@ import com.github.unidbg.linux.android.dvm.array.ArrayObject;
 import com.github.unidbg.linux.android.dvm.wrapper.DvmBoolean;
 import com.github.unidbg.linux.android.dvm.wrapper.DvmInteger;
 import com.github.unidbg.linux.android.dvm.wrapper.DvmLong;
+import com.ide.tiktok.metasec.AndroidSystemPropertyResolver;
 import com.ide.tiktok.metasec.DeviceProfileConfig;
 import java.util.Date;
 import java.util.List;
@@ -119,10 +120,19 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
         });
 
         r.onObjectMethod(NAME, "java/lang/Thread->getStackTrace()[Ljava/lang/StackTraceElement;", (vm, obj, s, a) -> {
+            DeviceProfileConfig p = ctx.profile();
             DvmClass ste = vm.resolveClass("java/lang/StackTraceElement", new DvmClass[0]);
+            if ((p.effectivePid() & 1) != 0) {
+                return JniDispatchResult.handled(new ArrayObject(new DvmObject<?>[]{
+                        ste.newObject("dalvik.system.VMStack#getThreadStackTrace"),
+                        ste.newObject("java.lang.Thread#getStackTrace"),
+                        ste.newObject("ms.bd.o.k#b"),
+                        ste.newObject("ms.bd.o.k#a")
+                }));
+            }
             return JniDispatchResult.handled(new ArrayObject(new DvmObject<?>[]{
-                    ste.newObject(ctx.profile().packageName + ".MainActivity#onCreate"),
-                    ste.newObject("com.bytedance.mobsec.metasec.ov.MS#a"),
+                    ste.newObject("dalvik.system.VMStack#getThreadStackTrace"),
+                    ste.newObject("java.lang.Thread#getStackTrace"),
                     ste.newObject("ms.bd.o.k#a")
             }));
         });
@@ -155,40 +165,14 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
         r.onStaticObjectMethod(NAME, "android/os/SystemProperties->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", (vm, c, s, a) -> {
             String key = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
             String defVal = a != null && a.getObjectArg(1) instanceof StringObject so ? so.getValue() : "";
-            String resolved = resolveSysProp(ctx.profile(), key, defVal);
-            return JniDispatchResult.handled(new StringObject((VM) vm, resolved));
+            String resolved = AndroidSystemPropertyResolver.resolve(ctx.profile(), key, defVal);
+            return JniDispatchResult.handled(new StringObject((VM) vm, resolved == null ? defVal : resolved));
         });
         r.onStaticObjectMethod(NAME, "android/os/SystemProperties->get(Ljava/lang/String;)Ljava/lang/String;", (vm, c, s, a) -> {
             String key = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
-            return JniDispatchResult.handled(new StringObject((VM) vm, resolveSysProp(ctx.profile(), key, "")));
+            String resolved = AndroidSystemPropertyResolver.resolve(ctx.profile(), key, "");
+            return JniDispatchResult.handled(new StringObject((VM) vm, resolved == null ? "" : resolved));
         });
-    }
-
-    private static String resolveSysProp(DeviceProfileConfig p, String key, String fallback) {
-        if (key == null) {
-            return fallback;
-        }
-        return switch (key) {
-            case "ro.product.brand", "ro.product.system.brand", "ro.product.vendor.brand" -> p.brand;
-            case "ro.product.manufacturer", "ro.product.system.manufacturer" -> p.manufacturer;
-            case "ro.product.model", "ro.product.system.model", "ro.product.vendor.model" -> p.model;
-            case "ro.product.device", "ro.product.system.device", "ro.build.product" -> p.device;
-            case "ro.product.name", "ro.product.system.name" -> p.product;
-            case "ro.hardware", "ro.boot.hardware" -> p.hardware;
-            case "ro.board.platform", "ro.product.board" -> p.board;
-            case "ro.build.fingerprint", "ro.system.build.fingerprint", "ro.vendor.build.fingerprint" -> p.fingerprint;
-            case "ro.build.id" -> p.buildId;
-            case "ro.build.date.utc" -> p.effectiveBuildDateUtc();
-            case "ro.build.version.incremental", "ro.system.build.version.incremental" -> p.effectiveIncremental();
-            case "ro.build.version.release" -> p.osRelease;
-            case "ro.build.version.sdk" -> String.valueOf(p.sdkInt);
-            case "ro.build.version.security_patch" -> p.securityPatch;
-            case "ro.debuggable" -> "0";
-            case "ro.secure" -> "1";
-            case "ro.boot.verifiedbootstate" -> "green";
-            case "ro.boot.flash.locked" -> "1";
-            default -> fallback;
-        };
     }
 
     private static void registerReflectionAndCollections(ModularJniRouter r, JniMockContext ctx) {
@@ -222,8 +206,10 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
             });
         }
 
-        r.onLongField(NAME, "java/lang/reflect/Executable->artMethod:J", (vm, o, s) -> JniDispatchResult.handled(0L));
-        r.onLongField(NAME, "java/lang/reflect/Method->artMethod:J", (vm, o, s) -> JniDispatchResult.handled(0L));
+        r.onLongField(NAME, "java/lang/reflect/Executable->artMethod:J",
+                (vm, o, s) -> JniDispatchResult.handled(syntheticArtMethodPtr(ctx, o)));
+        r.onLongField(NAME, "java/lang/reflect/Method->artMethod:J",
+                (vm, o, s) -> JniDispatchResult.handled(syntheticArtMethodPtr(ctx, o)));
         r.onStaticObjectMethod(NAME, "java/lang/Class->forName(Ljava/lang/String;)Ljava/lang/Class;", (vm, c, s, a) -> {
             String cls = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
             if (cls.startsWith("android.") || cls.startsWith("java.") || cls.startsWith("dalvik.")) {
@@ -231,13 +217,38 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
             }
             return JniDispatchResult.handled(null);
         });
-        r.onObjectMethod(NAME, "java/lang/Class->getMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
-                (vm, o, s, a) -> JniDispatchResult.handled(null));
-        r.onObjectMethod(NAME, "java/lang/Class->getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
-                (vm, o, s, a) -> JniDispatchResult.handled(null));
+        r.onObjectMethod(NAME, "java/lang/Class->getMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;", (vm, o, s, a) -> {
+            String mName = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
+            if (mName == null || mName.isEmpty()) {
+                return JniDispatchResult.handled(null);
+            }
+            String clsName = o != null && o.getObjectType() != null ? o.getObjectType().getClassName() : "";
+            return JniDispatchResult.handled(vm.resolveClass("java/lang/reflect/Method").newObject(clsName + "#" + mName));
+        });
+        r.onObjectMethod(NAME, "java/lang/Class->getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;", (vm, o, s, a) -> {
+            String mName = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
+            if (mName == null || mName.isEmpty()) {
+                return JniDispatchResult.handled(null);
+            }
+            String clsName = o != null && o.getObjectType() != null ? o.getObjectType().getClassName() : "";
+            return JniDispatchResult.handled(vm.resolveClass("java/lang/reflect/Method").newObject(clsName + "#" + mName));
+        });
         r.onVoidMethodMatching(NAME, sig -> "java/lang/reflect/Method->setAccessible(Z)V".equals(sig),
                 (vm, c, s, a) -> JniDispatchResult.handled(null));
         r.onObjectMethod(NAME, "java/lang/reflect/Method->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
                 (vm, o, s, a) -> JniDispatchResult.handled(null));
+    }
+
+    private static long syntheticArtMethodPtr(JniMockContext ctx, DvmObject<?> mObj) {
+        if (ctx != null && mObj != null && mObj.getValue() != null) {
+            long realPtr = ctx.lookupArtMethodPtr(mObj.getValue());
+            if (realPtr != 0L) {
+                return realPtr;
+            }
+        }
+        DeviceProfileConfig p = ctx != null ? ctx.profile() : null;
+        long base = 0x7010_0000L + ((long) (p != null ? p.effectivePid() : 1000) << 4);
+        long tag = mObj != null && mObj.getValue() != null ? (mObj.getValue().toString().hashCode() & 0xFFFFL) : 0x10L;
+        return base + (tag << 2);
     }
 }

@@ -312,6 +312,7 @@ from .sensor_profile import (
     compute_rotation_quaternion,
     quantize_to_adc_lsb,
 )
+from .apk_spec import get_apk_version_spec
 from .signer import (
     DEFAULT_UNIDBG_URL,
     DEFAULT_WEB_UA,
@@ -564,6 +565,7 @@ class TikTokSDK:
             device_id=did,
             openudid=self.profile.openudid,
         )
+        self._dtoken_sign = (persisted_state.dtoken_sign if persisted_state else "") or ""
         self._klink_egdi = (
             (persisted_state.klink_egdi if persisted_state else "")
             or (registration.klink_egdi if registration else "")
@@ -1038,15 +1040,36 @@ class TikTokSDK:
             self._store_country = store_cc
             harvested["store_country"] = store_cc
 
-        dtok = str(
-            low_hdrs.get("tt-device-guard-server-data")
-            or data.get("device_token")
-            or inner.get("device_token")
-            or ""
-        )
+        raw_dg_srv = str(low_hdrs.get("tt-device-guard-server-data") or "").strip()
+        dtok = ""
+        dsign = ""
+        if raw_dg_srv:
+            parsed_dg = False
+            try:
+                clean_dg = raw_dg_srv.rstrip("=")
+                padded_dg = clean_dg + ("=" * (-len(clean_dg) % 4))
+                raw_dg_bytes = (
+                    base64.urlsafe_b64decode(padded_dg)
+                    if ("-" in clean_dg or "_" in clean_dg)
+                    else base64.b64decode(padded_dg, validate=True)
+                )
+                dg_obj = json.loads(raw_dg_bytes.decode("utf-8"))
+                if isinstance(dg_obj, dict):
+                    parsed_dg = True
+                    dtok = str(dg_obj.get("device_token") or "").strip()
+                    dsign = str(dg_obj.get("dtoken_sign") or "").strip()
+            except Exception:
+                parsed_dg = False
+            if not parsed_dg:
+                dtok = raw_dg_srv
+        if not dtok:
+            dtok = str(data.get("device_token") or inner.get("device_token") or "").strip()
         if dtok:
             self._device_token = dtok
             harvested["device_token"] = dtok
+        if dsign:
+            self._dtoken_sign = dsign
+            harvested["dtoken_sign"] = dsign
 
         egdi = str(data.get("klink_egdi") or inner.get("klink_egdi") or "")
         if egdi:
@@ -1216,6 +1239,7 @@ class TikTokSDK:
                 cloud_token=harvested.get("cloud_token") or None,
                 d_ticket=harvested.get("d_ticket"),
                 oidc_device_secret=harvested.get("oidc_device_secret"),
+                dtoken_sign=harvested.get("dtoken_sign"),
             )
         return harvested
 
@@ -1495,17 +1519,17 @@ class TikTokSDK:
             "device_id": self.device_id,
             "device_platform": "android",
             "device_type": self.profile.device_model,
-            "manifest_version_code": "2023605040",
+            "manifest_version_code": str((tnc_spec := get_apk_version_spec(getattr(self.profile, "app_version", None))).manifest_version_code),
             "os_api": str(self.profile.os_api),
             "os_version": str(self.profile.os_version),
             "region": self.profile.region.lower(),
             "sys_region": self.profile.region.lower(),
             "tnc_src": "1",
-            "ttnet_version": "4.2.195.8-tiktok",
-            "update_version_code": "2023605040",
+            "ttnet_version": tnc_spec.okhttp_version,
+            "update_version_code": str(tnc_spec.version_code),
             "user_id": "0",
-            "version_code": "360504",
-            "version_name": "36.5.4",
+            "version_code": tnc_spec.short_version_code,
+            "version_name": tnc_spec.app_version,
         }
         extra_hdrs = {"cookie_init_done": "1"}
         if self._tnc_etag:
@@ -1541,9 +1565,10 @@ class TikTokSDK:
     def send_ri_report(self, ciphertext: bytes, *, msgtk: str = "1") -> ApiResponse:
         if not isinstance(ciphertext, (bytes, bytearray)) or len(ciphertext) == 0:
             raise ValueError("send_ri_report requires non-empty native ciphertext bytes")
+        ri_spec = get_apk_version_spec(getattr(self.profile, "app_version", None))
         params = {
             "aid": "1233",
-            "app_ver": "36.5.4",
+            "app_ver": ri_spec.app_version,
             "bd_did": self.device_id,
             "client_type": "inhouse",
             "device_platform": "android",
@@ -1554,11 +1579,11 @@ class TikTokSDK:
             "msgtk": str(msgtk or "1"),
             "platform": "android",
             "region_type": "ov",
-            "sdk_ver": "v05.02.09-alpha.3",
-            "sdk_ver_code": "84017184",
+            "sdk_ver": ri_spec.ri_report_sdk_ver,
+            "sdk_ver_code": ri_spec.ri_report_sdk_ver_code,
             "sdkid": "",
             "subaid": "",
-            "version_code": "2023605040",
+            "version_code": str(ri_spec.version_code),
         }
         return self.call_catalog("mssdk_ri_report", params=params, raw_body=bytes(ciphertext))
 
@@ -1713,6 +1738,7 @@ class TikTokSDK:
         dg_hdrs = self.ticket_guard.build_device_guard_headers(
             device_token=tok,
             request_path=Endpoints.DSIGN_DEVICE_GUARD,
+            dtoken_sign=self._dtoken_sign,
         )
         raw_digest = hashlib.sha256(tok.encode("utf-8")).digest()
         return self.call(
@@ -1768,6 +1794,7 @@ class TikTokSDK:
                 device_token=provisioned_device_token,
                 request_path=Endpoints.DSIGN_DEVICE_GUARD,
                 timestamp_sec=ts + 1,
+                dtoken_sign=self._dtoken_sign,
             )
             dsign_req = self.prepare_api_request(
                 "POST",
@@ -1973,6 +2000,7 @@ class TikTokSDK:
                 use_unidbg=self.use_unidbg,
                 ttencrypt_url=self.client.ttencrypt_url,
                 fallback_python=self.fallback_python,
+                os_api=int(getattr(self.profile, "os_api", 0) or 0) or None,
             )
         if encrypted:
             content_type = "application/octet-stream;tt-data=a"
@@ -2124,6 +2152,8 @@ class TikTokSDK:
                     "device_token": clean_dtok,
                     "request_path": norm_path,
                     "timestamp_sec": now_s,
+                    "dtoken_sign": self._dtoken_sign,
+                    "iteration_version": "1",
                     "private_key_seed_hex": seed_hex,
                 }
             env_res = REMOTE_MOBILE_SIGNER.sign_envelope(
@@ -2189,6 +2219,7 @@ class TikTokSDK:
                         device_token=clean_dtok,
                         request_path=norm_path,
                         timestamp_sec=now_s,
+                        dtoken_sign=self._dtoken_sign,
                     )
                 )
         else:
@@ -2229,6 +2260,7 @@ class TikTokSDK:
                         device_token=clean_dtok,
                         request_path=norm_path,
                         timestamp_sec=now_s,
+                        dtoken_sign=self._dtoken_sign,
                     )
                 )
         headers.update(sig_headers)

@@ -1,4 +1,4 @@
-# LUẬT THÉP BẮT BUỘC (IRONCLAD RULES): KIẾN TRÚC SDK & LUỒNG GIAO VẬN GÓI TIN TIKTOK v36.5.4
+# LUẬT THÉP BẮT BUỘC (IRONCLAD RULES): KIẾN TRÚC SDK & LUỒNG GIAO VẬN GÓI TIN TIKTOK ANDROID (`LAW-020` DYNAMIC PARITY)
 
 Mọi AI Agent tham gia lập trình, bảo trì, mở rộng hoặc kiểm thử trong dự án `D:\REaTictok\tiktok-re-project` **BẮT BUỘC TUÂN THỦ 100%** các quy chuẩn kiến trúc và bất biến giao vận gói tin dưới đây.
 
@@ -34,3 +34,9 @@ Cả 2 dự án `D:\REaTictok\tiktok-re-project\graphify-out\` (1,312 nodes, 3,2
    - Mọi hàm/tính năng mới viết xong **BẮT BUỘC phải viết unit test và chạy kiểm thử thực tế** (`python -m unittest discover -s tests -v`, `audit-hardware`, `doctor`) đạt 100% PASS.
 3. **SAU KHI CODE & TEST XONG (Bắt buộc Cập nhật Graphify):**
    - Bắt buộc chạy `python -m graphify update .` tại thư mục dự án vừa sửa để cập nhật ngay các hàm/class mới vào đồ thị AST `graphify-out/graph.json`.
+
+## 4. Luật Thép Chữ Ký Động, Đối Chiếu Thiết Bị Thực & Chống Phát Hiện Ảo Hóa (`LAW-020`)
+
+- **Không hardcode dữ liệu động & không trộn phiên bản APK:** Mọi tham số theo thiết bị/phiên/môi trường (`ms_settings_android`, `coldStartSec`, `uptimeSec`, `sign_seq`, `header_count`, `f20..f36`, VFS `/proc/*`, `BSSID`, cảm biến/pin, `cpuHardware`, `warmupSigns`) phải dẫn xuất từ `DeviceProfile` (`stableSeed`) hoặc truyền từ runtime; các hằng số nhị phân/mật mã APK khóa khớp **1:1** theo `ApkVersionSignatureSpec` (`appVersion ↔ versionCode ↔ sdkVersionStr ↔ libmetasec_ov.so ↔ apkSignatureHex`), cấm fallback im lặng `"Pixel 7"` khi đã có profile.
+- **Đối chiếu thiết bị thực 2 tầng:** Mọi chỉnh sửa signer (`unidbg-signer`, `src/signer.py`, `src/ttencrypt.py`, `mobile-crypto`) bắt buộc chạy đối chiếu với mẫu thực (`POCO F5` / capture sạch): tái bơm `nonce`/`rb` kiểm tra bit-exact và giải mã diff từng field nghiệp vụ trước khi nâng cấp đường `fast` hay `native`.
+- **Sạch dấu vết ảo hóa Unidbg:** Bắt buộc khớp PID/TID/UID giữa Linux syscall (`getpid`/`getppid`/`gettid`/`getuid`/`geteuid`), JNI (`Process.myPid()`), và `/proc/self/status`; đồng bộ `/proc/self/maps` với dải `[stack]` & thư viện ELF thật trong Unidbg (`NpthDlVirtualModule` + `linker64`) để không phát sinh `stack memory ... can't not read` hay `linker sym not found`; cấp `readlinkat`/VFS hợp lệ cho `/proc/self/exe` (`/system/bin/app_process64`), `/proc/self/fd/*`, cây `/data/*`, và `base.apk` khớp chữ ký DER; kiểm chứng qua `tests/test_unidbg_anti_virtualization.py` và full-suite `pytest tests/`.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -280,4 +281,273 @@ public final class Gate1ParityProbe {
         assert isinstance(sent_hdrs, dict)
         self.assertEqual(sent_hdrs.get("x-tt-dm-status"), feed_hdrs["x-tt-dm-status"])
         self.assertEqual(sent_hdrs.get("x-ss-req-ticket"), "1797562671123")
+
+    def test_ladon_poco_40_1_4_and_unidbg_vectors_match_bit_exact(self) -> None:
+        import base64
+        from src.signer import ladon_sign
+
+        vectors = [
+            (1797939059, "Ed6jMG16mW75Fiup55mzTkrb7Om1zk+IdqKAxOqMHLZyga2o"),
+            (1798033553, "gT4wWjKGUsKH+NWIDqXc5SlQxkhUWWfcDHCUXBai7UMbxKMr"),
+            (1797938305, "XUtiOTINl5HhBI1vwCrNY4OPLDbYKEZCZT4/BqjoXU6E0OIU"),
+        ]
+        for khr, expected in vectors:
+            nonce = base64.b64decode(expected)[:4]
+            self.assertEqual(ladon_sign(khr, 1233, 2142840551, nonce=nonce), expected)
+
+        self.assertEqual(
+            ladon_sign(1700000000, 1233, 2142840551, nonce=b"\x01\x02\x03\x04"),
+            "AQIDBAg9q7y2FKMM0eeGFk1n4W/Q28AxEuIoF+PlPOv0uX8J",
+        )
+
+    def test_python_argus_fallback_aligns_v529_profile_f15_f23_f28_f29_f30_f33(self) -> None:
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_apimobile_signature_parity import decode_pb, decrypt_argus_protobuf
+
+        prof_poco_13 = {
+            "model": "23049PCD8G",
+            "appVersion": "40.1.4",
+            "osRelease": "13",
+            "sdkInt": 33,
+            "channel": "googleplay",
+            "signSeq": 74,
+            "firstInstallTimeMs": 1_780_000_000_000,
+            "coldStartSec": 1_797_562_636,
+            "collectMode": 503,
+        }
+        sig = sign_request(
+            "https://api16-normal-no1a.tiktokv.eu/aweme/v1/feed/?aid=1233&device_id=7719226065923851798&version_name=40.1.4",
+            stub="70D9682D096D9F0A3A0BD09B1002EB7A",
+            device_id="7719226065923851798",
+            iid="7719226100000000001",
+            khronos=1797562671,
+            use_unidbg=False,
+            device_profile=prof_poco_13,
+            sec_device_token="A1p5aKSKA-i6LrIWZwKucMNq5",
+        )
+        pb = decrypt_argus_protobuf(sig["x-argus"])
+        self.assertEqual(pb[7][0][1], b"40.1.4")
+        self.assertEqual(pb[8][0][1], b"v05.02.09-ov-android")
+        self.assertEqual(pb[9][0][1], 84_019_488 << 1)
+        self.assertEqual(pb[16][0][1], b"A1p5aKSKA-i6LrIWZwKucMNq5")
+        self.assertEqual(pb[28][0][1], 503 << 1)
+        self.assertEqual(pb[29][0][1], 1 << 1)
+        self.assertEqual(pb[30][0][1], 4 << 1)
+        self.assertEqual(pb[33][0][1], 2 << 1)
+
+        f15 = decode_pb(pb[15][0][1])  # type: ignore[arg-type]
+        self.assertEqual(f15[1][0][1], 74 << 1)
+        self.assertEqual(f15[5][0][1], 1 << 1)
+        self.assertEqual(f15[7][0][1], 1_797_562_636 << 1)
+
+        f23 = decode_pb(pb[23][0][1])  # type: ignore[arg-type]
+        self.assertEqual(f23[1][0][1], b"23049PCD8G")
+        self.assertEqual(f23[2][0][1], 9 << 1)
+        self.assertEqual(f23[3][0][1], b"googleplay")
+        self.assertEqual(f23[4][0][1], 269_524_992 << 1)
+        self.assertEqual(f23[5][0][1], 13_631_488 << 1)
+
+    def test_device_guard_iteration_1_harvests_dtoken_sign_and_omits_legacy_version_header(self) -> None:
+        import base64
+        from src.device_register import DeviceRegistrationResult, generate_realistic_device
+        from src.device_store import DeviceStore
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            db_path = Path(td) / "dg_parity.sqlite"
+            store = DeviceStore(db_path)
+            prof = generate_realistic_device(region="DE", seed="dg_seed_40")
+            reg = DeviceRegistrationResult(
+                device_id="7719000000000000777",
+                install_id="7719000000000000888",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+                store_idc="no1a",
+                store_country="de",
+            )
+            store.save(prof, reg)
+            sdk = TikTokSDK.from_store(region="DE", db_path=db_path, device_id=reg.device_id, auto_register=False, use_unidbg=False, fallback_python=True)
+
+            srv_b64 = base64.b64encode(
+                json.dumps({"device_token": "real_srv_dtok_v1", "dtoken_sign": "real_srv_dtoken_sign_p256"}).encode("utf-8")
+            ).decode("ascii")
+            resp = ApiResponse(
+                status_code=200,
+                url="https://log16-normal-no1a.tiktokv.eu/service/2/dsign/",
+                headers={"tt-device-guard-server-data": srv_b64},
+                body=b'{"message":"success"}',
+                json_data={"message": "success"},
+            )
+            harvested = sdk._harvest_response_security_keys(resp)
+            self.assertEqual(harvested["device_token"], "real_srv_dtok_v1")
+            self.assertEqual(harvested["dtoken_sign"], "real_srv_dtoken_sign_p256")
+
+            reloaded = TikTokSDK.from_store(region="DE", db_path=db_path, device_id=reg.device_id, auto_register=False, use_unidbg=False, fallback_python=True)
+            req = reloaded.prepare_catalog_request("feed_v2", ts=1797939059)
+            hdrs = req["headers"]
+            self.assertEqual(hdrs.get("tt-device-guard-iteration-version"), "1")
+            self.assertNotIn("tt-device-guard-version", hdrs)
+            cd = json.loads(base64.b64decode(hdrs["tt-device-guard-client-data"]).decode("utf-8"))
+            self.assertEqual(cd["device_token"], "real_srv_dtok_v1")
+            self.assertEqual(cd["dtoken_sign"], "real_srv_dtoken_sign_p256")
+
+    def test_ttencrypt_forwards_os_api_35_for_android15_gzip_header(self) -> None:
+        from src.device_register import DeviceRegistrationResult, generate_realistic_device
+        from src.sdk import TikTokSDK
+        from src.ttencrypt import ANDROID15_GZIP_HEADER, AOSP_GZIP_HEADER, tt_decrypt, tt_encrypt
+
+        ct34 = tt_encrypt(b'{"k":1}', compress=True, key=b"1" * 16, os_api=34)
+        ct35 = tt_encrypt(b'{"k":1}', compress=True, key=b"1" * 16, os_api=35)
+        self.assertEqual(tt_decrypt(ct34), b'{"k":1}')
+        self.assertEqual(tt_decrypt(ct35), b'{"k":1}')
+
+        from Crypto.Cipher import AES
+        import hashlib
+        d34 = hashlib.sha512(b"1" * 16).digest()
+        p34 = AES.new(d34[:16], AES.MODE_CBC, d34[16:32]).decrypt(ct34[20:])
+        p35 = AES.new(d34[:16], AES.MODE_CBC, d34[16:32]).decrypt(ct35[20:])
+        self.assertTrue(p34.startswith(AOSP_GZIP_HEADER))
+        self.assertTrue(p35.startswith(ANDROID15_GZIP_HEADER))
+
+        prof15 = generate_realistic_device(region="US", template_index=0)
+        from dataclasses import replace
+        prof15 = replace(prof15, os_api=35, os_version="15")
+        reg = DeviceRegistrationResult(device_id="7719000000000000111", install_id="7719000000000000222", cdid=prof15.cdid, openudid=prof15.openudid)
+        sdk = TikTokSDK(profile=prof15, registration=reg, use_unidbg=False, fallback_python=True)
+        req = sdk.prepare_api_request("POST", "/service/2/app_log/", json_body={"events": []}, encrypt=True, ts=1797939059)
+        self.assertTrue(req["body_encrypted"])
+        self.assertTrue(tt_decrypt(req["body"]).startswith(b"{"))
+        raw_dec = AES.new(hashlib.sha512(req["body"][4:20]).digest()[:16], AES.MODE_CBC, hashlib.sha512(req["body"][4:20]).digest()[16:32]).decrypt(req["body"][20:])
+        self.assertTrue(raw_dec.startswith(ANDROID15_GZIP_HEADER))
+
+    def test_unidbg_bridge_opcodes_screen_dpi_tz_battery_dns_sim_gms_and_pref_isolation(self) -> None:
+        jar_path = _UNIDBG_DIR / "app.jar"
+        if not jar_path.is_file():
+            self.skipTest("unidbg-signer/app.jar missing")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = Path(td) / "BridgeOpcodeProbe.java"
+            src.write_text(
+                r'''
+import com.github.unidbg.linux.android.dvm.*;
+import com.github.unidbg.linux.android.dvm.array.*;
+import com.github.unidbg.linux.android.dvm.wrapper.DvmBoolean;
+import com.ide.tiktok.metasec.*;
+import com.ide.tiktok.metasec.jni.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
+
+public final class BridgeOpcodeProbe {
+    public static void main(String[] args) throws Exception {
+        MetaSecEngine eng = new MetaSecEngine(DeviceProfileConfig::loadDefault, "unicorn2");
+        var fVm = MetaSecEngine.class.getDeclaredField("vm"); fVm.setAccessible(true);
+        VM vm = (VM) fVm.get(eng);
+        DeviceProfileConfig p = DeviceProfileConfig.loadDefault();
+        p.widthPixels = 1080; p.heightPixels = 2400; p.densityDpi = 440;
+        p.simOperator = "26201"; p.androidId = "aabbccdd11223344";
+
+        Map<String, String> pref = new LinkedHashMap<>();
+        Path tmp = Files.createTempDirectory("br-probe-");
+        JniMockContext ctx = new JniMockContext(() -> p, tmp, null, pref, new AtomicLong(0));
+
+        var resScreen = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x10000001, 0L, null, null);
+        var resDpi = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x1000005, 0L, null, null);
+        var resTz = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x1000009, 0L, null, null);
+        var resBat = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x1000017, 0L, null, null);
+        var resAcc = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x1000019, 0L, null, null);
+        var resLoc = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x100001a, 0L, null, null);
+        var resDns = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x100001c, 0L, null, null);
+        var resSimTrue = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x100001d, 0L, null, null);
+        p.simOperator = "";
+        var resSimFalse = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x100001d, 0L, null, null);
+        var resGms = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x1000000b, 0L, null, null);
+
+        MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x1000023, 0L, new StringObject(vm, "fileA|k1"), new StringObject(vm, "valA"));
+        MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x1000023, 0L, new StringObject(vm, "fileB|k1"), new StringObject(vm, "valB"));
+        var gA = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x1000022, 0L, new StringObject(vm, "fileA"), new StringObject(vm, "k1"));
+        var gB = MetaSecBridgeJniTemplate.handleBridgeOpcode(vm, ctx, 0x1000022, 0L, new StringObject(vm, "fileB"), new StringObject(vm, "k1"));
+
+        System.out.println("SCREEN=" + (resScreen.getValue() == null ? "null" : resScreen.getValue().getValue()));
+        System.out.println("DPI=" + (resDpi.getValue() == null ? "null" : resDpi.getValue().getValue()));
+        System.out.println("TZ=" + (resTz.getValue() == null ? "null" : resTz.getValue().getValue()));
+        System.out.println("BAT=" + (resBat.getValue() == null ? "null" : resBat.getValue().getValue()));
+        System.out.println("ACC=" + (resAcc.getValue() == null ? "null" : resAcc.getValue().getValue()));
+        System.out.println("LOC=" + (resLoc.getValue() == null ? "null" : resLoc.getValue().getValue()));
+        System.out.println("DNS=" + (resDns.getValue() == null ? "null" : resDns.getValue().getValue()));
+        System.out.println("SIM_T=" + (resSimTrue.getValue() == null ? "null" : resSimTrue.getValue().getValue()));
+        System.out.println("SIM_F=" + (resSimFalse.getValue() == null ? "null" : resSimFalse.getValue().getValue()));
+        System.out.println("GMS=" + (resGms.getValue() instanceof IntArray ia ? Arrays.toString(ia.getValue()) : "null"));
+        System.out.println("GA=" + (gA.getValue() == null ? "null" : gA.getValue().getValue()));
+        System.out.println("GB=" + (gB.getValue() == null ? "null" : gB.getValue().getValue()));
+        Runtime.getRuntime().halt(0);
+    }
+}
+''',
+                encoding="utf-8",
+            )
+            comp = subprocess.run(
+                ["javac", "--release", "21", "-encoding", "UTF-8", "-cp", str(jar_path), "-d", td, str(src)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp.returncode, 0, msg=f"javac probe failed (RED expected before Java fix):\n{comp.stderr}")
+            proc = subprocess.run(
+                ["java", "-cp", f"{td};{jar_path}", "BridgeOpcodeProbe"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                cwd=td,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            vals = {}
+            for ln in proc.stdout.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    vals[k.strip()] = v.strip()
+            self.assertEqual(vals.get("SCREEN"), "1080*2400")
+            self.assertEqual(vals.get("DPI"), "440")
+            self.assertIn(":", vals.get("TZ", ""))
+            self.assertTrue(vals.get("BAT", "").isdigit())
+            self.assertTrue(vals.get("ACC", "").startswith("["))
+            self.assertIn("_", vals.get("LOC", ""))
+            self.assertTrue(vals.get("DNS", "").startswith("["))
+            self.assertEqual(vals.get("SIM_T"), "true")
+            self.assertEqual(vals.get("SIM_F"), "false")
+            self.assertEqual(vals.get("GMS"), "[1, 1]")
+            self.assertEqual(vals.get("GA"), "valA")
+            self.assertEqual(vals.get("GB"), "valB")
+
+    def test_local_crypto_fallback_escapes_equals_as_u003d_matching_gson(self) -> None:
+        from src._local_crypto_fallback import (
+            local_build_device_guard_headers,
+            local_build_ticket_guard_v3_headers,
+        )
+
+        tg_headers = local_build_ticket_guard_v3_headers(
+            b"seed-secret",
+            None,
+            "ticket-1",
+            "/aweme/v1/commit/item/digg/",
+            timestamp_sec=1700000000,
+            ts_sign="ts_sig=abc",
+            iteration_version="0",
+        )
+        tg_raw = base64.b64decode(tg_headers["tt-ticket-guard-client-data"]).decode("utf-8")
+        self.assertIn(r"\u003d", tg_raw)
+        self.assertNotIn("=", tg_raw)
+
+        dg_headers = local_build_device_guard_headers(
+            b"seed-secret",
+            None,
+            "d_tok=xyz",
+            "/passport/user/login/",
+            timestamp_sec=1700000000,
+            dtoken_sign="dt_sig=123",
+            iteration_version="1",
+        )
+        dg_raw = base64.b64decode(dg_headers["tt-device-guard-client-data"]).decode("utf-8")
+        self.assertIn(r"\u003d", dg_raw)
+        self.assertNotIn("=", dg_raw)
 

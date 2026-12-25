@@ -270,11 +270,20 @@ public final class NativeMemoryGuard implements AutoCloseable {
             backend.hook_add_new(new EventMemHook() {
                 @Override
                 public boolean hook(Backend be, long address, int size, long value, Object user, UnmappedType unmappedType) {
-                    if (probingSnapshot || address <= 0L) {
+                    if (probingSnapshot || address < 0x10000L || address >= 0x0001_0000_0000_0000L) {
                         return false;
                     }
                     long pageAligned = address & ~(PAGE_SIZE - 1L);
                     synchronized (mappedGuardPages) {
+                        if (mappedGuardPages.contains(pageAligned)) {
+                            try {
+                                be.mem_protect(pageAligned, PAGE_SIZE, UnicornConst.UC_PROT_ALL);
+                                memProtRecoveryCount.incrementAndGet();
+                                return true;
+                            } catch (Throwable protErr) {
+                                return false;
+                            }
+                        }
                         if (mappedGuardPages.size() >= MAX_GUARD_PAGES_PER_WORKER) {
                             return false;
                         }

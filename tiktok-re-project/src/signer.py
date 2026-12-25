@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import struct
 import time
@@ -87,11 +88,10 @@ def _ladon_keys(md5_digest: bytes) -> list[int]:
     r_list = [words[1], words[2], words[3]]
     for i in range(33):
         x9, x8 = l_list[i], r_list[i]
-        r_res = (_ror64(x8, 8) + x9) ^ i & 0xFFFFFFFFFFFFFFFF
-        r_res &= 0xFFFFFFFFFFFFFFFF
+        r_res = ((_ror64(x8, 8) + x9) & 0xFFFFFFFFFFFFFFFF) ^ i
         l_res = (((x9 >> 61) | (x9 << 3)) & 0xFFFFFFFFFFFFFFFF) ^ r_res
-        l_list.append(r_res)
-        r_list.append(l_res)
+        l_list.append(l_res)
+        r_list.append(r_res)
     return l_list
 
 
@@ -155,34 +155,91 @@ def _encrypt_enc_pb(data: bytes) -> bytes:
     return bytes(arr[::-1])
 
 
+def _pack_metasec_version_code(version: str) -> int:
+    parts = [0, 0, 0, 0]
+    count = 0
+    for seg in (version or "").strip().split(".")[:4]:
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        parts[count] = int(digits) if digits else 0
+        count += 1
+    if count <= 2:
+        return ((parts[0] & 0x3F) << 20) | ((parts[1] & 0x3FF) << 10)
+    return (
+        ((parts[3] & 0x03) << 30)
+        | ((parts[2] & 0x0F) << 26)
+        | ((parts[1] & 0x3F) << 20)
+        | ((parts[0] & 0x3FF) << 10)
+    )
+
+
+def _infer_sdk_int_from_os(os_version: str) -> int:
+    head = "".join(ch for ch in (os_version or "").strip().split(".")[0] if ch.isdigit())
+    major = int(head) if head else 14
+    if major <= 9:
+        return 28
+    if major == 10:
+        return 29
+    if major == 11:
+        return 30
+    return min(40, max(31, major + 20))
+
+
 def argus_sign(
     query: str,
     stub: str = "",
     khronos: int | None = None,
     device_id: str = "",
     license_id: str = "2142840551",
-    app_version: str = "36.5.4",
-    sdk_version: str = "v05.00.00-ov-android",
-    sdk_version_code: int = 83886080,
+    app_version: str = "",
+    sdk_version: str = "",
+    sdk_version_code: int = 0,
     aid: int = 1233,
-    device_type: str = "Pixel 7",
+    device_type: str = "",
     sec_device_token: str = "",
     sign_key: bytes = DEFAULT_SIGN_KEY,
     rand_bytes: bytes | None = None,
+    os_version: str = "14",
+    sdk_int: int | None = None,
+    channel: str = "googleplay",
+    sign_seq: int = 1,
+    cold_start_sec: int | None = None,
+    collect_mode: int = 504,
+    header_count: int | None = None,
 ) -> str:
     """Generate X-Argus matching libmetasec_ov.so wire format."""
+    if not str(device_type or "").strip():
+        raise ValueError("argus_sign requires non-empty device_type")
+    from .apk_spec import get_apk_version_spec
+
+    spec = get_apk_version_spec(app_version or None)
+    app_version = spec.app_version
+    sdk_version = sdk_version or spec.sdk_version_str
+    sdk_version_code = sdk_version_code or spec.sdk_version_code
     ts = int(khronos if khronos is not None else time.time())
     rand_val = secrets.randbelow(0x7FFFFFFF)
     q_sm3 = sm3_hash(query.encode("utf-8"))[:6]
     b_raw = bytes.fromhex(stub) if len(stub) == 32 else b"\x00" * 16
     b_sm3 = sm3_hash(b_raw)[:6]
 
-    f15 = pb_varint(1, 120 << 1) + pb_varint(7, ts << 1)
+    eff_sdk_int = int(sdk_int) if sdk_int is not None else _infer_sdk_int_from_os(os_version)
+    eff_os_enum = max(5, eff_sdk_int - 24)
+    eff_seq = max(1, int(sign_seq or 1))
+    eff_hdr_cnt = int(header_count) if (header_count is not None and int(header_count) > 0) else eff_seq
+    eff_cold_start = int(cold_start_sec) if (cold_start_sec is not None and 0 < int(cold_start_sec) <= ts) else max(1, ts - 15)
+    eff_collect = int(collect_mode) if int(collect_mode) in (5, 10, 503, 504, 603) else 504
+
+    f15 = (
+        pb_varint(1, eff_seq << 1)
+        + pb_varint(5, 1 << 1)
+        + pb_varint(6, eff_hdr_cnt << 1)
+        + pb_varint(7, eff_cold_start << 1)
+    )
     f23 = (
         pb_bytes(1, device_type)
-        + pb_varint(2, 5 << 1)
-        + pb_bytes(3, "googleplay")
-        + pb_varint(4, 209748992 << 1)
+        + pb_varint(2, eff_os_enum << 1)
+        + pb_bytes(3, channel or "googleplay")
+        + pb_varint(4, _pack_metasec_version_code(app_version) << 1)
+        + pb_varint(5, _pack_metasec_version_code(os_version) << 1)
     )
     pb = (
         pb_varint(1, 0x20200929 << 1)
@@ -205,7 +262,10 @@ def argus_sign(
         + pb_varint(21, 312 << 1)
         + pb_bytes(23, f23)
         + pb_varint(25, 1 << 1)
-        + pb_varint(28, 1008 << 1)
+        + pb_varint(28, eff_collect << 1)
+        + pb_varint(29, 1 << 1)
+        + pb_varint(30, 4 << 1)
+        + pb_varint(33, 2 << 1)
     )
 
     padded_pb = pkcs7_pad(pb, 16)
@@ -373,7 +433,7 @@ UNIDBG_KEEPALIVE_POOL = UnidbgKeepAliveClient()
 _SIGNER_LOGGER = logging.getLogger(__name__)
 
 
-def is_strict_signing(fallback_python: bool) -> bool:
+def is_strict_signing(fallback_python: bool = False) -> bool:
     """Return True when Pure-Python signing fallback is disallowed (fail-closed)."""
     if not fallback_python:
         return True
@@ -1012,7 +1072,19 @@ def sign_request(
     eff_stub = stub or (hashlib.md5(data.encode("utf-8")).hexdigest().upper() if data else "")
     x_gorgon, x_khronos = gorgon_sign(query, stub=eff_stub, cookies=cookies, khronos=ts)
     x_ladon = ladon_sign(ts, aid=aid)
-    dev_type = "Pixel 7"
+    from .apk_spec import get_apk_version_spec
+    from urllib.parse import parse_qs
+
+    dev_type = ""
+    q_params = parse_qs(query, keep_blank_values=False)
+    app_ver = get_apk_version_spec((q_params.get("version_name") or [None])[0]).app_version
+    os_ver = "14"
+    sdk_int: int | None = None
+    channel = "googleplay"
+    sign_seq = 1
+    cold_start_sec: int | None = None
+    collect_mode = 504
+    eff_sec_tok = str(sec_device_token or "").strip()
     if isinstance(device_profile, dict):
         resolved_type = ""
         for key in ("model", "device_type"):
@@ -1023,16 +1095,61 @@ def sign_request(
         if not resolved_type:
             raise ValueError("device_profile requires non-empty model or device_type")
         dev_type = resolved_type
+        app_ver = get_apk_version_spec(
+            str(device_profile.get("appVersion") or device_profile.get("version_name") or device_profile.get("app_version") or "").strip() or None
+        ).app_version
+        os_ver = str(device_profile.get("osRelease") or device_profile.get("os_version") or "14").strip()
+        if device_profile.get("sdkInt") or device_profile.get("os_api"):
+            sdk_int = int(device_profile.get("sdkInt") or device_profile.get("os_api") or 34)
+        channel = str(device_profile.get("channel") or "googleplay").strip() or "googleplay"
+        if device_profile.get("signSeq"):
+            sign_seq = max(1, int(device_profile["signSeq"]))
+        if device_profile.get("coldStartSec"):
+            cold_start_sec = int(device_profile["coldStartSec"])
+        elif device_profile.get("firstInstallTimeMs"):
+            raw_inst = int(device_profile["firstInstallTimeMs"])
+            cold_start_sec = raw_inst // 1000 if raw_inst >= 10_000_000_000 else raw_inst
+        if device_profile.get("collectMode") or device_profile.get("collect_mode"):
+            collect_mode = int(device_profile.get("collectMode") or device_profile.get("collect_mode") or 504)
+        if not eff_sec_tok and device_profile.get("secDeviceToken"):
+            eff_sec_tok = str(device_profile.get("secDeviceToken") or "").strip()
     elif device_profile is not None:
         raise ValueError("device_profile must be a dict")
+    else:
+        q_dev = (q_params.get("device_type") or [""])[0].strip()
+        if q_dev:
+            dev_type = q_dev
+        elif user_agent:
+            ua_match = re.search(r"Android\s+[^;]+;\s*[^;]+;\s*([^;]+);\s*Build/", user_agent)
+            if ua_match:
+                dev_type = ua_match.group(1).strip()
+        if not dev_type:
+            from .hardware_dna import get_authentic_oem_pool
+
+            pool = get_authentic_oem_pool()
+            candidates = [oem for oem in pool if oem.model != "Pixel 7"] or list(pool)
+            seed_bytes = hashlib.sha256((device_id or query or "signer").encode("utf-8")).digest()
+            oem = candidates[int.from_bytes(seed_bytes[:4], "big") % len(candidates)]
+            dev_type = oem.model
+            os_ver = oem.os_version
+            sdk_int = oem.os_api
+    clean_hdrs = sanitize_sign_headers(headers)
     x_argus = argus_sign(
         query,
         stub=eff_stub,
         khronos=ts,
         device_id=device_id,
         aid=aid,
+        app_version=app_ver,
         device_type=dev_type,
-        sec_device_token=sec_device_token,
+        sec_device_token=eff_sec_tok,
+        os_version=os_ver,
+        sdk_int=sdk_int,
+        channel=channel,
+        sign_seq=sign_seq,
+        cold_start_sec=cold_start_sec,
+        collect_mode=collect_mode,
+        header_count=len(clean_hdrs) if clean_hdrs else None,
     )
     res = {
         "x-khronos": x_khronos,

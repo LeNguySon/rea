@@ -25,8 +25,10 @@ from .applog_heartbeat import build_applog_payload
 from .signer import DEFAULT_UNIDBG_URL, sign_request
 from .ttencrypt import compute_x_ss_stub, encode_dd6_tt_info_url, maybe_encrypt_body, tt_decrypt
 from .client import TikTokClient
+from .apk_spec import get_apk_version_spec
 from .hardware_dna import (
     AUTHENTIC_OEM_SPECS,
+    _SOC_HARDWARE_PROFILES,
     TemporalAnchor,
     compute_hardware_dna_hash,
     compute_sim_dna_hash,
@@ -243,6 +245,13 @@ class DeviceProfile:
     user_period: int = 0
     device_age_days: int = 0
     real_height_px: int = 0
+    app_version: str = ""
+    channel: str = "googleplay"
+    kernel_version: str = ""
+    build_host: str = ""
+    build_user: str = ""
+    build_date_utc: int = 0
+    session_cold_start_sec: int = 0
 
     @property
     def effective_apk_last_update_time(self) -> int:
@@ -287,6 +296,47 @@ class DeviceProfile:
         """Return the 64-char SHA-256 digest of this device's removable SIM & mobile radio state."""
         return compute_sim_dna_hash(self)
 
+    def _resolve_kernel_version(self) -> str:
+        explicit = str(getattr(self, "kernel_version", "") or "").strip()
+        if explicit:
+            return explicit
+        model_low = (self.device_model or "").strip().lower()
+        board_low = (self.soc_board or "").strip().lower()
+        for oem in get_authentic_oem_pool():
+            if (model_low and oem.model.lower() == model_low) or (board_low and oem.soc_board.lower() == board_low):
+                if oem.kernel_version:
+                    return oem.kernel_version
+        os_major = "".join(ch for ch in str(self.os_version or "14").split(".")[0] if ch.isdigit()) or "14"
+        return f"6.1.57-android{os_major}-11-g8d713f9e"
+
+    def _resolve_build_host_user(self) -> tuple[str, str]:
+        host = str(getattr(self, "build_host", "") or "").strip()
+        user = str(getattr(self, "build_user", "") or "").strip()
+        if host and user:
+            return host, user
+        import hashlib
+        brand_low = (self.device_brand or self.device_manufacturer or "").strip().lower()
+        tag = hashlib.sha256(f"{self.device_model}|{self.rom_version}".encode("utf-8")).hexdigest()[:4]
+        if any(k in brand_low for k in ("xiaomi", "poco", "redmi")):
+            return host or "pangu-build-component-system", user or "builder"
+        if "samsung" in brand_low:
+            return host or f"SWDD{int(tag, 16) % 9000 + 1000}", user or "dpi"
+        if "google" in brand_low:
+            return host or f"abfarm-{tag}", user or "android-build"
+        return host or f"build-{tag}", user or "android-build"
+
+    def _resolve_build_date_utc(self) -> int:
+        explicit = int(getattr(self, "build_date_utc", 0) or 0)
+        if explicit > 0:
+            return explicit
+        from datetime import datetime, timezone
+        patch = str(self.security_patch or "").strip()
+        try:
+            dt = datetime.strptime(patch[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return max(1_600_000_000, int(dt.timestamp()) - 4 * 86_400)
+        except Exception:
+            return 1_719_360_000
+
     def to_unidbg_device_profile(
         self,
         *,
@@ -308,16 +358,31 @@ class DeviceProfile:
         code_low = (self.device_code or "").strip().lower()
         if "google" in mfr_low or board_low in ("zuma", "zumapro", "gs201", "gs101", "husky", "shiba", "cheetah", "panther"):
             hw_name = code_low or board_low or "husky"
-            cpu_hw = "Google Tensor G3" if board_low in ("zuma", "husky", "shiba") else "Google Tensor"
+            soc_row = _SOC_HARDWARE_PROFILES.get(board_low)
+            cpu_hw = soc_row[1] if soc_row else ("Google Tensor G3" if board_low in ("zuma", "husky", "shiba") else "Google Tensor")
         elif board_low.startswith("mt") or "mediatek" in (self.gl_vendor or "").lower():
             hw_name = board_low or "mt6989"
-            cpu_hw = (self.soc_board or "MT6989").upper()
-        elif board_low.startswith(("s5e", "exynos")) or "exynos" in board_low:
+            soc_row = _SOC_HARDWARE_PROFILES.get(board_low)
+            cpu_hw = soc_row[1] if soc_row else (self.soc_board or "MT6989").upper()
+        elif board_low.startswith(("s5e", "exynos", "erd")) or "exynos" in board_low:
             hw_name = board_low or "s5e9945"
-            cpu_hw = f"Samsung {self.soc_board or 'Exynos'}"
+            soc_row = _SOC_HARDWARE_PROFILES.get(board_low)
+            cpu_hw = soc_row[1] if soc_row else f"Samsung {self.soc_board or 'Exynos'}"
         else:
             hw_name = "qcom"
-            cpu_hw = "Qualcomm Technologies, Inc SM8650"
+            soc_row = _SOC_HARDWARE_PROFILES.get(board_low)
+            if soc_row:
+                cpu_hw = soc_row[1]
+            elif board_low:
+                cpu_hw = f"Qualcomm Technologies, Inc {board_low.upper()}"
+            else:
+                cpu_hw = f"Qualcomm Technologies, Inc {(self.device_code or self.device_model).upper()}"
+        spec = get_apk_version_spec(getattr(self, "app_version", "") or None)
+        eff_channel = str(getattr(self, "channel", "") or spec.channel)
+        eff_kernel = self._resolve_kernel_version()
+        eff_host, eff_user = self._resolve_build_host_user()
+        eff_build_date = self._resolve_build_date_utc()
+        net_type = 20 if (self.access or "").lower() == "5g" or "5g" in (self.ac2 or "").lower() or board_low.startswith(("sm7", "sm8", "pine", "kalama", "taro", "mt69", "s5e99", "zuma", "gs")) else 13
         out: dict[str, Any] = {
             "brand": self.device_brand,
             "manufacturer": self.device_manufacturer,
@@ -325,21 +390,46 @@ class DeviceProfile:
             "device": self.device_code or self.device_model,
             "product": self.device_product or self.device_model,
             "hardware": hw_name,
-            "board": self.soc_board or "pineapple",
+            "board": self.soc_board or (self.device_code or "taro"),
             "cpuHardware": cpu_hw,
             "fingerprint": self.build_fingerprint,
             "buildId": self.rom,
             "display": self.rom_version or self.rom,
+            "incremental": self.rom_version or self.rom,
+            "buildHost": eff_host,
+            "buildUser": eff_user,
+            "buildDateUtc": eff_build_date,
             "osRelease": self.os_version,
             "sdkInt": int(self.os_api),
             "securityPatch": self.security_patch or "2024-07-01",
             "hostAbi": self.cpu_abi,
+            "cpuArch": "aarch64" if "64" in (self.cpu_abi or "arm64-v8a") else "arm",
+            "cpuCores": 8,
+            "kernelVersion": eff_kernel,
             "androidId": self.openudid,
             "deviceId": device_id,
             "installId": install_id,
+            "appVersion": spec.app_version,
+            "versionCode": spec.version_code,
+            "manifestVersionCode": spec.manifest_version_code,
+            "channel": eff_channel,
+            "packageName": spec.package_name,
+            "appId": str(spec.app_id),
+            "sdkVersionStr": spec.sdk_version_str,
+            "apkSigHashMd5": self.sig_hash or spec.apk_sig_hash_md5,
+            "apkSignatureHex": spec.apk_signature_hex,
+            "msSettingsAndroid": spec.default_ms_settings,
             "simOperator": self.mcc_mnc,
             "networkOperatorName": self.carrier,
             "simCountryIso": (self.sim_region or self.region).lower(),
+            "region": self.region,
+            "carrier": self.carrier,
+            "access": self.access or "wifi",
+            "phoneType": 1,
+            "networkType": net_type,
+            "tzName": self.tz_name,
+            "tzOffsetSec": int(self.tz_offset),
+            "language": self.language,
             "imei": self.imei,
             "widthPixels": int(self.width_px),
             "heightPixels": int(self.height_px),
@@ -354,6 +444,8 @@ class DeviceProfile:
         }
         if self.ram_total_kb and int(self.ram_total_kb) > 0:
             out["ramTotalKb"] = int(self.ram_total_kb)
+        if self.session_cold_start_sec and int(self.session_cold_start_sec) > 0:
+            out["coldStartSec"] = int(self.session_cold_start_sec)
         if sign_seq > 0:
             out["signSeq"] = int(sign_seq)
         return out
@@ -619,6 +711,9 @@ def generate_realistic_device(
         imu_chip_name=_imu_chip_from_inventory(oem.sensor_inventory),
         access=access_val,
         ac2=ac2_val,
+        kernel_version=oem.kernel_version,
+        sig_hash=get_apk_version_spec(None).apk_sig_hash_md5,
+        release_build=get_apk_version_spec(None).release_build,
         apk_last_update_time=last_update_ms,
         user_period=user_period_val,
         device_age_days=max(0, int(age_days)),
@@ -656,10 +751,11 @@ class TikTokDeviceRegistrar:
 
     @staticmethod
     def _format_ua(profile: DeviceProfile) -> str:
+        spec = get_apk_version_spec(getattr(profile, "app_version", "") or None)
         return (
-            f"com.zhiliaoapp.musically/2023605040 "
+            f"{spec.package_name}/{spec.version_code} "
             f"(Linux; U; Android {profile.os_version}; {profile.language}; "
-            f"{profile.device_model}; Build/{profile.rom};tt-ok/3.12.13.4-tiktok)"
+            f"{profile.device_model}; Build/{profile.rom};tt-ok/{spec.tt_ok_version})"
         )
 
     def build_register_payload_dict(
@@ -723,14 +819,14 @@ class TikTokDeviceRegistrar:
             "aid": self.client.aid,
             "release_build": profile.release_build,
             "custom": custom_bundle,
-            "package": "com.zhiliaoapp.musically",
-            "app_version": "36.5.4",
+            "package": (reg_spec := get_apk_version_spec(getattr(profile, "app_version", "") or None)).package_name,
+            "app_version": reg_spec.app_version,
             "app_version_minor": "",
-            "version_code": 2023605040,
-            "update_version_code": 2023605040,
-            "manifest_version_code": 2023605040,
+            "version_code": reg_spec.version_code,
+            "update_version_code": reg_spec.version_code,
+            "manifest_version_code": reg_spec.manifest_version_code,
             "display_name": "TikTok",
-            "sig_hash": profile.sig_hash,
+            "sig_hash": profile.sig_hash or reg_spec.apk_sig_hash_md5,
             "cdid": profile.cdid,
             "device_platform": "android",
             "req_id": rid,
@@ -760,22 +856,22 @@ class TikTokDeviceRegistrar:
                 {
                     "display_density_v2": profile.display_density_v2,
                     "resolution_v2": profile.resolution_v2_hxw,
-                    "ab_version": "36.5.4",
+                    "ab_version": reg_spec.app_version,
                     "app_name": "musical_ly",
-                    "tweaked_channel": "googleplay",
-                    "git_hash": "81c34bf",
-                    "sdk_version_code": 2050090,
+                    "tweaked_channel": getattr(profile, "channel", "") or reg_spec.channel,
+                    "git_hash": reg_spec.git_hash,
+                    "sdk_version_code": reg_spec.app_sdk_version_code,
                     "sdk_target_version": 30,
-                    "sdk_version": "2.5.0",
+                    "sdk_version": reg_spec.app_sdk_version,
                     "sdk_flavor": "i18nInner",
                 }
             )
         else:
             header.update(
                 {
-                    "git_hash": "78b0c0b",
+                    "git_hash": reg_spec.legacy_git_hash,
                     "sdk_target_version": 29,
-                    "sdk_version": "3.10.3-tiktok.1",
+                    "sdk_version": reg_spec.bd_did_sdk_version,
                     "sdk_flavor": "global",
                     "device_category": profile.device_category,
                 }
@@ -839,11 +935,11 @@ class TikTokDeviceRegistrar:
             ("channel", "googleplay"),
             ("aid", str(self.client.aid)),
             ("app_name", "musical_ly"),
-            ("version_code", "360504"),
-            ("version_name", "36.5.4"),
-            ("manifest_version_code", "2023605040"),
-            ("update_version_code", "2023605040"),
-            ("ab_version", "36.5.4"),
+            ("version_code", (q_spec := get_apk_version_spec(getattr(profile, "app_version", "") or None)).short_version_code),
+            ("version_name", q_spec.app_version),
+            ("manifest_version_code", str(q_spec.manifest_version_code)),
+            ("update_version_code", str(q_spec.version_code)),
+            ("ab_version", q_spec.app_version),
             ("resolution", profile.resolution_wxh_star),
             ("dpi", str(profile.dpi)),
             ("device_type", profile.device_model),
@@ -867,7 +963,7 @@ class TikTokDeviceRegistrar:
             ("uoo", str(profile.gaid_limited)),
             ("op_region", profile.region),
             ("timezone_offset", str(profile.tz_offset)),
-            ("build_number", "36.5.4"),
+            ("build_number", q_spec.app_version),
             ("host_abi", profile.cpu_abi),
             ("locale", profile.language),
             ("region", profile.region),
@@ -909,11 +1005,11 @@ class TikTokDeviceRegistrar:
                 ("channel", "googleplay"),
                 ("aid", str(self.client.aid)),
                 ("app_name", "musical_ly"),
-                ("version_code", "360504"),
-                ("version_name", "36.5.4"),
+                ("version_code", (a_spec := get_apk_version_spec(getattr(profile, "app_version", "") or None)).short_version_code),
+                ("version_name", a_spec.app_version),
                 ("device_platform", "android"),
                 ("os", "android"),
-                ("ab_version", "36.5.4"),
+                ("ab_version", a_spec.app_version),
                 ("ssmix", "a"),
                 ("device_type", profile.device_model),
                 ("device_brand", profile.device_brand),
@@ -921,10 +1017,10 @@ class TikTokDeviceRegistrar:
                 ("os_api", str(profile.os_api)),
                 ("os_version", profile.os_version),
                 ("openudid", profile.openudid),
-                ("manifest_version_code", "2023605040"),
+                ("manifest_version_code", str(a_spec.manifest_version_code)),
                 ("resolution", profile.resolution_wxh_star),
                 ("dpi", str(profile.dpi)),
-                ("update_version_code", "2023605040"),
+                ("update_version_code", str(a_spec.version_code)),
                 ("_rticket", str(now_ms)),
                 ("is_pad", str(profile.is_pad)),
                 ("app_type", "normal"),
@@ -940,7 +1036,7 @@ class TikTokDeviceRegistrar:
                 ("uoo", str(profile.gaid_limited)),
                 ("op_region", eff_region),
                 ("timezone_offset", str(profile.tz_offset)),
-                ("build_number", "36.5.4"),
+                ("build_number", a_spec.app_version),
                 ("host_abi", profile.cpu_abi),
                 ("locale", profile.language),
                 ("region", eff_region),
@@ -985,6 +1081,7 @@ class TikTokDeviceRegistrar:
                 use_unidbg=self.use_unidbg,
                 ttencrypt_url=self.client.ttencrypt_url,
                 fallback_python=self.fallback_python,
+                os_api=profile.os_api,
             )
             content_type = "application/octet-stream;tt-data=a"
             sign_data = ""
@@ -1004,8 +1101,13 @@ class TikTokDeviceRegistrar:
             has_session=False,
             sign_seq=max(1, cur_seq),
         )
-        cold_s = max(1, now_s - 2)
         dna_seed = int(profile.hardware_dna_hash[:8], 16)
+        cold_offset = 1 + (dna_seed % 5)
+        cold_s = (
+            int(profile.session_cold_start_sec)
+            if int(getattr(profile, "session_cold_start_sec", 0) or 0) > 0
+            else max(1, now_s - cold_offset)
+        )
         unidbg_prof["coldStartSec"] = cold_s
         unidbg_prof["uptimeSec"] = 900 + (dna_seed % 6300)
         unidbg_prof["requestTimestampMs"] = now_ms
@@ -1222,7 +1324,12 @@ class TikTokDeviceRegistrar:
             device_id=device_id, install_id=install_id, has_session=False, sign_seq=max(1, cur_seq)
         )
         dna_seed = int(profile.hardware_dna_hash[:8], 16)
-        act_prof["coldStartSec"] = max(1, now_s - 3)
+        act_offset = 2 + (dna_seed % 5)
+        act_prof["coldStartSec"] = (
+            int(profile.session_cold_start_sec)
+            if int(getattr(profile, "session_cold_start_sec", 0) or 0) > 0
+            else max(1, now_s - act_offset)
+        )
         act_prof["uptimeSec"] = 900 + (dna_seed % 6300) + 1
         act_prof["requestTimestampMs"] = now_ms
         if sec_tok:

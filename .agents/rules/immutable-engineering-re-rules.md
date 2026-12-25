@@ -50,3 +50,18 @@ Khi lập trình giả lập hoặc gửi gói tin (HTTP/HTTPS, WebSocket, TCP/U
    - Timestamp, nonce, device ID, session token, và hàm băm/ký phải lấy từ đúng dữ liệu đầu vào thực tế của request đó.
 6. **Kiểm chứng Đối chiếu (Differential Check)**:
    - Bắt buộc đối chiếu raw request của code tự viết với raw request bắt được từ APK gốc (qua mitmproxy / Frida hook) để xác nhận khớp hoàn toàn về cấu trúc, số liệu và phản hồi từ server.
+
+---
+
+## 5. Luật Thép Chữ Ký Động, Đối Chiếu Thiết Bị Thực & Sạch Dấu Vết Ảo Hóa (`LAW-020`)
+
+1. **Phân Tách Bất Biến APK & Cấm Hardcode Tham Số Động (`ApkVersionSignatureSpec`)**:
+   - **Cấm** hardcode cố định dữ liệu phụ thuộc thiết bị, phiên, thời gian hoặc môi trường (`"Pixel 7"` fallback, `DEFAULT_MS_SETTINGS_ANDROID`, `coldStartSec`, `uptimeSec`, `header_count`, `sign_seq`, `f20..f36`, `WifiInfo.getBSSID="02:00:00:00:00:00"`, nhiệt độ/điện áp pin tĩnh, CPU ticks bất biến, `cpuHardware="SM8650"` cho mọi SoC, `AndroidResolver(23)` cố định, hay `warmupSigns()` cứng host/UA).
+   - Các hằng số mật mã/chứng chỉ thuộc về nhị phân APK (`DEFAULT_SIGN_KEY`, `GORGON_TABLE_V52`, `license_id`, `METASEC_LICENSE`, `CERT_MUSICAL_LY_907B_HEX`) bắt buộc khóa khớp **1:1** theo từng bản APK trong `ApkVersionSignatureSpec` (`appVersion ↔ versionCode ↔ sdkVersionStr ↔ libmetasec_ov.so ↔ apkSignatureHex`), tuyệt đối không trộn lẫn thông số `36.5.4` vào request `40.1.4`/`47.1.1`.
+   - Cơ chế chưa hoàn tất dịch ngược trên đường `fast`/WASM (`mode_tag=0x50000`, `0005` `pre[12:16]`, `tc\x05\x10\x00\x00`) không được giả mạo sai lệch mà phải định tuyến qua Unidbg `native` cho tới khi RE/parity đạt chuẩn.
+2. **Đối Chiếu Thiết Bị Thực 2 Tầng (`Real-Device Differential Gate`)**:
+   - Mọi chỉnh sửa signer (`unidbg-signer`, `src/signer.py`, `src/ttencrypt.py`, `crates/mobile-crypto`) bắt buộc đối chiếu với thiết bị Android thực (`POCO F5`) hoặc capture sạch: **(a)** tái bơm `nonce`/`rb` để verify bit-exact ở các lớp hỗ trợ, và **(b)** giải mã protobuf/payload để diff từng field nghiệp vụ thay vì so chuỗi Base64 ngẫu nhiên.
+3. **Sạch Dấu Vết Ảo Hóa Chữ Ký (`Zero Virtualization & Anti-Unidbg Leaks`)**:
+   - Đồng bộ nhất quán PID/TID/UID giữa Linux syscall (`getpid`, `getppid`, `gettid`, `getuid`, `geteuid`), Java JNI (`Process.myPid()`), và `/proc/self/status` + `/proc/self/stat`.
+   - Phản chiếu địa chỉ bộ nhớ `[stack]`, `libc.so`, `linker64`, `libEncryptor.so` thật đang map trong Unidbg vào `/proc/self/maps` để triệt tiêu lỗi `stack memory ... can't not read` và `linker sym not found`.
+   - Hỗ trợ đầy đủ `readlinkat` & VFS cho `/proc/self/exe` (`-> /system/bin/app_process64`), `/proc/self/fd/*`, `/data/*`, và `base.apk` (`sourceDir`) khớp DER; kiểm soát `0` lỗi `[main]E/METASEC` và `0` `[IO-MISS]` trọng yếu qua `tests/test_unidbg_anti_virtualization.py` và full-suite `pytest tests/`.

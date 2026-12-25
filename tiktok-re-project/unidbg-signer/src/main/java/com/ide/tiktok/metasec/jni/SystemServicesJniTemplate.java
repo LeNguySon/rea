@@ -18,18 +18,67 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.spec.ECGenParameterSpec;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class SystemServicesJniTemplate implements JniMockTemplate {
     private static final String NAME = "SystemServicesJniTemplate";
     private static final int MAX_CACHED_EC_KEYS = 4096;
-    private static final ConcurrentHashMap<String, KeyPair> EC_KEYS_BY_DEVICE = new ConcurrentHashMap<>();
+    private static final String WIDEVINE_UUID = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
+    private static final String CLEARKEY_UUID = "e2719d58-a985-b3c9-781a-b030af78d30e";
+    private static final DateTimeFormatter ASN1_UTC_TIME =
+            DateTimeFormatter.ofPattern("yyMMdd000000'Z'").withZone(ZoneOffset.UTC);
+    private static final Map<String, KeyPair> EC_KEYS_BY_DEVICE = Collections.synchronizedMap(
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, KeyPair> eldest) {
+                    return size() > MAX_CACHED_EC_KEYS;
+                }
+            });
+    private static final ConcurrentHashMap<String, Set<String>> KEYSTORE_ALIASES_BY_DEVICE = new ConcurrentHashMap<>();
+    private static final ThreadLocal<String> PENDING_KEYSTORE_ALIAS = new ThreadLocal<>();
     private static final byte[] ECDSA_SHA256_ALG_DER = new byte[] {
             0x30, 0x0a, 0x06, 0x08, 0x2a, (byte) 0x86, 0x48, (byte) 0xce, 0x3d, 0x04, 0x03, 0x02
     };
+
+    private static final class DeterministicSecureRandom extends SecureRandom {
+        private byte[] state;
+        private int cursor;
+
+        DeterministicSecureRandom(byte[] seed) {
+            this.state = seed.clone();
+            this.cursor = seed.length;
+        }
+
+        @Override
+        public synchronized void nextBytes(byte[] bytes) {
+            try {
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                int outPos = 0;
+                while (outPos < bytes.length) {
+                    if (this.cursor >= this.state.length) {
+                        this.state = md.digest(this.state);
+                        this.cursor = 0;
+                    }
+                    int take = Math.min(bytes.length - outPos, this.state.length - this.cursor);
+                    System.arraycopy(this.state, this.cursor, bytes, outPos, take);
+                    outPos += take;
+                    this.cursor += take;
+                }
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
 
     private static String deviceEcCacheKey(DeviceProfileConfig p) {
         if (p == null) {
@@ -46,23 +95,22 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         if (existing != null) {
             return existing;
         }
-        if (EC_KEYS_BY_DEVICE.size() >= MAX_CACHED_EC_KEYS) {
-            EC_KEYS_BY_DEVICE.clear();
+        try {
+            byte[] seed = MessageDigest.getInstance("SHA-256")
+                    .digest((key + ":ec-p256-v1").getBytes(StandardCharsets.UTF_8));
+            KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+            kpg.initialize(new ECGenParameterSpec("secp256r1"), new DeterministicSecureRandom(seed));
+            KeyPair generated = kpg.generateKeyPair();
+            EC_KEYS_BY_DEVICE.put(key, generated);
+            return generated;
+        } catch (Exception e) {
+            throw new IllegalStateException("EC key generation failed", e);
         }
-        return EC_KEYS_BY_DEVICE.computeIfAbsent(key, ignored -> {
-            try {
-                KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
-                kpg.initialize(new ECGenParameterSpec("secp256r1"));
-                return kpg.generateKeyPair();
-            } catch (Exception e) {
-                throw new IllegalStateException("EC key generation failed", e);
-            }
-        });
     }
 
     public static byte[] buildX509CertificateDer(DeviceProfileConfig p, KeyPair kp) {
         try {
-            String cn = (p != null && p.model != null && !p.model.isEmpty()) ? ("AndroidKeystore-" + p.model) : "AndroidKeystore";
+            String cn = "Android Keystore Key";
             byte[] serialHash = MessageDigest.getInstance("SHA-256")
                     .digest((deviceEcCacheKey(p) + ":x509").getBytes(StandardCharsets.UTF_8));
             byte[] serialRaw = new byte[8];
@@ -71,13 +119,18 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
             if (serialRaw[0] == 0) {
                 serialRaw[0] = 0x01;
             }
+            long installMs = p != null ? p.effectiveFirstInstallTimeMs() : System.currentTimeMillis();
+            Instant notBeforeInst = Instant.ofEpochMilli(Math.max(1_577_836_800_000L, installMs - 86_400_000L));
+            Instant notAfterInst = notBeforeInst.plusSeconds(15L * 365L * 86_400L);
+            String notBefore = ASN1_UTC_TIME.format(notBeforeInst);
+            String notAfter = ASN1_UTC_TIME.format(notAfterInst);
             byte[] version = derTlv(0xA0, derTlv(0x02, new byte[] { 0x02 }));
             byte[] serial = derTlv(0x02, new BigInteger(1, serialRaw).toByteArray());
             byte[] cnOid = derTlv(0x06, new byte[] { 0x55, 0x04, 0x03 });
             byte[] name = derTlv(0x30, derTlv(0x31, derTlv(0x30, concat(cnOid, derTlv(0x0C, cn.getBytes(StandardCharsets.UTF_8))))));
             byte[] validity = derTlv(0x30, concat(
-                    derTlv(0x17, "240101000000Z".getBytes(StandardCharsets.US_ASCII)),
-                    derTlv(0x17, "390101000000Z".getBytes(StandardCharsets.US_ASCII))));
+                    derTlv(0x17, notBefore.getBytes(StandardCharsets.US_ASCII)),
+                    derTlv(0x17, notAfter.getBytes(StandardCharsets.US_ASCII))));
             byte[] kuExt = derTlv(0x30, concat(
                     derTlv(0x06, new byte[] { 0x55, 0x1D, 0x0F }),
                     derTlv(0x01, new byte[] { (byte) 0xFF }),
@@ -183,11 +236,16 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                         || sig.startsWith("android/provider/Settings$Global->getInt(")
                         || sig.startsWith("android/provider/Settings$System->getInt("),
                 (vm, c, s, a) -> {
+                    DeviceProfileConfig p = ctx.profile();
                     String kName = a != null && a.getObjectArg(1) instanceof StringObject so ? so.getValue() : "";
+                    int[] timeouts = new int[] { 30000, 60000, 120000, 300000 };
+                    int pidSeed = Math.abs(p.effectivePid());
                     int val = switch (kName) {
-                        case "screen_brightness" -> 128;
-                        case "screen_brightness_mode", "auto_time", "auto_time_zone", "wifi_on", "accelerometer_rotation" -> 1;
-                        case "screen_off_timeout" -> 60000;
+                        case "screen_brightness" -> 64 + (pidSeed % 160);
+                        case "screen_brightness_mode", "auto_time", "auto_time_zone", "accelerometer_rotation" -> 1;
+                        case "wifi_on" -> p.isCellularActive() ? 0 : 1;
+                        case "mobile_data" -> p.isCellularActive() ? 1 : 0;
+                        case "screen_off_timeout" -> timeouts[pidSeed % timeouts.length];
                         default -> 0;
                     };
                     return JniDispatchResult.handled(val);
@@ -257,12 +315,29 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                 (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/net/wifi/WifiInfo", new DvmClass[0]).newObject(ctx.profile())));
         r.onBooleanMethod(NAME, "android/net/wifi/WifiManager->isWifiEnabled()Z", (vm, o, s, a) -> JniDispatchResult.handled(!ctx.profile().isCellularActive()));
         r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getSSID()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, ctx.profile().effectiveWifiSsid())));
-        r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getBSSID()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, "02:00:00:00:00:00")));
-        r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getMacAddress()Ljava/lang/String;", (vm, o, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, "02:00:00:00:00:00")));
+        r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getBSSID()Ljava/lang/String;", (vm, o, s, a) -> {
+            DeviceProfileConfig p = ctx.profile();
+            return JniDispatchResult.handled(new StringObject((VM) vm, p.effectiveWifiBssid()));
+        });
+        r.onObjectMethod(NAME, "android/net/wifi/WifiInfo->getMacAddress()Ljava/lang/String;", (vm, o, s, a) -> {
+            DeviceProfileConfig p = ctx.profile();
+            return JniDispatchResult.handled(new StringObject((VM) vm, p.effectiveWifiMac()));
+        });
         r.onIntMethod(NAME, "android/net/wifi/WifiInfo->getRssi()I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().effectiveWifiRssi()));
 
         // BatteryManager, PowerManager & AudioManager
-        r.onIntMethod(NAME, "android/os/BatteryManager->getIntProperty(I)I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().effectiveBatteryLevel()));
+        r.onIntMethod(NAME, "android/os/BatteryManager->getIntProperty(I)I", (vm, o, s, a) -> {
+            DeviceProfileConfig p = ctx.profile();
+            int propId = a != null ? a.getIntArg(0) : 4;
+            int out = switch (propId) {
+                case 1 -> p.effectiveBatteryChargeUah();
+                case 2, 3 -> p.effectiveBatteryCurrentUa();
+                case 4 -> p.effectiveBatteryLevel();
+                case 6 -> 3;
+                default -> 0;
+            };
+            return JniDispatchResult.handled(out);
+        });
         r.onBooleanMethod(NAME, "android/os/PowerManager->isInteractive()Z", (vm, o, s, a) -> JniDispatchResult.handled(true));
         r.onBooleanMethod(NAME, "android/os/PowerManager->isScreenOn()Z", (vm, o, s, a) -> JniDispatchResult.handled(true));
         r.onIntMethod(NAME, "android/media/AudioManager->getStreamVolume(I)I", (vm, o, s, a) -> JniDispatchResult.handled(ctx.profile().effectiveStreamVolume()));
@@ -407,16 +482,24 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         r.onStaticIntField(NAME, "android/graphics/ImageFormat->JPEG:I", (vm, c, s) -> JniDispatchResult.handled(256));
         r.onStaticIntField(NAME, "android/graphics/ImageFormat->YUV_420_888:I", (vm, c, s) -> JniDispatchResult.handled(35));
         r.onObjectMethod(NAME, "android/hardware/camera2/params/StreamConfigurationMap->getOutputSizes(I)[Landroid/util/Size;", (vm, o, s, a) -> {
+            DeviceProfileConfig p = ctx.profile();
+            int[] maxDims = (p.model != null && (p.model.contains("S92") || p.model.contains("Ultra")))
+                    ? new int[] { 4080, 3060 }
+                    : new int[] { 4000, 3000 };
             DvmClass szCls = vm.resolveClass("android/util/Size");
             return JniDispatchResult.handled(new ArrayObject(
-                    szCls.newObject(new int[] { 4000, 3000 }),
+                    szCls.newObject(maxDims),
                     szCls.newObject(new int[] { 1920, 1080 }),
                     szCls.newObject(new int[] { 1280, 720 })));
         });
         r.onObjectMethod(NAME, "android/hardware/camera2/params/StreamConfigurationMap->getOutputSizes(Ljava/lang/Class;)[Landroid/util/Size;", (vm, o, s, a) -> {
+            DeviceProfileConfig p = ctx.profile();
+            int[] maxDims = (p.model != null && (p.model.contains("S92") || p.model.contains("Ultra")))
+                    ? new int[] { 4080, 3060 }
+                    : new int[] { 4000, 3000 };
             DvmClass szCls = vm.resolveClass("android/util/Size");
             return JniDispatchResult.handled(new ArrayObject(
-                    szCls.newObject(new int[] { 4000, 3000 }),
+                    szCls.newObject(maxDims),
                     szCls.newObject(new int[] { 1920, 1080 })));
         });
         r.onObjectMethod(NAME, "android/util/Range->getLower()Ljava/lang/Comparable;", (vm, o, s, a) -> {
@@ -456,8 +539,11 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
             r.onStaticObjectField(NAME, "android/media/MediaDrm->" + mp[0] + ":Ljava/lang/String;",
                     (vm, c, s) -> JniDispatchResult.handled(new StringObject((VM) vm, mp[1])));
         }
-        r.onStaticBooleanMethod(NAME, "android/media/MediaDrm->isCryptoSchemeSupported(Ljava/util/UUID;)Z",
-                (vm, c, s, a) -> JniDispatchResult.handled(true));
+        r.onStaticBooleanMethod(NAME, "android/media/MediaDrm->isCryptoSchemeSupported(Ljava/util/UUID;)Z", (vm, c, s, a) -> {
+            DvmObject<?> uObj = a != null ? a.getObjectArg(0) : null;
+            String uuidStr = uObj != null && uObj.getValue() != null ? String.valueOf(uObj.getValue()).toLowerCase(java.util.Locale.ROOT) : "";
+            return JniDispatchResult.handled(WIDEVINE_UUID.equals(uuidStr) || CLEARKEY_UUID.equals(uuidStr));
+        });
         r.onObjectMethod(NAME, "android/media/MediaDrm->getPropertyByteArray(Ljava/lang/String;)[B", (vm, o, s, a) -> {
             String prop = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
             byte[] val = new byte[32];
@@ -470,9 +556,11 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         });
         r.onObjectMethod(NAME, "android/media/MediaDrm->getPropertyString(Ljava/lang/String;)Ljava/lang/String;", (vm, o, s, a) -> {
             String prop = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
+            int sdk = ctx.profile().sdkInt;
+            String cdmVer = sdk >= 34 ? "17.0.0" : (sdk == 33 ? "16.0.0" : (sdk >= 31 ? "15.0.0" : "14.0.0"));
             String v = switch (prop) {
                 case "vendor" -> "Google";
-                case "version" -> "17.0.0";
+                case "version" -> cdmVer;
                 case "description" -> "Widevine CDM";
                 case "algorithms" -> "AES/CBC/NoPadding,HmacSHA256";
                 case "securityLevel" -> "L1";
@@ -508,8 +596,13 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
             r.onStaticIntField(NAME, "android/security/keystore/KeyProperties->" + kp.getKey() + ":I",
                     (vm, c, s) -> JniDispatchResult.handled(kp.getValue()));
         }
-        r.onNewObject(NAME, "android/security/keystore/KeyGenParameterSpec$Builder-><init>(Ljava/lang/String;I)V",
-                (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/security/keystore/KeyGenParameterSpec$Builder").newObject("builder")));
+        r.onNewObject(NAME, "android/security/keystore/KeyGenParameterSpec$Builder-><init>(Ljava/lang/String;I)V", (vm, c, s, a) -> {
+            String alias = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
+            if (alias != null && !alias.isEmpty()) {
+                PENDING_KEYSTORE_ALIAS.set(alias);
+            }
+            return JniDispatchResult.handled(vm.resolveClass("android/security/keystore/KeyGenParameterSpec$Builder").newObject(alias));
+        });
         r.onNewObject(NAME, "java/security/spec/ECGenParameterSpec-><init>(Ljava/lang/String;)V", (vm, c, s, a) -> {
             String curve = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "secp256r1";
             return JniDispatchResult.handled(vm.resolveClass("java/security/spec/ECGenParameterSpec").newObject(curve));
@@ -517,14 +610,22 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         r.onObjectMethodMatching(NAME, sig -> sig.startsWith("android/security/keystore/KeyGenParameterSpec$Builder->set")
                         && sig.endsWith(")Landroid/security/keystore/KeyGenParameterSpec$Builder;"),
                 (vm, o, s, a) -> JniDispatchResult.handled(o));
-        r.onObjectMethod(NAME, "android/security/keystore/KeyGenParameterSpec$Builder->build()Landroid/security/keystore/KeyGenParameterSpec;",
-                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/security/keystore/KeyGenParameterSpec").newObject("spec")));
+        r.onObjectMethod(NAME, "android/security/keystore/KeyGenParameterSpec$Builder->build()Landroid/security/keystore/KeyGenParameterSpec;", (vm, o, s, a) -> {
+            String alias = o != null && o.getValue() instanceof String str ? str : "";
+            if (!alias.isEmpty()) {
+                PENDING_KEYSTORE_ALIAS.set(alias);
+            }
+            return JniDispatchResult.handled(vm.resolveClass("android/security/keystore/KeyGenParameterSpec").newObject(alias));
+        });
         r.onStaticObjectMethod(NAME, "java/security/KeyStore->getInstance(Ljava/lang/String;)Ljava/security/KeyStore;",
                 (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/KeyStore").newObject("AndroidKeyStore")));
         r.onVoidMethodMatching(NAME, sig -> sig.startsWith("java/security/KeyStore->") && sig.endsWith(")V"),
                 (vm, c, s, a) -> JniDispatchResult.handled(null));
-        r.onBooleanMethod(NAME, "java/security/KeyStore->containsAlias(Ljava/lang/String;)Z",
-                (vm, o, s, a) -> JniDispatchResult.handled(false));
+        r.onBooleanMethod(NAME, "java/security/KeyStore->containsAlias(Ljava/lang/String;)Z", (vm, o, s, a) -> {
+            String alias = a != null && a.getObjectArg(0) instanceof StringObject so ? so.getValue() : "";
+            Set<String> aliases = KEYSTORE_ALIASES_BY_DEVICE.get(deviceEcCacheKey(ctx.profile()));
+            return JniDispatchResult.handled(aliases != null && aliases.contains(alias));
+        });
         r.onObjectMethod(NAME, "java/security/KeyStore->getCertificateChain(Ljava/lang/String;)[Ljava/security/cert/Certificate;", (vm, o, s, a) -> {
             DeviceProfileConfig p = ctx.profile();
             KeyPair kp = getOrCreateEcKeyPairForDevice(p);
@@ -536,8 +637,17 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                 (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/KeyPairGenerator").newObject("kpg")));
         r.onVoidMethodMatching(NAME, sig -> sig.startsWith("java/security/KeyPairGenerator->") && sig.endsWith(")V"),
                 (vm, c, s, a) -> JniDispatchResult.handled(null));
-        r.onObjectMethod(NAME, "java/security/KeyPairGenerator->generateKeyPair()Ljava/security/KeyPair;",
-                (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/KeyPair").newObject(getOrCreateEcKeyPairForDevice(ctx.profile()))));
+        r.onObjectMethod(NAME, "java/security/KeyPairGenerator->generateKeyPair()Ljava/security/KeyPair;", (vm, o, s, a) -> {
+            DeviceProfileConfig p = ctx.profile();
+            String pending = PENDING_KEYSTORE_ALIAS.get();
+            if (pending != null && !pending.isEmpty()) {
+                KEYSTORE_ALIASES_BY_DEVICE
+                        .computeIfAbsent(deviceEcCacheKey(p), k -> ConcurrentHashMap.newKeySet())
+                        .add(pending);
+                PENDING_KEYSTORE_ALIAS.remove();
+            }
+            return JniDispatchResult.handled(vm.resolveClass("java/security/KeyPair").newObject(getOrCreateEcKeyPairForDevice(p)));
+        });
         r.onObjectMethod(NAME, "java/security/KeyPair->getPublic()Ljava/security/PublicKey;", (vm, o, s, a) -> {
             KeyPair kp = (o != null && o.getValue() instanceof KeyPair k) ? k : getOrCreateEcKeyPairForDevice(ctx.profile());
             return JniDispatchResult.handled(vm.resolveClass("java/security/PublicKey").newObject(kp.getPublic()));

@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from .api_catalog import _EMEA_COUNTRIES, resolve_regional_host, validate_tiktok_https_base_url
+from .apk_spec import get_apk_version_spec
 from .client import TikTokClient
 
 DEFAULT_BASE_URL = "https://api16-normal-c-useast1a.tiktokv.com"
@@ -44,6 +45,20 @@ class TikTokLookup:
             if search_base_url
             else None
         )
+        self._fallback_profile: Any = None
+
+    def _ensure_profile(self) -> Any:
+        prof = getattr(self.client, "profile", None)
+        if prof is not None:
+            return prof
+        if self._fallback_profile is None:
+            from .device_register import generate_realistic_device
+
+            self._fallback_profile = generate_realistic_device(
+                region=self.region,
+                seed=self.device_id or "lookup-default",
+            )
+        return self._fallback_profile
 
     @property
     def search_base_url(self) -> str:
@@ -63,50 +78,55 @@ class TikTokLookup:
         )
 
     def common_params(self, ts: int | None = None) -> list[tuple[str, str]]:
-        """Ordered 43 common query params matching MuMu v36.5.4 TTNet API order."""
+        """Ordered 43 common query params matching TTNet API order."""
         now = int(ts if ts is not None else time.time())
-        rticket = str(now * 1000 + 123)
+        rticket = str(now * 1000)
         last_install = str(now - 3600)
+        prof = self._ensure_profile()
+        spec = get_apk_version_spec(getattr(prof, "app_version", None))
+        channel = str(getattr(prof, "channel", "") or spec.channel)
+        access = str(getattr(prof, "access", "") or "wifi")
+        ac2 = str(getattr(prof, "ac2", "") or ("wifi5g" if access == "wifi" else access))
         return [
             ("iid", self.iid),
             ("device_id", self.device_id),
-            ("ac", "wifi"),
-            ("channel", "googleplay"),
+            ("ac", access),
+            ("channel", channel),
             ("aid", str(self.client.aid)),
             ("app_name", "musical_ly"),
-            ("version_code", "2023605040"),
-            ("version_name", "36.5.4"),
+            ("version_code", str(spec.version_code)),
+            ("version_name", spec.app_version),
             ("device_platform", "android"),
             ("os", "android"),
-            ("ab_version", "36.5.4"),
+            ("ab_version", spec.app_version),
             ("ssmix", "a"),
-            ("device_type", "Pixel 7"),
-            ("device_brand", "Google"),
+            ("device_type", str(prof.device_model)),
+            ("device_brand", str(prof.device_brand)),
             ("language", self.language),
-            ("os_api", "33"),
-            ("os_version", "13"),
-            ("openudid", self.client.profile.openudid if getattr(self.client, "profile", None) else "f1c759f526a54531"),
-            ("manifest_version_code", "2023605040"),
-            ("resolution", "1080*2400"),
-            ("dpi", "420"),
-            ("update_version_code", "2023605040"),
+            ("os_api", str(prof.os_api)),
+            ("os_version", str(prof.os_version)),
+            ("openudid", str(prof.openudid)),
+            ("manifest_version_code", str(spec.manifest_version_code)),
+            ("resolution", str(prof.resolution_wxh_star)),
+            ("dpi", str(prof.dpi)),
+            ("update_version_code", str(spec.version_code)),
             ("_rticket", rticket),
             ("is_pad", "0"),
             ("app_type", "normal"),
             ("sys_region", self.region),
             ("last_install_time", last_install),
-            ("mcc_mnc", "31001"),
-            ("timezone_name", "America/New_York"),
-            ("carrier_region_v2", "310"),
+            ("mcc_mnc", str(getattr(prof, "mcc_mnc", "") or "")),
+            ("timezone_name", str(getattr(prof, "tz_name", "") or "UTC")),
+            ("carrier_region_v2", str(getattr(prof, "carrier_region_v2", "") or "")),
             ("account_region", self.region),
             ("app_language", self.language),
             ("carrier_region", self.region),
-            ("ac2", "wifi5g"),
+            ("ac2", ac2),
             ("uoo", "0"),
             ("op_region", self.region),
-            ("timezone_offset", "-18000"),
-            ("build_number", "36.5.4"),
-            ("host_abi", "arm64-v8a"),
+            ("timezone_offset", str(prof.tz_offset)),
+            ("build_number", spec.app_version),
+            ("host_abi", str(prof.cpu_abi)),
             ("locale", self.language),
             ("region", self.region),
             ("ts", str(now)),

@@ -30,7 +30,13 @@ from src.ttencrypt import maybe_encrypt_body, resolve_unidbg_ttencrypt_url
 
 class TestMobileApiHardening(unittest.TestCase):
     def test_resolve_unidbg_url_and_ttencrypt_url_respect_env_dynamically(self) -> None:
-        with patch.dict(os.environ, {"TIKTOK_UNIDBG_URL": "http://127.0.0.1:5199/sign"}):
+        with patch.dict(
+            os.environ,
+            {
+                "TIKTOK_UNIDBG_URL": "http://127.0.0.1:5199/sign",
+                "TIKTOK_UNIDBG_TTENCRYPT_URL": "",
+            },
+        ):
             self.assertEqual(resolve_unidbg_url(), "http://127.0.0.1:5199/sign")
             self.assertEqual(resolve_unidbg_ttencrypt_url(), "http://127.0.0.1:5199/ttencrypt")
 

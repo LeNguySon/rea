@@ -74,7 +74,9 @@ def local_build_ticket_guard_v3_headers(
         "ts_sign": ts_sign,
     }
     client_b64 = base64.b64encode(
-        json.dumps(client_obj, separators=(",", ":")).encode("utf-8")
+        json.dumps(client_obj, separators=(",", ":"))
+        .replace("=", "\\u003d")
+        .encode("utf-8")
     ).decode("ascii")
     return {
         "tt-ticket-guard-version": "3",
@@ -91,7 +93,7 @@ def local_build_device_guard_headers(
     request_path: str,
     timestamp_sec: int | None = None,
     dtoken_sign: str = "",
-    iteration_version: str = "0",
+    iteration_version: str = "1",
 ) -> dict[str, str]:
     ts = timestamp_sec if timestamp_sec is not None else int(time.time())
     norm_path = request_path if request_path.startswith("/") else f"/{request_path}"
@@ -105,14 +107,18 @@ def local_build_device_guard_headers(
         "dreq_sign": dreq_sign,
     }
     b64_data = base64.b64encode(
-        json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
+        json.dumps(payload_obj, separators=(",", ":"))
+        .replace("=", "\\u003d")
+        .encode("utf-8")
     ).decode("ascii")
-    return {
-        "tt-device-guard-version": "1",
+    out = {
         "tt-device-guard-iteration-version": iteration_version,
         "tt-device-guard-client-data": b64_data,
         "tt-ticket-guard-public-key": local_export_public_key_x962_b64(seed, ec_priv),
     }
+    if iteration_version == "0":
+        out["tt-device-guard-version"] = "1"
+    return out
 
 
 def local_sign_aws4_auth(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -15,7 +16,9 @@ except ImportError:  # pragma: no cover - fallback when primp is not installed i
     primp = None  # type: ignore[assignment]
 
 from .api_catalog import serialize_canonical_headers
+from .apk_spec import get_apk_version_spec
 from .exceptions import TransportError
+from .hardware_dna import get_authentic_oem_pool
 from .protocols import ApiResponse
 from .signer import resolve_unidbg_url, sign_request
 from .transport_pipeline import (
@@ -28,10 +31,19 @@ from .transport_pipeline import (
 )
 from .ttencrypt import compute_x_ss_stub, maybe_encrypt_body, resolve_unidbg_ttencrypt_url
 
-DEFAULT_UA = (
-    "com.zhiliaoapp.musically/2023605040 "
-    "(Linux; U; Android 13; en; Pixel 7; Build/TQ3A.230901.001;tt-ok/3.12.13.4-tiktok)"
-)
+def build_default_user_agent(seed: str = "", app_version: str | None = None) -> str:
+    spec = get_apk_version_spec(app_version)
+    pool = get_authentic_oem_pool()
+    candidates = [oem for oem in pool if oem.model != "Pixel 7"] or list(pool)
+    idx = int.from_bytes(hashlib.sha256((seed or "tup-client-ua").encode("utf-8")).digest()[:4], "big") % len(candidates)
+    oem = candidates[idx]
+    return (
+        f"com.zhiliaoapp.musically/{spec.version_code} "
+        f"(Linux; U; Android {oem.os_version}; en; {oem.model}; Build/{oem.build_id};tt-ok/{spec.tt_ok_version})"
+    )
+
+
+DEFAULT_UA = build_default_user_agent(seed="tup-client-ua")
 
 
 class TikTokClient:
@@ -42,7 +54,7 @@ class TikTokClient:
         device_id: str = "",
         iid: str = "",
         aid: int = 1233,
-        user_agent: str = DEFAULT_UA,
+        user_agent: str = "",
         impersonate: str = "chrome_146",
         impersonate_os: str = "android",
         proxy: str | None = None,
@@ -54,7 +66,7 @@ class TikTokClient:
         self.device_id = device_id
         self.iid = iid
         self.aid = aid
-        self.user_agent = user_agent
+        self.user_agent = user_agent or build_default_user_agent(seed=device_id or "tup-client-ua")
         eff_sign = resolve_unidbg_url(sign_server)
         self.sign_server = eff_sign
         self.ttencrypt_url = resolve_unidbg_ttencrypt_url(eff_sign.rsplit("/", 1)[0] + "/ttencrypt")
@@ -293,6 +305,13 @@ class TikTokClient:
             headers["cookie"] = cookie_hdr
         if extra_headers:
             headers.update(extra_headers)
+        prof = getattr(self, "profile", None)
+        sign_kwargs: dict[str, Any] = {}
+        if prof is not None and hasattr(prof, "to_unidbg_device_profile"):
+            sign_kwargs["device_profile"] = prof.to_unidbg_device_profile(
+                device_id=self.device_id,
+                install_id=self.iid,
+            )
         sig_headers = sign_request(
             url,
             stub=stub,
@@ -306,6 +325,7 @@ class TikTokClient:
             fallback_python=self.fallback_python,
             user_agent=self.user_agent,
             headers=headers,
+            **sign_kwargs,
         )
         headers.update(sig_headers)
         headers = serialize_canonical_headers(headers)

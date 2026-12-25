@@ -103,8 +103,9 @@ class TikTokParityTests(unittest.TestCase):
     def test_unidbg_pipeline_pool_vfs_stateless_profile_and_mapping(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
         from src import UNIDBG_KEEPALIVE_POOL, UnidbgDaemonSupervisor, unidbg_sign
+        from src.signer import resolve_unidbg_url
 
-        sup = UnidbgDaemonSupervisor()
+        sup = UnidbgDaemonSupervisor(sign_server_url=resolve_unidbg_url(None))
         health = sup.check_health()
         self.assertIsNotNone(health)
         assert health is not None
@@ -398,33 +399,45 @@ class TikTokParityTests(unittest.TestCase):
         self.assertIn("/aweme/v2/feed/?count=6", r_feed["url"])
 
     def test_unidbg_patch_profile_propagation_and_bounds_safety(self) -> None:
-        """Regression test for Patch 1 (POST /profile propagation to pre-warmed workers) & Patch 7 (bounds/hex safety)."""
-        from src.signer import unidbg_sign
+        from src.signer import resolve_unidbg_url, unidbg_sign
         from src.transport_pipeline import UnidbgDaemonSupervisor
 
-        sup = UnidbgDaemonSupervisor()
+        sup = UnidbgDaemonSupervisor(sign_server_url=resolve_unidbg_url(None))
         orig = sup.get_active_profile()["profile"]
+        bad_overrides = {
+            "model": "Pixel 9 Pro",
+            "brand": "google",
+            "apkSignatureHex": "ZZZZ_INVALID_HEX",
+            "densityDpi": -10,
+            "cpuCores": -5,
+        }
         try:
-            rotated = sup.rotate_profile({
-                "model": "Pixel 9 Pro",
-                "brand": "google",
-                "apkSignatureHex": "ZZZZ_INVALID_HEX",
-                "densityDpi": -10,
-                "cpuCores": -5,
-            })
+            rotated = sup.rotate_profile(bad_overrides)
+        except RuntimeError as exc:
+            self.assertIn("403", str(exc))
+            self.assertIn("Mutable global profile disabled", str(exc))
+            sig = unidbg_sign(
+                "https://api16-normal-c-useast1a.tiktokv.com/aweme/v2/feed/?aid=1233",
+                device_id="7712260435706414600",
+                iid="7712262302921492242",
+                device_profile=bad_overrides,
+            )
+            self.assertGreaterEqual(len(sig.get("x-argus", "")), 340)
+            after = sup.get_active_profile()["profile"]
+            self.assertEqual(after["model"], orig["model"])
+            return
+        try:
             self.assertTrue(rotated.get("ok"))
             prof = rotated["profile"]
             self.assertEqual(prof["model"], "Pixel 9 Pro")
             self.assertGreaterEqual(int(prof["densityDpi"]), 120)
             self.assertGreaterEqual(int(prof["cpuCores"]), 4)
 
-            # Verify pre-warmed worker immediately reflects the rotated profile (Bug 1 fix)
             h = sup.check_health() or {}
             wt = h.get("worker_telemetry") or {}
             self.assertEqual(wt.get("active_profile_model"), "Pixel 9 Pro")
             self.assertEqual(h.get("active_profile_model"), "Pixel 9 Pro")
 
-            # Signing with malformed apkSignatureHex must not throw NumberFormatException (Bug 7 fix)
             sig = unidbg_sign(
                 "https://api16-normal-c-useast1a.tiktokv.com/aweme/v2/feed/?aid=1233",
                 device_id="7712260435706414600",
@@ -437,9 +450,14 @@ class TikTokParityTests(unittest.TestCase):
     def test_unidbg_patch_malformed_json_returns_400_without_recycling_worker(self) -> None:
         """Regression test for Patch 3 (malformed/empty JSON returns HTTP 400 and never invalidates healthy workers)."""
         import http.client
+        import urllib.parse
+        from src.signer import resolve_unidbg_url
         from src.transport_pipeline import UnidbgDaemonSupervisor
 
-        sup = UnidbgDaemonSupervisor()
+        sup = UnidbgDaemonSupervisor(sign_server_url=resolve_unidbg_url(None))
+        parsed_sup = urllib.parse.urlparse(sup.base_url)
+        sup_host = parsed_sup.hostname or "127.0.0.1"
+        sup_port = parsed_sup.port or 5099
         before_h = sup.check_health() or {}
         recycled_before = int((before_h.get("metasec_pool") or {}).get("total_recycled") or 0)
         enc_recycled_before = int((before_h.get("encryptor_pool") or {}).get("total_recycled") or 0)
@@ -452,7 +470,7 @@ class TikTokParityTests(unittest.TestCase):
             ("/ttencrypt", b"{broken"),
         ]
         for path, body in bad_cases:
-            conn = http.client.HTTPConnection("127.0.0.1", 5099, timeout=5.0)
+            conn = http.client.HTTPConnection(sup_host, sup_port, timeout=5.0)
             try:
                 conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
                 resp = conn.getresponse()
@@ -469,10 +487,10 @@ class TikTokParityTests(unittest.TestCase):
     def test_unidbg_patch_jni_telemetry_dynamic_maps_and_prefstore_isolation(self) -> None:
         """Regression test for Patches 2, 4, 5 & 6 (all-26-method JNI miss tracking, dynamic maps base, prefStore isolation, mem_prot)."""
         import time
-        from src.signer import unidbg_sign
+        from src.signer import resolve_unidbg_url, unidbg_sign
         from src.transport_pipeline import UnidbgDaemonSupervisor
 
-        sup = UnidbgDaemonSupervisor()
+        sup = UnidbgDaemonSupervisor(sign_server_url=resolve_unidbg_url(None))
         # Run 2 stateless requests with completely different profiles
         _ = unidbg_sign(
             "https://api16-normal-c-useast1a.tiktokv.com/aweme/v2/feed/?aid=1233&r=1",

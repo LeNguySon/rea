@@ -3,6 +3,7 @@ package com.ide.tiktok.metasec.jni;
 import com.github.unidbg.linux.android.dvm.AbstractJni;
 import com.github.unidbg.linux.android.dvm.BaseVM;
 import com.github.unidbg.linux.android.dvm.DvmClass;
+import com.github.unidbg.linux.android.dvm.DvmMethod;
 import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.VM;
 import com.github.unidbg.linux.android.dvm.VaList;
@@ -674,5 +675,10 @@ public final class ModularJniRouter extends AbstractJni {
             }
         }
         return this.delegateToSuper(signature, () -> super.newObjectV(vm, dvmClass, signature, vaList));
+    }
+
+    @Override
+    public DvmObject<?> toReflectedMethod(BaseVM vm, DvmClass dvmClass, DvmMethod dvmMethod) {
+        return vm.resolveClass("java/lang/reflect/Method").newObject(dvmMethod);
     }
 }

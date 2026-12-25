@@ -9948,12 +9948,15 @@ class TikTokVideoUploadOrchestrator:
             is_web_space = str(sts2_auth.space_name or "").strip().lower() == "tiktok"
             if not is_web_space:
                 store_reg = (getattr(self.sdk, "_store_country", "") or self.sdk.profile.region or "").upper()
+                from .apk_spec import get_apk_version_spec as _get_apk_spec
+
+                _apk_vcode = str(_get_apk_spec(getattr(self.sdk.profile, "app_version", None)).version_code)
                 eff_vc = str(
                     getattr(self.sdk.client, "update_version_code", "")
                     or getattr(self.sdk.profile, "update_version_code", "")
                     or getattr(self.sdk.profile, "manifest_version_code", "")
-                    or "2023605040"
-                ).strip() or "2023605040"
+                    or _apk_vcode
+                ).strip() or _apk_vcode
                 apply_extra.update({
                     "UseQuic": "false",
                     "appid": str(self.sdk.client.aid),

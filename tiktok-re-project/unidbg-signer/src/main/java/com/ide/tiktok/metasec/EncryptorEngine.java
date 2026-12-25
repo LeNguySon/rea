@@ -63,7 +63,7 @@ public final class EncryptorEngine implements AutoCloseable {
                 return new AndroidARM64Emulator(this.processName, this.rootDir, this.backendFactories) {
                     @Override
                     protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svcMemory) {
-                        return new ResilientARM64SyscallHandler(svcMemory);
+                        return new ResilientARM64SyscallHandler(svcMemory, DeviceProfileConfig.loadDefault());
                     }
                 };
             }
@@ -73,11 +73,14 @@ public final class EncryptorEngine implements AutoCloseable {
         } else {
             builder.addBackendFactory(new Unicorn2Factory(true));
         }
-        builder.setProcessName("com.zhiliaoapp.musically");
+        DeviceProfileConfig defaultProf = DeviceProfileConfig.loadDefault();
+        builder.setProcessName(defaultProf.packageName);
         this.emulator = builder.build();
         this.emulator.getMemory().setLibraryResolver(new AndroidResolver(23));
+        SandboxVfsResolver vfs = new SandboxVfsResolver(defaultProf);
+        this.emulator.getSyscallHandler().addIOResolver(vfs);
+        vfs.installSystemPropertyHook(this.emulator);
         this.vm = this.emulator.createDalvikVM();
-        DeviceProfileConfig defaultProf = DeviceProfileConfig.loadDefault();
         JniMockContext jniCtx = new JniMockContext(() -> defaultProf, this.workDir, null, new LinkedHashMap<>(), new AtomicLong(0L));
         this.vm.setJni(new ModularJniRouter(jniCtx).install(new BuildAndRuntimeJniTemplate()));
         this.vm.setVerbose(Boolean.getBoolean("metasec.verbose"));

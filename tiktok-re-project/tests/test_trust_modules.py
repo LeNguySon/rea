@@ -376,8 +376,11 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertTrue(tg_hdrs["tt-ticket-guard-client-data"])
 
         dg_hdrs = tg.build_device_guard_headers("tok_abc", "/service/2/dsign/", timestamp_sec=1795610000)
-        self.assertEqual(dg_hdrs["tt-device-guard-version"], "1")
+        self.assertEqual(dg_hdrs["tt-device-guard-iteration-version"], "1")
+        self.assertNotIn("tt-device-guard-version", dg_hdrs)
         self.assertTrue(dg_hdrs["tt-device-guard-client-data"])
+        dg_hdrs_v0 = tg.build_device_guard_headers("tok_abc", "/service/2/dsign/", timestamp_sec=1795610000, iteration_version="0")
+        self.assertEqual(dg_hdrs_v0["tt-device-guard-version"], "1")
 
         # Cronet header ordering, ttreq token & W3C trace ID
         ttreq = calculate_ttreq_token(1, 1795610000123, "https://api16-normal-c-alisg.tiktokv.com/aweme/v2/feed/")
@@ -639,7 +642,8 @@ class DeviceTrustSystemTests(unittest.TestCase):
         self.assertEqual(hdrs["x-tt-token"], "01cc8899aabbccddeeff")
         self.assertEqual(hdrs["x-tt-cmpl-token"], "cmpl_tok_777")
         self.assertEqual(hdrs["x-vc-bdturing-verify-ticket"], "bdturing_solved_999")
-        self.assertEqual(hdrs["tt-device-guard-version"], "1")
+        self.assertEqual(hdrs["tt-device-guard-iteration-version"], "1")
+        self.assertNotIn("tt-device-guard-version", hdrs)
         self.assertEqual(hdrs["tt-ticket-guard-public-key"], pub1)
         self.assertNotIn("x-bd-client-key", hdrs)
         self.assertNotIn("x-bd-kmsv", hdrs)

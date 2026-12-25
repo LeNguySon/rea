@@ -146,7 +146,8 @@ class DeviceStore:
                     d_ticket TEXT NOT NULL DEFAULT '',
                     oidc_device_secret TEXT NOT NULL DEFAULT '',
                     session_origin TEXT NOT NULL DEFAULT '',
-                    cloud_token_retry_after INTEGER NOT NULL DEFAULT 0
+                    cloud_token_retry_after INTEGER NOT NULL DEFAULT 0,
+                    dtoken_sign TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -221,6 +222,7 @@ class DeviceStore:
                 "oidc_device_secret": "TEXT NOT NULL DEFAULT ''",
                 "session_origin": "TEXT NOT NULL DEFAULT ''",
                 "cloud_token_retry_after": "INTEGER NOT NULL DEFAULT 0",
+                "dtoken_sign": "TEXT NOT NULL DEFAULT ''",
             }
             for col, typedef in new_cols.items():
                 if col not in existing:
@@ -239,6 +241,7 @@ class DeviceStore:
         sec_device_token: str = "",
         sign_seq: int = 0,
         first_install_ms: int = 0,
+        dtoken_sign: str = "",
         strict_immutability: bool = True,
     ) -> None:
         if not result.device_id or not result.install_id:
@@ -301,8 +304,8 @@ class DeviceStore:
                     ssid, passport_csrf_token, ecdsa_private_key_hex,
                     device_token, klink_egdi, x_tt_token, store_idc, store_country, cmpl_token,
                     hardware_dna_hash, apk_last_update_time, user_period, ts_sign,
-                    sec_device_token, sign_seq, first_install_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    sec_device_token, sign_seq, first_install_ms, dtoken_sign
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     install_id = excluded.install_id,
                     cdid = excluded.cdid,
@@ -329,6 +332,7 @@ class DeviceStore:
                     user_period = excluded.user_period,
                     ts_sign = CASE WHEN excluded.ts_sign != '' THEN excluded.ts_sign ELSE devices.ts_sign END,
                     sec_device_token = CASE WHEN excluded.sec_device_token != '' THEN excluded.sec_device_token ELSE devices.sec_device_token END,
+                    dtoken_sign = CASE WHEN excluded.dtoken_sign != '' THEN excluded.dtoken_sign ELSE devices.dtoken_sign END,
                     sign_seq = MAX(devices.sign_seq, excluded.sign_seq),
                     first_install_ms = CASE WHEN devices.first_install_ms > 0 THEN devices.first_install_ms ELSE excluded.first_install_ms END
                 """,
@@ -363,6 +367,7 @@ class DeviceStore:
                     eff_sec_tok,
                     eff_sign_seq,
                     eff_first_install_ms,
+                    dtoken_sign.strip(),
                 ),
             )
 
@@ -447,6 +452,7 @@ class DeviceStore:
             "cloud_token_retry_after": int(
                 (row["cloud_token_retry_after"] if "cloud_token_retry_after" in row_keys else 0) or 0
             ),
+            "dtoken_sign": (row["dtoken_sign"] if "dtoken_sign" in row_keys else "") or "",
         }
         return PersistedDevice(**_dataclass_kwargs(PersistedDevice, persisted_raw))
 
@@ -615,6 +621,7 @@ class DeviceStore:
         oidc_device_secret: str | None = None,
         session_origin: str | None = None,
         cloud_token_retry_after: int | None = None,
+        dtoken_sign: str | None = None,
         clear_session_tokens: bool = False,
     ) -> None:
         """Persist collected post-registration security tokens, IDC routing tags, ECDSA key seed, and hardware alignment."""
@@ -653,9 +660,10 @@ class DeviceStore:
             "d_ticket": d_ticket,
             "oidc_device_secret": oidc_device_secret,
             "session_origin": session_origin,
+            "dtoken_sign": dtoken_sign.strip() if isinstance(dtoken_sign, str) else None,
         }
         for col, val in mapping.items():
-            if col in ("ts_sign", "device_token", "cloud_token") and val is not None:
+            if col in ("ts_sign", "device_token", "cloud_token", "dtoken_sign") and val is not None:
                 sets.append(f"{col} = ?")
                 params.append(val)
             elif (

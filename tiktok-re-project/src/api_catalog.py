@@ -1454,7 +1454,7 @@ class TicketGuardCoordinator:
         request_path: str,
         timestamp_sec: int | None = None,
         dtoken_sign: str = "",
-        iteration_version: str = "0",
+        iteration_version: str = "1",
     ) -> dict[str, str]:
         """Build `tt-device-guard-*` headers matching `BDDeviceTokenInterceptor`."""
         ts = timestamp_sec if timestamp_sec is not None else int(time.time())

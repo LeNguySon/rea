@@ -35,6 +35,10 @@ def _require_cloud_mobile_signing() -> None:
         raise PermissionError("Local ttEncrypt is disabled in cloud-thin builds; activate a cloud session.")
 
 
+def gzip_os_byte_for_sdk_int(os_api: int | None) -> int:
+    return 0xFF if (os_api is not None and int(os_api) >= 35) else 0x00
+
+
 def aosp_gzip_compress(data: bytes, level: int = 6, *, os_byte: int = 0x00) -> bytes:
     compressor = zlib.compressobj(
         level=level,
@@ -124,10 +128,10 @@ def expected_native_ttencrypt_length(
     return 118 + 16 * (gz_len // 16)
 
 
-def tt_encrypt(data: bytes, compress: bool = True, key: bytes | None = None) -> bytes:
+def tt_encrypt(data: bytes, compress: bool = True, key: bytes | None = None, *, os_api: int | None = None) -> bytes:
     _require_cloud_mobile_signing()
-    inner = aosp_gzip_compress(data) if compress else data
-    return REMOTE_MOBILE_SIGNER.ttencrypt(inner, gzip=False, mode="native")
+    inner = aosp_gzip_compress(data, os_byte=gzip_os_byte_for_sdk_int(os_api)) if compress else data
+    return REMOTE_MOBILE_SIGNER.ttencrypt(inner, gzip=False, mode="native", os_api=os_api)
 
 
 def tt_decrypt(blob: bytes) -> bytes:
@@ -139,10 +143,12 @@ def unidbg_tt_encrypt(
     compress: bool = True,
     endpoint: str = DEFAULT_UNIDBG_TTENCRYPT_URL,
     timeout: float = 5.0,
+    *,
+    os_api: int | None = None,
 ) -> bytes:
     _require_cloud_mobile_signing()
-    inner = aosp_gzip_compress(data) if compress else data
-    return REMOTE_MOBILE_SIGNER.ttencrypt(inner, gzip=False, mode="native", timeout=timeout)
+    inner = aosp_gzip_compress(data, os_byte=gzip_os_byte_for_sdk_int(os_api)) if compress else data
+    return REMOTE_MOBILE_SIGNER.ttencrypt(inner, gzip=False, mode="native", os_api=os_api, timeout=timeout)
 
 
 class UnidbgEncryptor:
@@ -150,8 +156,8 @@ class UnidbgEncryptor:
         self.endpoint = endpoint
         self.fallback_python = False
 
-    def encrypt(self, data: bytes, compress: bool = True) -> bytes:
-        return unidbg_tt_encrypt(data, compress=compress, endpoint=self.endpoint)
+    def encrypt(self, data: bytes, compress: bool = True, *, os_api: int | None = None) -> bytes:
+        return unidbg_tt_encrypt(data, compress=compress, endpoint=self.endpoint, os_api=os_api)
 
 
 def maybe_encrypt_body(
@@ -160,12 +166,14 @@ def maybe_encrypt_body(
     use_unidbg: bool = False,
     ttencrypt_url: str | None = None,
     fallback_python: bool = True,
+    *,
+    os_api: int | None = None,
 ) -> tuple[bytes, bool]:
     if not encrypt or not data or len(data) > MAX_TTENCRYPT_BODY_BYTES:
         return data, False
     _require_cloud_mobile_signing()
-    inner = aosp_gzip_compress(data)
-    return REMOTE_MOBILE_SIGNER.ttencrypt(inner, gzip=False, mode="native"), True
+    inner = aosp_gzip_compress(data, os_byte=gzip_os_byte_for_sdk_int(os_api))
+    return REMOTE_MOBILE_SIGNER.ttencrypt(inner, gzip=False, mode="native", os_api=os_api), True
 
 
 def compute_x_ss_stub(body: bytes) -> str:
@@ -333,17 +341,19 @@ def encode_dd6_tt_info_url(
     fallback_python: bool = True,
     android_b64_wrap: bool = True,
     os_byte: int = 0x00,
+    os_api: int | None = None,
 ) -> str:
     parsed = urllib.parse.urlparse(url)
     if not parsed.query:
         return url
     qmap = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
     retained = [(k, qmap[k]) for k in DD6_RETAINED_QUERY_KEYS if k in qmap and qmap[k]]
+    eff_os_byte = gzip_os_byte_for_sdk_int(os_api) if (os_api is not None and os_byte == 0x00) else os_byte
     raw_query_bytes = parsed.query.encode("utf-8")
-    packed = aosp_gzip_compress(raw_query_bytes, os_byte=os_byte) if use_gzip else raw_query_bytes
+    packed = aosp_gzip_compress(raw_query_bytes, os_byte=eff_os_byte) if use_gzip else raw_query_bytes
     if encrypt:
         _require_cloud_mobile_signing()
-        packed = REMOTE_MOBILE_SIGNER.ttencrypt(packed, gzip=False, mode="native")
+        packed = REMOTE_MOBILE_SIGNER.ttencrypt(packed, gzip=False, mode="native", os_api=os_api)
     retained.append(("tt_info", _android_b64_urlsafe_encode(packed, wrap=android_b64_wrap)))
     return urllib.parse.urlunparse(
         (parsed.scheme, parsed.netloc, parsed.path, parsed.params, urllib.parse.urlencode(retained), parsed.fragment)

@@ -73,8 +73,8 @@ public final class DeviceProfileConfig {
     public float density = 2.8125f;
     public float xdpi = 450.0f;
     public float ydpi = 450.0f;
-    public long firstInstallTimeMs = 1785000000000L;
-    public long lastUpdateTimeMs = 1792000000000L;
+    public long firstInstallTimeMs = 0L;
+    public long lastUpdateTimeMs = 0L;
     public String secDeviceToken = "";
     public long signSeq = 0L;
     public int collectMode = 504;
@@ -85,6 +85,9 @@ public final class DeviceProfileConfig {
     public long uptimeSec = 0L;
     public long requestTimestampMs = 0L;
     public String msSettingsAndroid = "";
+    public String tzName = "";
+    public int tzOffsetSec = Integer.MIN_VALUE;
+    public String language = "";
 
     public DeviceProfileConfig copy() {
         return fromMap(this.toJsonObject());
@@ -146,17 +149,37 @@ public final class DeviceProfileConfig {
         }
         this.appId = str(obj, "appId", "aid", this.appId);
         this.appName = str(obj, "appName", "app_name", this.appName);
+        String prevModel = this.model;
+        String prevBrand = this.brand;
+        boolean incomingAppVer = obj.has("appVersion") || obj.has("version_name");
         this.appVersion = str(obj, "appVersion", "version_name", this.appVersion);
+        ApkVersionSignatureSpec.Spec apkSpec = ApkVersionSignatureSpec.forVersion(this.appVersion);
         if (obj.has("versionCode") || obj.has("version_code")) {
             this.versionCode = longVal(obj, obj.has("versionCode") ? "versionCode" : "version_code", this.versionCode);
+        } else if (incomingAppVer) {
+            this.versionCode = apkSpec.versionCode();
         }
         if (obj.has("manifestVersionCode")) {
             this.manifestVersionCode = intVal(obj, "manifestVersionCode", this.manifestVersionCode);
+        } else if (incomingAppVer) {
+            this.manifestVersionCode = apkSpec.manifestVersionCode();
         }
         this.channel = str(obj, "channel", "channel", this.channel);
-        this.sdkVersionStr = str(obj, "sdkVersionStr", "sdk_version_str", this.sdkVersionStr);
-        this.apkSigHashMd5 = str(obj, "apkSigHashMd5", "sig_hash", this.apkSigHashMd5);
-        this.apkSignatureHex = str(obj, "apkSignatureHex", "apk_signature_hex", this.apkSignatureHex);
+        if (obj.has("sdkVersionStr") || obj.has("sdk_version_str")) {
+            this.sdkVersionStr = str(obj, "sdkVersionStr", "sdk_version_str", this.sdkVersionStr);
+        } else if (incomingAppVer) {
+            this.sdkVersionStr = apkSpec.sdkVersionStr();
+        }
+        if (obj.has("apkSigHashMd5") || obj.has("sig_hash")) {
+            this.apkSigHashMd5 = str(obj, "apkSigHashMd5", "sig_hash", this.apkSigHashMd5);
+        } else if (incomingAppVer) {
+            this.apkSigHashMd5 = apkSpec.apkSigHashMd5();
+        }
+        if (obj.has("apkSignatureHex") || obj.has("apk_signature_hex")) {
+            this.apkSignatureHex = str(obj, "apkSignatureHex", "apk_signature_hex", this.apkSignatureHex);
+        } else if (incomingAppVer) {
+            this.apkSignatureHex = apkSpec.apkSignatureHex();
+        }
 
         this.androidId = str(obj, "androidId", "openudid", this.androidId);
         if (obj.has("deviceId") || obj.has("device_id")) {
@@ -318,6 +341,71 @@ public final class DeviceProfileConfig {
             }
         }
         this.msSettingsAndroid = str(obj, "msSettingsAndroid", "ms_settings_android", this.msSettingsAndroid);
+        this.tzName = str(obj, "tzName", "tz_name", this.tzName);
+        if (obj.has("tzOffsetSec") || obj.has("tz_offset_sec") || obj.has("tz_offset")) {
+            String k = obj.has("tzOffsetSec")
+                    ? "tzOffsetSec"
+                    : (obj.has("tz_offset_sec") ? "tz_offset_sec" : "tz_offset");
+            this.tzOffsetSec = intVal(obj, k, this.tzOffsetSec);
+        }
+        this.language = str(obj, "language", "app_language", this.language);
+        harmonizeVendorDefaultsIfChanged(obj, prevBrand, prevModel);
+    }
+
+    private void harmonizeVendorDefaultsIfChanged(JsonNode obj, String prevBrand, String prevModel) {
+        boolean switchedVendor = (this.brand != null && !this.brand.equalsIgnoreCase(prevBrand))
+                || (this.model != null && !this.model.equalsIgnoreCase(prevModel));
+        if (!switchedVendor || "SM-S928B".equalsIgnoreCase(this.model)) {
+            return;
+        }
+        if (!hasAnyKey(obj, "buildId", "build_id")) {
+            String osPrefix = "13".equals(this.osRelease) ? "TQ3A" : ("15".equals(this.osRelease) ? "AP3A" : "UKQ1");
+            this.buildId = osPrefix + "." + (230804 + (stableSeed("bid") % 9000)) + ".001";
+        }
+        if (!hasAnyKey(obj, "display", "build_display")) {
+            this.display = this.buildId + ".V" + (100000 + (stableSeed("disp") % 899999));
+        }
+        if (!hasAnyKey(obj, "buildHost", "build_host")) {
+            this.buildHost = "build-" + shortStableTag(this.brand, 6);
+        }
+        if (!hasAnyKey(obj, "buildUser", "build_user")) {
+            this.buildUser = "builder";
+        }
+        if (!hasAnyKey(obj, "fingerprint", "build_fingerprint")) {
+            String bLow = (this.brand == null ? "android" : this.brand).toLowerCase(java.util.Locale.ROOT);
+            String pLow = (this.product == null || this.product.isEmpty()) ? this.model : this.product;
+            String dLow = (this.device == null || this.device.isEmpty()) ? this.model : this.device;
+            this.fingerprint = bLow + "/" + pLow + "/" + dLow + ":" + this.osRelease
+                    + "/" + this.buildId + "/" + effectiveIncremental() + ":" + this.buildType + "/" + this.buildTags;
+        }
+        if (!hasAnyKey(obj, "cpuHardware", "cpu_hardware")) {
+            String bd = this.board == null ? "" : this.board.toLowerCase(java.util.Locale.ROOT);
+            if (bd.startsWith("mt")) {
+                this.cpuHardware = bd.toUpperCase(java.util.Locale.ROOT);
+            } else if ("taro".equals(bd) || "marble".equals(bd)) {
+                this.cpuHardware = "Qualcomm Technologies, Inc SM7475";
+            } else {
+                this.cpuHardware = "Qualcomm Technologies, Inc " + (bd.isEmpty() ? "QCOM" : bd.toUpperCase(java.util.Locale.ROOT));
+            }
+        }
+        if (!hasAnyKey(obj, "imei")) {
+            this.imei = "86" + String.format(java.util.Locale.ROOT, "%013d", stableSeed("imei") % 10_000_000_000_000L);
+        }
+        if (!hasAnyKey(obj, "simOperator", "mcc_mnc") && !hasAnyKey(obj, "simCountryIso", "region")) {
+            this.simOperator = "310260";
+            this.networkOperatorName = "T-Mobile";
+            this.simCountryIso = "us";
+        }
+    }
+
+    private static boolean hasAnyKey(JsonNode obj, String... keys) {
+        for (String k : keys) {
+            JsonNode n = obj.get(k);
+            if (n != null && !n.isNull() && !n.asText("").isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String textOrNull(JsonNode n) {
@@ -438,12 +526,133 @@ public final class DeviceProfileConfig {
         return 10000 + (int) (stableSeed("pid") % 20000L);
     }
 
+    public int effectiveZygotePpid() {
+        return 680 + (int) (stableSeed("ppid") % 480L);
+    }
+
+    public int effectiveThreadCount() {
+        return 28 + (int) (stableSeed("threads") % 24L);
+    }
+
     public int effectiveUid() {
         return 10150 + (int) (stableSeed("uid") % 300L);
     }
 
     public int effectiveBatteryLevel() {
         return 62 + (int) (stableSeed("bat") % 34L);
+    }
+
+    public int effectiveBatteryTemperatureDeciC() {
+        return 295 + (int) (stableSeed("bat_temp") % 65L);
+    }
+
+    public int effectiveBatteryVoltageMv() {
+        return 3880 + (int) (stableSeed("bat_volt") % 420L);
+    }
+
+    public int effectiveBatteryChargeUah() {
+        return 3_100_000 + (int) (stableSeed("bat_charge") % 1_600_000L);
+    }
+
+    public int effectiveBatteryCurrentUa() {
+        return -(180_000 + (int) (stableSeed("bat_curr") % 240_000L));
+    }
+
+    public String effectiveWifiBssid() {
+        String[] ouis = new String[] { "24:4b:fe", "b0:be:76", "c8:3a:35", "00:e0:4c", "f4:f2:6d", "a0:63:91" };
+        String oui = ouis[(int) (stableSeed("bssid_oui") % ouis.length)];
+        long tail = stableSeed("bssid_tail");
+        return String.format(java.util.Locale.ROOT, "%s:%02x:%02x:%02x",
+                oui, (int) ((tail >>> 16) & 0xFFL), (int) ((tail >>> 8) & 0xFFL), (int) (tail & 0xFFL));
+    }
+
+    public String effectiveWifiMac() {
+        long s = stableSeed("wifi_mac");
+        int b0 = (int) (((s >>> 40) & 0xFEL) | 0x02L);
+        return String.format(java.util.Locale.ROOT, "%02x:%02x:%02x:%02x:%02x:%02x",
+                b0, (int) ((s >>> 32) & 0xFFL), (int) ((s >>> 24) & 0xFFL),
+                (int) ((s >>> 16) & 0xFFL), (int) ((s >>> 8) & 0xFFL), (int) (s & 0xFFL));
+    }
+
+    public String effectiveBootloader() {
+        String b = this.brand == null ? "" : this.brand.toLowerCase(java.util.Locale.ROOT);
+        if (b.contains("samsung") && this.model != null && this.model.length() >= 4) {
+            return this.model.replaceAll("[^A-Za-z0-9]", "") + "XXU1" + shortStableTag("bl", 4).toUpperCase(java.util.Locale.ROOT);
+        }
+        return "unknown";
+    }
+
+    public String effectiveTimeZoneId() {
+        if (this.tzName != null && !this.tzName.isBlank()) {
+            return this.tzName.trim();
+        }
+        String iso = this.simCountryIso == null ? "" : this.simCountryIso.trim().toLowerCase(java.util.Locale.ROOT);
+        return switch (iso) {
+            case "us", "ca", "pr", "vi", "gu", "mp" -> "America/New_York";
+            case "mx" -> "America/Mexico_City";
+            case "br" -> "America/Sao_Paulo";
+            case "gb", "uk", "pt", "ie" -> "Europe/London";
+            case "de", "fr", "es", "it", "nl", "pl", "se", "no", "ch", "at", "be", "dk", "cz", "hu", "sk", "hr", "si", "lu" -> "Europe/Berlin";
+            case "ro", "gr", "bg", "fi", "ee", "lv", "lt", "ua", "tr" -> "Europe/Bucharest";
+            case "vn" -> "Asia/Ho_Chi_Minh";
+            case "th", "id" -> "Asia/Bangkok";
+            case "my", "sg", "ph", "tw", "hk" -> "Asia/Singapore";
+            case "jp", "kr" -> "Asia/Tokyo";
+            case "au" -> "Australia/Sydney";
+            default -> "UTC";
+        };
+    }
+
+    public int effectiveTimeZoneOffsetHours() {
+        if (this.tzOffsetSec != Integer.MIN_VALUE) {
+            return this.tzOffsetSec / 3600;
+        }
+        return switch (this.effectiveTimeZoneId()) {
+            case "America/New_York" -> -5;
+            case "America/Mexico_City" -> -6;
+            case "America/Sao_Paulo" -> -3;
+            case "Europe/London" -> 0;
+            case "Europe/Berlin" -> 1;
+            case "Europe/Bucharest" -> 2;
+            case "Asia/Ho_Chi_Minh", "Asia/Bangkok" -> 7;
+            case "Asia/Singapore" -> 8;
+            case "Asia/Tokyo" -> 9;
+            case "Australia/Sydney" -> 10;
+            default -> 0;
+        };
+    }
+
+    public String effectiveLanguage() {
+        if (this.language != null && !this.language.isBlank()) {
+            return this.language.trim().toLowerCase(java.util.Locale.ROOT);
+        }
+        String iso = this.simCountryIso == null ? "" : this.simCountryIso.trim().toUpperCase(java.util.Locale.ROOT);
+        return switch (iso) {
+            case "DE", "AT", "CH" -> "de";
+            case "FR" -> "fr";
+            case "ES", "MX" -> "es";
+            case "BR" -> "pt";
+            case "JP" -> "ja";
+            case "KR" -> "ko";
+            case "VN" -> "vi";
+            case "TH" -> "th";
+            case "ID" -> "in";
+            case "IT" -> "it";
+            case "PL" -> "pl";
+            case "NL" -> "nl";
+            case "TR" -> "tr";
+            default -> "en";
+        };
+    }
+
+    public String effectiveLocaleTag() {
+        String iso = (this.simCountryIso == null || this.simCountryIso.isBlank())
+                ? "US"
+                : this.simCountryIso.trim().toUpperCase(java.util.Locale.ROOT);
+        if ("UK".equals(iso)) {
+            iso = "GB";
+        }
+        return this.effectiveLanguage() + "_" + iso;
     }
 
     public int effectiveWifiRssi() {
@@ -650,6 +859,11 @@ public final class DeviceProfileConfig {
         m.put("uptimeSec", this.uptimeSec);
         m.put("requestTimestampMs", this.requestTimestampMs);
         m.put("msSettingsAndroid", this.msSettingsAndroid);
+        m.put("tzName", this.tzName);
+        if (this.tzOffsetSec != Integer.MIN_VALUE) {
+            m.put("tzOffsetSec", this.tzOffsetSec);
+        }
+        m.put("language", this.language);
         return m;
     }
 }

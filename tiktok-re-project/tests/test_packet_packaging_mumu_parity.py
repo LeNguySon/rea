@@ -36,7 +36,7 @@ def _load_cloud_ttencrypt():
 
 class TestPacketPackagingMuMuParity(unittest.TestCase):
     def test_metasec_engine_source_matches_live_dmtsec_c2_config(self) -> None:
-        src = (
+        metasec_dir = (
             REPO_ROOT
             / "unidbg-signer"
             / "src"
@@ -46,9 +46,10 @@ class TestPacketPackagingMuMuParity(unittest.TestCase):
             / "ide"
             / "tiktok"
             / "metasec"
-            / "MetaSecEngine.java"
-        ).read_text(encoding="utf-8")
-        self.assertIn("5d3a57922d5da57e49f3625d79d0d4669632612f6582c496d8487843468bbb85fcbe5f71fde92348b08d9efdd9971c3040dcbab55c2b2843", src)
+        )
+        src = (metasec_dir / "MetaSecEngine.java").read_text(encoding="utf-8")
+        spec_src = (metasec_dir / "ApkVersionSignatureSpec.java").read_text(encoding="utf-8")
+        self.assertIn("5d3a57922d5da57e49f3625d79d0d4669632612f6582c496d8487843468bbb85fcbe5f71fde92348b08d9efdd9971c3040dcbab55c2b2843", src + spec_src)
         self.assertIn("ms_settings_android", src)
         self.assertNotIn(",0,-1,5,[],[]]", src)
         self.assertRegex(src, r'"0",\s*"1",\s*"5"')
@@ -183,6 +184,10 @@ class TestPacketPackagingMuMuParity(unittest.TestCase):
                     "x-ladon": "A" * 48,
                     "x-argus": "B" * 644,
                 },
+            ),
+            patch(
+                "src.remote_mobile_signer.REMOTE_MOBILE_SIGNER.get_ticket_guard_public_key_b64",
+                return_value="B" + "A" * 87,
             ),
         ):
             report = sdk.audit_network()

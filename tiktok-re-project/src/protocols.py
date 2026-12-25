@@ -150,3 +150,4 @@ class PersistedDevice:
     oidc_device_secret: str = ""
     session_origin: str = ""
     cloud_token_retry_after: int = 0
+    dtoken_sign: str = ""
