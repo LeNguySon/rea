@@ -86,3 +86,40 @@ def test_curl_cffi_transport_fails_closed_instead_of_urllib_fallback_under_proxy
     transport._cffi_session = None
     with pytest.raises(RuntimeError, match="StandardUrllibTransport"):
         transport.send("GET", "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/", headers={})
+
+
+def test_import_browser_cookie_auto_detects_proxy_country_when_omitted(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.sdk as sdk_mod
+    from src.proxy_manager import MobileCarrierProxySynchronizer
+
+    captured: dict[str, str] = {}
+
+    class FakeRes:
+        success = True
+        def to_dict(self) -> dict:
+            return {"success": True, "session_origin": "web_elevated"}
+
+    class FakeSdk:
+        device_id = ""
+        def convert_browser_cookies_to_mobile_session(self, raw_cookie: str, **kw) -> FakeRes:
+            captured["country_code"] = str(kw.get("country_code") or "")
+            return FakeRes()
+
+    def fake_from_store(region: str = "US", **_kw) -> FakeSdk:
+        captured["from_store_region"] = region
+        return FakeSdk()
+
+    monkeypatch.setattr(MobileCarrierProxySynchronizer, "probe_proxy_geo_live", classmethod(lambda cls, _p, timeout=8.0: {"country": "MX", "timezone": "America/Mexico_City"}))
+    monkeypatch.setattr(sdk_mod.TikTokSDK, "from_store", classmethod(lambda cls, region="US", **kw: fake_from_store(region=region, **kw)))
+
+    rc = sdk_mod.main([
+        "--db", str(tmp_path / "ds.sqlite"),
+        "import-browser-cookie",
+        "--cookie", "sessionid=82ec559cb77b03681c64ab4d08fc94ce",
+        "--proxy", "http://u:p@185.48.55.15:6491",
+        "--register-live",
+        "--live",
+    ])
+    assert rc == 0
+    assert captured["from_store_region"] == "MX"
+    assert captured["country_code"].upper() == "MX"

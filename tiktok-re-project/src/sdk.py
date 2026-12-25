@@ -5749,8 +5749,14 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             else raw_cookie_proxy
         )
         try:
+            eff_country = (args.country or "").strip()
+            if not eff_country and cookie_proxy and (args.live or args.register_live):
+                if not MobileCarrierProxySynchronizer.proxy_url_has_explicit_region_or_carrier_hint(cookie_proxy):
+                    geo_info = MobileCarrierProxySynchronizer.probe_proxy_geo_live(cookie_proxy, timeout=8.0)
+                    eff_country = str(geo_info.get("country") or "").strip()
+            eff_country = (eff_country or args.region).upper()
             sdk = TikTokSDK.from_store(
-                region=(args.country or args.region).upper(),
+                region=eff_country,
                 db_path=args.db,
                 device_id=args.device_id,
                 auto_register=False,
@@ -5762,7 +5768,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             res = sdk.convert_browser_cookies_to_mobile_session(
                 raw_cookie,
                 proxy_url=cookie_proxy,
-                country_code=args.country or args.region,
+                country_code=eff_country,
                 register_device_live=args.register_live,
                 execute_network=args.live,
                 send_dsign=args.live,
