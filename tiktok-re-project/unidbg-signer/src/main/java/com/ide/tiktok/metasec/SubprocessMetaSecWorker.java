@@ -44,6 +44,7 @@ public final class SubprocessMetaSecWorker implements MetaSecWorker {
     private volatile String pendingIid;
     private volatile boolean ready;
     private volatile long sessionHandle;
+    private volatile String boundSessionKey = "";
     private volatile Map<String, Object> lastTelemetry = Map.of();
 
     public SubprocessMetaSecWorker(Supplier<DeviceProfileConfig> defaultProfileSupplier, String requestedBackend)
@@ -149,6 +150,9 @@ public final class SubprocessMetaSecWorker implements MetaSecWorker {
         if (node.has("session_handle")) {
             this.sessionHandle = node.get("session_handle").asLong(this.sessionHandle);
         }
+        if (node.has("bound_session_key")) {
+            this.boundSessionKey = node.path("bound_session_key").asText("");
+        }
         JsonNode tel = node.get("telemetry");
         if (tel != null && tel.isObject()) {
             this.lastTelemetry = MAPPER.convertValue(tel, MAP_STR_OBJ);
@@ -239,6 +243,11 @@ public final class SubprocessMetaSecWorker implements MetaSecWorker {
         } catch (IOException e) {
             throw new IllegalStateException("Subprocess restore_cow failed: " + e.getMessage(), e);
         }
+    }
+
+    @Override
+    public String getBoundSessionIdentityKey() {
+        return this.boundSessionKey;
     }
 
     @Override
@@ -428,6 +437,7 @@ public final class SubprocessMetaSecWorker implements MetaSecWorker {
         LinkedHashMap<String, Object> out = new LinkedHashMap<>(payload);
         out.put("ready", engine.isReady());
         out.put("session_handle", engine.getSessionHandle());
+        out.put("bound_session_key", engine.getBoundSessionIdentityKey());
         out.put("telemetry", engine.telemetrySnapshot());
         System.out.println(PREFIX + MAPPER.writeValueAsString(out));
         System.out.flush();

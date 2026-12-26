@@ -22,4 +22,8 @@ public interface MetaSecWorker extends AutoCloseable {
     Map<String, Object> telemetrySnapshot();
 
     boolean resetAfterRequest();
+
+    default String getBoundSessionIdentityKey() {
+        return "";
+    }
 }

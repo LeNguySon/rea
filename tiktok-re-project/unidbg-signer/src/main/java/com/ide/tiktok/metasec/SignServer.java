@@ -15,6 +15,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -77,16 +78,24 @@ public final class SignServer {
         return s == null ? "" : s.trim();
     }
 
+    public static String resolveDefaultMetasecBackend(String osName) {
+        String configured = System.getProperty(
+                "metasec.backend",
+                System.getenv().getOrDefault("METASEC_BACKEND", "")
+        );
+        if (configured != null && !configured.trim().isEmpty()) {
+            return configured.trim().toLowerCase(Locale.ROOT);
+        }
+        String normOs = osName == null ? "" : osName.toLowerCase(Locale.ROOT);
+        return normOs.contains("win") ? "unicorn2" : "dynarmic";
+    }
+
     public static void main(String[] args) throws Exception {
         int port = Integer.parseInt(System.getProperty("metasec.port", args.length > 0 ? args[0] : "5099"));
         int minIdle = Integer.getInteger("metasec.pool.minIdle", 1);
         int maxActive = Integer.getInteger("metasec.pool.maxActive", 4);
         long borrowTimeoutMs = Long.getLong("metasec.pool.borrowTimeoutMs", 8000L);
-        String metasecBackend = System.getProperty("metasec.backend",
-                System.getenv().getOrDefault("METASEC_BACKEND", "unicorn2")).trim().toLowerCase(Locale.ROOT);
-        if (metasecBackend.isEmpty()) {
-            metasecBackend = "unicorn2";
-        }
+        String metasecBackend = resolveDefaultMetasecBackend(System.getProperty("os.name", ""));
         final String requestedMetasecBackend = metasecBackend;
         final boolean tryMetasecDynarmicFirst = "dynarmic".equals(requestedMetasecBackend) || "auto".equals(requestedMetasecBackend);
 
@@ -131,7 +140,8 @@ public final class SignServer {
                     updateCachedHealth(eng);
                     return eng;
                 },
-                MetaSecWorker::resetAfterRequest
+                MetaSecWorker::resetAfterRequest,
+                MetaSecWorker::getBoundSessionIdentityKey
         );
 
         UnidbgWorkerPool<EncryptorEngine> encryptorPool = null;
@@ -221,6 +231,7 @@ public final class SignServer {
             case "/profile" -> handleProfileEndpoint(ex);
             case "/snapshot/restore" -> handleSnapshotRestore(ex, metaSecPool);
             case "/sign" -> handleSign(ex, metaSecPool);
+            case "/batch" -> handleBatch(ex, metaSecPool);
             case "/frame-sign" -> handleFrameSign(ex, metaSecPool);
             case "/ttencrypt" -> handleTtEncrypt(ex, encPool);
             case "/sign-envelope" -> handleSignEnvelope(ex, metaSecPool, encPool);
@@ -263,6 +274,7 @@ public final class SignServer {
             body.put("encryptor_backend_class", cachedEncryptorBackendClass);
             body.put("session_handle", cachedSessionHandle);
             body.put("stateless_mode", true);
+            body.put("batch", true);
             body.put("metasec_pool", metaSecPool.stats());
             body.put("encryptor_pool", encPool != null ? encPool.stats() : Map.of("enabled", false));
             body.put("worker_telemetry", cachedWorkerTelemetry);
@@ -591,24 +603,10 @@ public final class SignServer {
         MetaSecWorker engine = null;
         boolean invalidate = false;
         try {
-            engine = pool.borrowObject();
-            engine.applyStatelessRequestProfile(parsed.reqProfile, parsed.did, parsed.iid);
-            Map<String, String> signed = engine.sign(parsed.url, parsed.flatHeaders);
+            String sessionKey = MetaSecEngine.computeSessionIdentityKey(parsed.reqProfile, parsed.did, parsed.iid);
+            engine = pool.borrowObject(sessionKey);
+            LinkedHashMap<String, Object> respBody = signParsedWithEngine(engine, parsed);
             markEngineHealthy(engine);
-
-            LinkedHashMap<String, String> result = new LinkedHashMap<>();
-            for (Map.Entry<String, String> e : signed.entrySet()) {
-                result.put(e.getKey().toLowerCase(Locale.ROOT), e.getValue());
-            }
-            if (parsed.stubHex != null && !parsed.stubHex.isEmpty() && !result.containsKey("x-ss-stub")) {
-                result.put("x-ss-stub", parsed.stubHex.toUpperCase(Locale.ROOT));
-            }
-            LinkedHashMap<String, Object> respBody = new LinkedHashMap<>();
-            boolean ok = !result.isEmpty();
-            respBody.put("success", ok);
-            respBody.put("ok", ok);
-            respBody.put("result", result);
-            respBody.put("stateless_profile_model", engine.getActiveProfile().model);
             writeJson(ex, 200, respBody);
         } catch (Exception e) {
             if (isBorrowTimeout(e)) {
@@ -631,6 +629,102 @@ public final class SignServer {
                 }
             }
         }
+    }
+
+    private static LinkedHashMap<String, Object> signParsedWithEngine(
+            MetaSecWorker engine,
+            ParsedSignRequest parsed
+    ) {
+        engine.applyStatelessRequestProfile(parsed.reqProfile, parsed.did, parsed.iid);
+        Map<String, String> signed = engine.sign(parsed.url, parsed.flatHeaders);
+        LinkedHashMap<String, String> result = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : signed.entrySet()) {
+            result.put(e.getKey().toLowerCase(Locale.ROOT), e.getValue());
+        }
+        if (parsed.stubHex != null && !parsed.stubHex.isEmpty() && !result.containsKey("x-ss-stub")) {
+            result.put("x-ss-stub", parsed.stubHex.toUpperCase(Locale.ROOT));
+        }
+        LinkedHashMap<String, Object> itemBody = new LinkedHashMap<>();
+        boolean ok = !result.isEmpty();
+        itemBody.put("success", ok);
+        itemBody.put("ok", ok);
+        itemBody.put("result", result);
+        itemBody.put("stateless_profile_model", engine.getActiveProfile().model);
+        return itemBody;
+    }
+
+    private static void handleBatch(HttpServerExchange ex, UnidbgWorkerPool<MetaSecWorker> pool) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
+            writeJson(ex, 405, Map.of("ok", false, "error", "POST required"));
+            return;
+        }
+        final List<ParsedSignRequest> parsedItems;
+        try {
+            JsonNode req = parseJsonBody(ex);
+            JsonNode itemsNode = req.get("items");
+            if (itemsNode == null || !itemsNode.isArray() || itemsNode.isEmpty() || itemsNode.size() > 20) {
+                throw new IllegalArgumentException("items must contain 1..20 entries");
+            }
+            parsedItems = new ArrayList<>(itemsNode.size());
+            for (JsonNode itemNode : itemsNode) {
+                if (itemNode == null || !itemNode.isObject()) {
+                    throw new IllegalArgumentException("batch item must be a JSON object");
+                }
+                parsedItems.add(parseSignRequest(itemNode));
+            }
+        } catch (BodyTooLargeException tooLarge) {
+            writeJson(ex, 413, Map.of("success", false, "ok", false, "error", tooLarge.getMessage()));
+            return;
+        } catch (IllegalArgumentException badReq) {
+            writeJson(ex, 400, Map.of("success", false, "ok", false, "error", badReq.getMessage()));
+            return;
+        } catch (Exception parseErr) {
+            writeJson(ex, 400, Map.of("success", false, "ok", false, "error", "Malformed batch payload"));
+            return;
+        }
+
+        LinkedHashMap<String, List<Integer>> groups = new LinkedHashMap<>();
+        for (int i = 0; i < parsedItems.size(); i++) {
+            ParsedSignRequest item = parsedItems.get(i);
+            String key = MetaSecEngine.computeSessionIdentityKey(item.reqProfile, item.did, item.iid);
+            groups.computeIfAbsent(key, unused -> new ArrayList<>()).add(i);
+        }
+
+        @SuppressWarnings("unchecked")
+        LinkedHashMap<String, Object>[] orderedOut = new LinkedHashMap[parsedItems.size()];
+        for (Map.Entry<String, List<Integer>> entry : groups.entrySet()) {
+            MetaSecWorker engine = null;
+            boolean invalidate = false;
+            try {
+                engine = pool.borrowObject(entry.getKey());
+                for (int idx : entry.getValue()) {
+                    orderedOut[idx] = signParsedWithEngine(engine, parsedItems.get(idx));
+                }
+                markEngineHealthy(engine);
+            } catch (Exception e) {
+                if (isBorrowTimeout(e)) {
+                    writeBusy(ex, e.getMessage());
+                    return;
+                }
+                invalidate = true;
+                System.err.println("[metasec] batch error: " + e.getClass().getSimpleName());
+                writeJson(ex, 500, Map.of("success", false, "ok", false, "error", "Internal signing engine error"));
+                return;
+            } finally {
+                if (engine != null) {
+                    if (invalidate) {
+                        pool.invalidateObject(engine);
+                    } else {
+                        pool.returnObject(engine);
+                    }
+                }
+            }
+        }
+        writeJson(ex, 200, Map.of(
+                "ok", true,
+                "success", true,
+                "items", Arrays.asList(orderedOut)
+        ));
     }
 
     private static void handleFrameSign(HttpServerExchange ex, UnidbgWorkerPool<MetaSecWorker> pool) throws IOException {
@@ -675,7 +769,8 @@ public final class SignServer {
         MetaSecWorker engine = null;
         boolean invalidate = false;
         try {
-            engine = pool.borrowObject();
+            String sessionKey = MetaSecEngine.computeSessionIdentityKey(reqProfile, reqDid, reqIid);
+            engine = pool.borrowObject(sessionKey);
             engine.applyStatelessRequestProfile(reqProfile, reqDid, reqIid);
             Map<String, String> signed = engine.frameSign(data, mode);
             markEngineHealthy(engine);
@@ -871,7 +966,8 @@ public final class SignServer {
         MetaSecWorker engine = null;
         boolean invalidate = false;
         try {
-            engine = metaSecPool.borrowObject();
+            String sessionKey = MetaSecEngine.computeSessionIdentityKey(parsed.reqProfile, parsed.did, parsed.iid);
+            engine = metaSecPool.borrowObject(sessionKey);
             engine.applyStatelessRequestProfile(parsed.reqProfile, parsed.did, parsed.iid);
             Map<String, String> signed = engine.sign(parsed.url, effectiveHeaders);
             markEngineHealthy(engine);

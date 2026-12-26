@@ -91,6 +91,8 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             69, 10, 97, 105 };
     private static final long MAX_REQUESTS_BEFORE_RECYCLE = Long.getLong("metasec.worker.maxRequests", 5000L);
     private static final long MAX_BOOTSTRAPS_BEFORE_RECYCLE = Long.getLong("metasec.worker.maxBootstraps", 48L);
+    private static final long MAX_DYNARMIC_REQUESTS_BEFORE_RECYCLE = Long.getLong("metasec.worker.dynarmicMaxRequests", 25000L);
+    private static final long MAX_DYNARMIC_BOOTSTRAPS_BEFORE_RECYCLE = Long.getLong("metasec.worker.dynarmicMaxBootstraps", 120L);
     private static final boolean IS_WINDOWS = System.getProperty("os.name", "")
             .toLowerCase(java.util.Locale.ROOT)
             .contains("win");
@@ -119,6 +121,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     private final ApkVersionSignatureSpec.ElfRwWindow rwWindow;
     private final AtomicLong invocationCount = new AtomicLong(0);
     private final AtomicLong bootstrapCount = new AtomicLong(0);
+    private final AtomicLong sessionCacheHits = new AtomicLong(0);
     private final AtomicLong sessionHandleRef = new AtomicLong(0L);
     private final boolean unicornBackend;
     private final boolean unicornActive;
@@ -131,7 +134,8 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     private String sdkVersionStr = "v05.02.09-alpha.3";
     private String deviceId;
     private String installId;
-    private String boundSessionIdentityKey = "";
+    private volatile String boundSessionIdentityKey = "";
+    private boolean bootstrappingSdk = false;
 
     public MetaSecEngine() throws Exception {
         this(DeviceProfileConfig::loadDefault, resolveDefaultBackend());
@@ -288,8 +292,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                             + "/aweme/v1/feed/?aid=" + this.activeProfile.appId;
                     for (int w = 0; w < 3; w++) {
                         Map<String, String> warmOut = this.sign(dynWarmUrl, new String[0]);
-                        if (warmOut == null || warmOut.isEmpty()
-                                || !warmOut.containsKey("x-argus") || !warmOut.containsKey("x-gorgon")) {
+                        if (!hasSignHeadersPresent(warmOut)) {
                             throw new IllegalStateException("dynarmic warm-up sign missing x-argus/x-gorgon");
                         }
                     }
@@ -346,8 +349,11 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
 
     private static String resolveDefaultBackend() {
         String s = System.getProperty("metasec.backend",
-                System.getenv().getOrDefault("METASEC_BACKEND", "dynarmic"));
-        return s == null || s.trim().isEmpty() ? "dynarmic" : s.trim().toLowerCase(java.util.Locale.ROOT);
+                System.getenv().getOrDefault("METASEC_BACKEND", IS_WINDOWS ? "unicorn2" : "dynarmic"));
+        if (s == null || s.trim().isEmpty()) {
+            return IS_WINDOWS ? "unicorn2" : "dynarmic";
+        }
+        return s.trim().toLowerCase(java.util.Locale.ROOT);
     }
 
     private void syncBaseProfileFromSupplier() {
@@ -370,7 +376,30 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         this.memoryGuard.capturePreBootstrapArena(ranges);
     }
 
-    private static String computeSessionIdentityKey(DeviceProfileConfig p) {
+    public static String computeSessionIdentityKey(DeviceProfileConfig p, String reqDid, String reqIid) {
+        if (p == null) {
+            return "";
+        }
+        DeviceProfileConfig merged = p.copy();
+        applyRequestIds(merged, reqDid, reqIid, null);
+        return computeSessionIdentityKey(merged);
+    }
+
+    private static void applyRequestIds(DeviceProfileConfig target, String reqDid, String reqIid,
+            DeviceProfileConfig fallback) {
+        if (reqDid != null && !reqDid.isEmpty()) {
+            target.deviceId = reqDid;
+        } else if (fallback != null && (target.deviceId == null || target.deviceId.isEmpty())) {
+            target.deviceId = fallback.deviceId;
+        }
+        if (reqIid != null && !reqIid.isEmpty()) {
+            target.installId = reqIid;
+        } else if (fallback != null && (target.installId == null || target.installId.isEmpty())) {
+            target.installId = fallback.installId;
+        }
+    }
+
+    public static String computeSessionIdentityKey(DeviceProfileConfig p) {
         if (p == null) {
             return "";
         }
@@ -534,16 +563,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             synchronized (this) {
                 this.syncBaseProfileFromSupplier();
                 DeviceProfileConfig merged = (requestProfile != null ? requestProfile.copy() : this.baseProfile.copy());
-                if (reqDid != null && !reqDid.isEmpty()) {
-                    merged.deviceId = reqDid;
-                } else if (requestProfile == null && (merged.deviceId == null || merged.deviceId.isEmpty())) {
-                    merged.deviceId = this.baseProfile.deviceId;
-                }
-                if (reqIid != null && !reqIid.isEmpty()) {
-                    merged.installId = reqIid;
-                } else if (requestProfile == null && (merged.installId == null || merged.installId.isEmpty())) {
-                    merged.installId = this.baseProfile.installId;
-                }
+                applyRequestIds(merged, reqDid, reqIid, requestProfile == null ? this.baseProfile : null);
                 String targetKey = computeSessionIdentityKey(merged);
                 this.activeProfile = merged;
                 this.vfsResolver.setProfile(merged);
@@ -560,6 +580,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     }
                     this.sessionHandleRef.set(0L);
                     this.sdkInitialized = false;
+                    this.boundSessionIdentityKey = "";
                     this.deviceId = merged.deviceId;
                     this.installId = merged.installId;
                     this.activeSessionScopeKey = "session";
@@ -567,6 +588,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     this.restorePrefStoreFromGolden(merged);
                     this.bootstrapSdk(merged.appId, merged.deviceId, merged.installId);
                 } else {
+                    this.sessionCacheHits.incrementAndGet();
                     this.ensureIds(merged.deviceId, merged.installId);
                     if (merged.signSeq > 0L || merged.firstInstallTimeMs > 0L || merged.coldStartSec > 0L || merged.uptimeSec > 0L) {
                         this.syncNativeSequenceAndInstallTime(merged);
@@ -583,27 +605,16 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         try {
             synchronized (this) {
                 this.memoryGuard.cleanupAfterRequest();
-                long restoredUs = this.restorePreBootstrapArenaAndTls();
-                if (restoredUs <= 0L) {
-                    this.ready = false;
-                    return false;
-                }
                 this.syncBaseProfileFromSupplier();
                 this.activeProfile = this.baseProfile.copy();
-                this.deviceId = this.activeProfile.deviceId;
-                this.installId = this.activeProfile.installId;
                 this.vfsResolver.setProfile(this.activeProfile);
                 if (this.syscallHandler != null) {
                     this.syscallHandler.setProfile(this.activeProfile);
                 }
-                this.prefStore.clear();
-                this.prefStore.putAll(this.goldenPrefStore);
-                this.sessionHandleRef.set(0L);
-                this.sdkInitialized = false;
-                this.boundSessionIdentityKey = "";
                 long count = this.invocationCount.incrementAndGet();
-                boolean withinBootstrapCap = !this.unicornActive || this.bootstrapCount.get() < MAX_BOOTSTRAPS_BEFORE_RECYCLE;
-                return this.ready && count < MAX_REQUESTS_BEFORE_RECYCLE && withinBootstrapCap;
+                long reqCap = this.unicornActive ? MAX_REQUESTS_BEFORE_RECYCLE : MAX_DYNARMIC_REQUESTS_BEFORE_RECYCLE;
+                long bootCap = this.unicornActive ? MAX_BOOTSTRAPS_BEFORE_RECYCLE : MAX_DYNARMIC_BOOTSTRAPS_BEFORE_RECYCLE;
+                return this.ready && count < reqCap && this.bootstrapCount.get() < bootCap;
             }
         } finally {
             this.unlockUnicorn();
@@ -654,7 +665,9 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         this.lockUnicorn();
         try {
             synchronized (this) {
-                this.bootstrapCount.incrementAndGet();
+                this.bootstrappingSdk = true;
+                try {
+                    this.bootstrapCount.incrementAndGet();
                 String id = (appId == null || appId.isEmpty()) ? DEFAULT_APP_ID : appId;
                 if (did != null && !did.isEmpty()) {
                     this.deviceId = did;
@@ -704,9 +717,12 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                 }
                 this.ready = true;
                 if (this.getSessionHandle() != 0L) {
+                    this.boundSessionIdentityKey = computeSessionIdentityKey(this.activeProfile);
                     this.warmupSigns();
                     this.syncNativeSequenceAndInstallTime(this.activeProfile);
-                    this.boundSessionIdentityKey = computeSessionIdentityKey(this.activeProfile);
+                }
+                } finally {
+                    this.bootstrappingSdk = false;
                 }
             }
         } finally {
@@ -851,6 +867,31 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         this.sessionHandleRef.set(handle);
     }
 
+    @Override
+    public String getBoundSessionIdentityKey() {
+        return this.boundSessionIdentityKey;
+    }
+
+    private void ensureDirectExecutionBound() {
+        if (this.bootstrappingSdk) {
+            return;
+        }
+        String activeKey = computeSessionIdentityKey(this.activeProfile);
+        if (this.getSessionHandle() == 0L || !activeKey.equals(this.boundSessionIdentityKey)) {
+            if (this.getSessionHandle() != 0L && this.restorePreBootstrapArenaAndTls() <= 0L) {
+                this.ready = false;
+                throw new IllegalStateException("CoW arena restore failed before execution");
+            }
+            this.sessionHandleRef.set(0L);
+            this.sdkInitialized = false;
+            this.boundSessionIdentityKey = "";
+            this.deviceId = this.activeProfile.deviceId;
+            this.installId = this.activeProfile.installId;
+            this.restorePrefStoreFromGolden(this.activeProfile);
+            this.bootstrapSdk(this.activeProfile.appId, this.activeProfile.deviceId, this.activeProfile.installId);
+        }
+    }
+
     public Map<String, String> sign(String url, String[] headers) {
         this.lockUnicorn();
         try {
@@ -858,10 +899,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                 if (!this.ready) {
                     throw new IllegalStateException("engine not ready");
                 }
-                if (this.getSessionHandle() == 0L) {
-                    this.restorePrefStoreFromGolden(this.activeProfile);
-                    this.bootstrapSdk(this.activeProfile.appId, this.activeProfile.deviceId, this.activeProfile.installId);
-                }
+                this.ensureDirectExecutionBound();
                 if (this.syscallHandler != null) {
                     this.syscallHandler.randomizeRequestEntropy();
                 }
@@ -889,10 +927,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                 if (!this.ready) {
                     throw new IllegalStateException("engine not ready");
                 }
-                if (this.getSessionHandle() == 0L) {
-                    this.restorePrefStoreFromGolden(this.activeProfile);
-                    this.bootstrapSdk(this.activeProfile.appId, this.activeProfile.deviceId, this.activeProfile.installId);
-                }
+                this.ensureDirectExecutionBound();
                 if (this.syscallHandler != null) {
                     this.syscallHandler.randomizeRequestEntropy();
                 }
@@ -961,6 +996,8 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         m.put("pref_store_keys", this.prefStore.size());
         m.put("golden_pref_store_keys", this.goldenPrefStore.size());
         m.put("invocation_count", this.invocationCount.get());
+        m.put("bootstrap_count", this.bootstrapCount.get());
+        m.put("session_cache_hits", this.sessionCacheHits.get());
         m.put("local_ref_purges", this.memoryGuard.getLocalRefPurgeCount());
         m.put("freed_native_blocks", this.memoryGuard.getFreedBlockCount());
         m.put("sigsegv_recoveries", this.memoryGuard.getSigsegvRecoveryCount());
@@ -1027,6 +1064,26 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             out[i] = new StringObject(this.vm, values[i] == null ? "" : values[i]);
         }
         return out;
+    }
+
+    public static boolean hasSignHeadersPresent(Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) {
+            return false;
+        }
+        boolean hasArgus = false;
+        boolean hasGorgon = false;
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null || entry.getValue().isEmpty()) {
+                continue;
+            }
+            String k = entry.getKey().toLowerCase(java.util.Locale.ROOT);
+            if ("x-argus".equals(k)) {
+                hasArgus = true;
+            } else if ("x-gorgon".equals(k)) {
+                hasGorgon = true;
+            }
+        }
+        return hasArgus && hasGorgon;
     }
 
     private static Map<String, String> parseHeaderArray(DvmObject<?> result) {

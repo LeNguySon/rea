@@ -2,24 +2,28 @@ package com.ide.tiktok.metasec;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
 /**
  * Phase 2.3: Thread-safe Unidbg Worker ObjectPool (inspired by unidbg-boot-server).
  * - Reuses initialized Unidbg instances across concurrent HTTP threads without reloading .so files.
+ * - Matches idle workers by session identity key when available to maximize MetaSec session cache hits.
  * - Enforces maxActive concurrency bound via Semaphore and recycles workers after maxRequestsPerWorker
- *   to bound Unicorn native memory growth in continuous Docker/WSL2 runtimes.
+ *   to bound native memory growth in continuous Docker/WSL2 runtimes.
  */
 public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoCloseable {
     @FunctionalInterface
@@ -35,10 +39,13 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
     private final String poolName;
     private final WorkerFactory<T> factory;
     private final WorkerResetHook<T> resetHook;
+    private final Function<T, String> sessionKeyExtractor;
     private final int minIdle;
     private final int maxActive;
     private final long borrowTimeoutMs;
-    private final ArrayBlockingQueue<T> idleQueue;
+    private final Deque<T> idlePool;
+    private final Object poolLock = new Object();
+    private int liveOrCreatingWorkers = 0;
     private final Set<T> borrowed = ConcurrentHashMap.newKeySet();
     private final Semaphore permits;
     private final AtomicInteger totalCreated = new AtomicInteger(0);
@@ -55,25 +62,45 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
             WorkerFactory<T> factory,
             WorkerResetHook<T> resetHook
     ) throws Exception {
+        this(poolName, minIdle, maxActive, borrowTimeoutMs, factory, resetHook, null);
+    }
+
+    public UnidbgWorkerPool(
+            String poolName,
+            int minIdle,
+            int maxActive,
+            long borrowTimeoutMs,
+            WorkerFactory<T> factory,
+            WorkerResetHook<T> resetHook,
+            Function<T, String> sessionKeyExtractor
+    ) throws Exception {
         this.poolName = poolName;
         this.minIdle = Math.max(1, minIdle);
         this.maxActive = Math.max(this.minIdle, maxActive);
         this.borrowTimeoutMs = Math.max(1000L, borrowTimeoutMs);
         this.factory = factory;
         this.resetHook = resetHook;
-        this.idleQueue = new ArrayBlockingQueue<>(this.maxActive);
+        this.sessionKeyExtractor = sessionKeyExtractor;
+        this.idlePool = new ArrayDeque<>(this.maxActive);
         this.permits = new Semaphore(this.maxActive, true);
 
         purgeStaleTempDirs(1_800_000L);
         for (int i = 0; i < this.minIdle; i++) {
             T worker = this.factory.create();
             this.totalCreated.incrementAndGet();
-            this.idleQueue.offer(worker);
+            synchronized (this.poolLock) {
+                this.idlePool.offerLast(worker);
+                this.liveOrCreatingWorkers++;
+            }
         }
         System.out.println("[pool:" + this.poolName + "] pre-warmed minIdle=" + this.minIdle + " maxActive=" + this.maxActive);
     }
 
     public T borrowObject() throws Exception {
+        return this.borrowObject(null);
+    }
+
+    public T borrowObject(String preferredSessionKey) throws Exception {
         if (this.closed.get()) {
             throw new IllegalStateException("Pool " + this.poolName + " is closed");
         }
@@ -81,13 +108,11 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
             throw new IllegalStateException("Timeout waiting for Unidbg worker from pool " + this.poolName);
         }
         boolean success = false;
+        boolean reservedSlot = false;
         try {
-            // Fast path: reuse an idle pre-warmed worker (~15ms per sign vs ~3.5s cold SO load)
-            T worker = this.idleQueue.poll();
+            T worker = this.pollMatchingIdle(preferredSessionKey);
             if (worker == null) {
-                worker = this.idleQueue.poll(400L, TimeUnit.MILLISECONDS);
-            }
-            if (worker == null) {
+                reservedSlot = true;
                 worker = this.factory.create();
                 this.totalCreated.incrementAndGet();
             }
@@ -98,8 +123,38 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
             return worker;
         } finally {
             if (!success) {
+                if (reservedSlot) {
+                    synchronized (this.poolLock) {
+                        this.liveOrCreatingWorkers = Math.max(0, this.liveOrCreatingWorkers - 1);
+                    }
+                }
                 this.permits.release();
             }
+        }
+    }
+
+    private T pollMatchingIdle(String preferredSessionKey) {
+        synchronized (this.poolLock) {
+            if (this.idlePool.isEmpty()) {
+                this.liveOrCreatingWorkers++;
+                return null;
+            }
+            if (preferredSessionKey != null && !preferredSessionKey.isEmpty() && this.sessionKeyExtractor != null) {
+                Iterator<T> it = this.idlePool.descendingIterator();
+                while (it.hasNext()) {
+                    T candidate = it.next();
+                    if (preferredSessionKey.equals(this.sessionKeyExtractor.apply(candidate))) {
+                        it.remove();
+                        return candidate;
+                    }
+                }
+                if (this.liveOrCreatingWorkers < this.maxActive) {
+                    this.liveOrCreatingWorkers++;
+                    return null;
+                }
+                return this.idlePool.pollFirst();
+            }
+            return this.idlePool.pollLast();
         }
     }
 
@@ -112,7 +167,16 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
         this.activeBorrowed.decrementAndGet();
         try {
             boolean reusable = !this.closed.get() && (this.resetHook == null || this.resetHook.resetAndValidate(worker));
-            if (!reusable || !this.idleQueue.offer(worker)) {
+            boolean returned = false;
+            synchronized (this.poolLock) {
+                if (reusable && this.idlePool.size() < this.maxActive) {
+                    this.idlePool.offerLast(worker);
+                    returned = true;
+                } else {
+                    this.liveOrCreatingWorkers = Math.max(0, this.liveOrCreatingWorkers - 1);
+                }
+            }
+            if (!returned) {
                 this.totalRecycled.incrementAndGet();
                 this.quietClose(worker);
             }
@@ -125,6 +189,9 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
         if (worker != null) {
             this.borrowed.remove(worker);
             this.activeBorrowed.decrementAndGet();
+            synchronized (this.poolLock) {
+                this.liveOrCreatingWorkers = Math.max(0, this.liveOrCreatingWorkers - 1);
+            }
             this.totalRecycled.incrementAndGet();
             this.quietClose(worker);
         }
@@ -139,11 +206,15 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
     }
 
     public Map<String, Object> stats() {
+        int idleCount;
+        synchronized (this.poolLock) {
+            idleCount = this.idlePool.size();
+        }
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("pool_name", this.poolName);
         m.put("min_idle", this.minIdle);
         m.put("max_active", this.maxActive);
-        m.put("idle_count", this.idleQueue.size());
+        m.put("idle_count", idleCount);
         m.put("active_borrowed", this.activeBorrowed.get());
         m.put("total_created", this.totalCreated.get());
         m.put("total_borrows", this.totalBorrows.get());
@@ -156,8 +227,13 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
         if (!this.closed.compareAndSet(false, true)) {
             return;
         }
-        T worker;
-        while ((worker = this.idleQueue.poll()) != null) {
+        List<T> toClose = new ArrayList<>();
+        synchronized (this.poolLock) {
+            while (!this.idlePool.isEmpty()) {
+                toClose.add(this.idlePool.pollFirst());
+            }
+        }
+        for (T worker : toClose) {
             this.quietClose(worker);
         }
         List<T> lingering = new ArrayList<>(this.borrowed);

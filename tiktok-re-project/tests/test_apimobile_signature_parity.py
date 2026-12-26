@@ -947,6 +947,464 @@ public final class CowTlsStressProbe {
             self.assertEqual(decode_pb(pb_73[23][0][1])[1][0][1], b"Pixel 8")  # type: ignore[arg-type]
             self.assertEqual(decode_pb(pb_74[23][0][1])[1][0][1], b"SM-S928B")  # type: ignore[arg-type]
 
+    def test_step1a_warm_session_reuse_avoids_rebootstrap_and_worker_pool_prefers_affine_worker(self) -> None:
+        jar_path = _UNIDBG_DIR / "app.jar"
+        if not jar_path.is_file():
+            self.skipTest("unidbg-signer/app.jar not present")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            classes_dir = Path(td) / "classes"
+            classes_dir.mkdir(parents=True, exist_ok=True)
+            java_sources = [
+                str(p)
+                for p in (_UNIDBG_DIR / "src" / "main" / "java").rglob("*.java")
+                if p.name not in ("Bootstrap.java", "SignTwice.java")
+            ]
+            probe = Path(td) / "Step1ASessionCacheProbe.java"
+            probe.write_text(
+                """
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ide.tiktok.metasec.DeviceProfileConfig;
+import com.ide.tiktok.metasec.MetaSecEngine;
+import com.ide.tiktok.metasec.MetaSecWorker;
+import com.ide.tiktok.metasec.UnidbgWorkerPool;
+import java.util.Map;
+
+public class Step1ASessionCacheProbe {
+    private static long num(Map<String, Object> m, String key) {
+        Object v = m.get(key);
+        return v instanceof Number n ? n.longValue() : -1L;
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.setProperty("metasec.backend", "unicorn2");
+        ObjectMapper mapper = new ObjectMapper();
+        DeviceProfileConfig devA1 = DeviceProfileConfig.fromJson(mapper.readTree(
+            "{\\"deviceId\\":\\"7710009000000000001\\",\\"installId\\":\\"7720008000000000001\\","
+            + "\\"model\\":\\"23127PN0CG\\",\\"appVersion\\":\\"36.5.4\\",\\"osRelease\\":\\"14\\",\\"sdkInt\\":34,"
+            + "\\"secDeviceToken\\":\\"1_MS_STEP1A_A_111\\",\\"signSeq\\":12,\\"firstInstallTimeMs\\":1780000000000}"
+        ));
+        DeviceProfileConfig devA2 = DeviceProfileConfig.fromJson(mapper.readTree(
+            "{\\"deviceId\\":\\"7710009000000000001\\",\\"installId\\":\\"7720008000000000001\\","
+            + "\\"model\\":\\"23127PN0CG\\",\\"appVersion\\":\\"36.5.4\\",\\"osRelease\\":\\"14\\",\\"sdkInt\\":34,"
+            + "\\"secDeviceToken\\":\\"1_MS_STEP1A_A_111\\",\\"signSeq\\":13,\\"firstInstallTimeMs\\":1780000000000}"
+        ));
+        DeviceProfileConfig devB = DeviceProfileConfig.fromJson(mapper.readTree(
+            "{\\"deviceId\\":\\"7710009000123456789\\",\\"installId\\":\\"7720008000198765432\\","
+            + "\\"model\\":\\"SM-S931B\\",\\"appVersion\\":\\"36.5.4\\",\\"osRelease\\":\\"15\\",\\"sdkInt\\":35,"
+            + "\\"secDeviceToken\\":\\"\\",\\"signSeq\\":25,\\"firstInstallTimeMs\\":1782000000000}"
+        ));
+        try (MetaSecEngine eng = new MetaSecEngine(() -> DeviceProfileConfig.loadDefault(), "unicorn2")) {
+            eng.applyStatelessRequestProfile(devA1, devA1.deviceId, devA1.installId);
+            Map<String, String> r1 = eng.sign(
+                "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=" + devA1.deviceId,
+                new String[] { "cookie", "sessionid=aaa" }
+            );
+            eng.resetAfterRequest();
+            Map<String, Object> t1 = eng.telemetrySnapshot();
+
+            eng.applyStatelessRequestProfile(devA2, devA2.deviceId, devA2.installId);
+            Map<String, String> r2 = eng.sign(
+                "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=" + devA2.deviceId,
+                new String[] { "cookie", "sessionid=aaa" }
+            );
+            eng.resetAfterRequest();
+            Map<String, Object> t2 = eng.telemetrySnapshot();
+
+            eng.applyStatelessRequestProfile(devB, devB.deviceId, devB.installId);
+            Map<String, String> r3 = eng.sign(
+                "https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233&device_id=" + devB.deviceId,
+                new String[] { "cookie", "sessionid=bbb" }
+            );
+            Map<String, Object> t3 = eng.telemetrySnapshot();
+
+            System.out.println("BOOT=" + num(t1, "bootstrap_count") + "," + num(t2, "bootstrap_count") + "," + num(t3, "bootstrap_count"));
+            System.out.println("HITS=" + num(t1, "session_cache_hits") + "," + num(t2, "session_cache_hits") + "," + num(t3, "session_cache_hits"));
+            System.out.println("COW=" + num(t1, "cow_memory_snapshot_restores") + "," + num(t2, "cow_memory_snapshot_restores") + "," + num(t3, "cow_memory_snapshot_restores"));
+            System.out.println("ARGUS2=" + r2.getOrDefault("x-argus", r2.getOrDefault("X-Argus", "")));
+            System.out.println("ARGUS3=" + r3.getOrDefault("x-argus", r3.getOrDefault("X-Argus", "")));
+        }
+
+        String keyA = MetaSecEngine.computeSessionIdentityKey(devA1);
+        String keyB = MetaSecEngine.computeSessionIdentityKey(devB);
+        UnidbgWorkerPool<MetaSecWorker> pool = new UnidbgWorkerPool<>(
+                "aff-test",
+                2,
+                2,
+                4000L,
+                () -> new MetaSecEngine(() -> DeviceProfileConfig.loadDefault(), "unicorn2"),
+                MetaSecWorker::resetAfterRequest,
+                MetaSecWorker::getBoundSessionIdentityKey
+        );
+        MetaSecWorker wA = pool.borrowObject(keyA);
+        wA.applyStatelessRequestProfile(devA1, devA1.deviceId, devA1.installId);
+        wA.sign("https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233", new String[0]);
+        pool.returnObject(wA);
+
+        MetaSecWorker wB = pool.borrowObject(keyB);
+        wB.applyStatelessRequestProfile(devB, devB.deviceId, devB.installId);
+        wB.sign("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", new String[0]);
+        pool.returnObject(wB);
+
+        MetaSecWorker wA2 = pool.borrowObject(keyA);
+        wA2.applyStatelessRequestProfile(devA2, devA2.deviceId, devA2.installId);
+        wA2.sign("https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233", new String[0]);
+        long hitsA = ((Number) wA2.telemetrySnapshot().get("session_cache_hits")).longValue();
+        pool.returnObject(wA2);
+
+        MetaSecWorker wB2 = pool.borrowObject(keyB);
+        wB2.applyStatelessRequestProfile(devB, devB.deviceId, devB.installId);
+        wB2.sign("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", new String[0]);
+        long hitsB = ((Number) wB2.telemetrySnapshot().get("session_cache_hits")).longValue();
+        pool.returnObject(wB2);
+
+        System.out.println("POOL_HITS=" + hitsA + "," + hitsB);
+        System.out.flush();
+        Runtime.getRuntime().halt(0);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            comp = subprocess.run(
+                ["javac", "--release", "21", "-encoding", "UTF-8", "-d", str(classes_dir), "-cp", str(jar_path), *java_sources, str(probe)],
+                capture_output=True,
+                text=True,
+            )
+            if comp.returncode != 0:
+                self.fail(f"javac failed:\n{comp.stderr}\n{comp.stdout}")
+            proc = subprocess.run(
+                ["java", f"-XX:ErrorFile={td}/hs_err.log", "-cp", f"{classes_dir};{jar_path}", "Step1ASessionCacheProbe"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=td,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"java failed:\n{proc.stderr}\n{proc.stdout}")
+            vals: dict[str, str] = {}
+            for line in proc.stdout.splitlines():
+                if "=" in line and line.startswith(("BOOT=", "HITS=", "COW=", "ARGUS2=", "ARGUS3=", "POOL_HITS=")):
+                    k, v = line.split("=", 1)
+                    vals[k] = v.strip()
+            b1, b2, b3 = [int(x) for x in vals["BOOT"].split(",")]
+            h1, h2, h3 = [int(x) for x in vals["HITS"].split(",")]
+            c1, c2, c3 = [int(x) for x in vals["COW"].split(",")]
+            self.assertEqual(b2, b1)
+            self.assertEqual(b3, b2 + 1)
+            self.assertGreaterEqual(h2, h1 + 1)
+            self.assertEqual(h3, h2)
+            self.assertEqual(c2, c1)
+            self.assertGreater(c3, c2)
+            pb2 = decrypt_argus_protobuf(vals["ARGUS2"])
+            self.assertEqual(pb2[16][0][1], b"1_MS_STEP1A_A_111")
+            self.assertEqual(int(decode_pb(pb2[15][0][1])[1][0][1]) >> 1, 13)  # type: ignore[arg-type]
+            self.assertEqual(decode_pb(pb2[23][0][1])[1][0][1], b"23127PN0CG")  # type: ignore[arg-type]
+            pb3 = decrypt_argus_protobuf(vals["ARGUS3"])
+            self.assertEqual(pb3.get(16, [(2, b"")])[0][1], b"")
+            self.assertEqual(decode_pb(pb3[23][0][1])[1][0][1], b"SM-S931B")  # type: ignore[arg-type]
+            pa, pb = [int(x) for x in vals["POOL_HITS"].split(",")]
+            self.assertGreaterEqual(pa, 1)
+            self.assertGreaterEqual(pb, 1)
+
+    def test_step1b_signserver_and_compose_enable_dynarmic_on_linux_with_windows_guard(self) -> None:
+        sign_server_java = (_UNIDBG_DIR / "src" / "main" / "java" / "com" / "ide" / "tiktok" / "metasec" / "SignServer.java").read_text(encoding="utf-8")
+        self.assertIn("resolveDefaultMetasecBackend", sign_server_java)
+        self.assertIn('"unicorn2"', sign_server_java)
+        self.assertIn('"dynarmic"', sign_server_java)
+        deploy_dir = _REPO_ROOT.parent.parent / "TictokCloudServer" / "deploy"
+        if deploy_dir.is_dir():
+            for fname in ("docker-compose.yml", "docker-compose.win10-16g.yml"):
+                txt = (deploy_dir / fname).read_text(encoding="utf-8")
+                self.assertIn("${METASEC_BACKEND:-dynarmic}", txt, msg=f"{fname} should default METASEC_BACKEND=dynarmic")
+            env_ex = (deploy_dir / ".env.example").read_text(encoding="utf-8")
+            self.assertIn("METASEC_BACKEND=dynarmic", env_ex)
+        mse_java = (_UNIDBG_DIR / "src" / "main" / "java" / "com" / "ide" / "tiktok" / "metasec" / "MetaSecEngine.java").read_text(encoding="utf-8")
+        self.assertIn("hasSignHeadersPresent", mse_java)
+        self.assertNotIn('!warmOut.containsKey("x-argus")', mse_java)
+        self.assertIn("MAX_DYNARMIC_BOOTSTRAPS_BEFORE_RECYCLE", mse_java)
+
+    def test_step1a_worker_pool_grows_dedicated_workers_on_miss_up_to_max_active(self) -> None:
+        jar_path = _UNIDBG_DIR / "app.jar"
+        if not jar_path.is_file():
+            self.skipTest("unidbg-signer/app.jar not present")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            classes_dir = Path(td) / "classes"
+            classes_dir.mkdir(parents=True, exist_ok=True)
+            pool_src = _UNIDBG_DIR / "src" / "main" / "java" / "com" / "ide" / "tiktok" / "metasec" / "UnidbgWorkerPool.java"
+            probe = Path(td) / "PoolGrowthProbe.java"
+            probe.write_text(
+                """
+import com.ide.tiktok.metasec.UnidbgWorkerPool;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class PoolGrowthProbe {
+    static final class DummyWorker implements AutoCloseable {
+        String key = "";
+        int switchCount = 0;
+        void bind(String k) {
+            if (!k.equals(this.key)) {
+                this.switchCount++;
+                this.key = k;
+            }
+        }
+        public void close() {}
+    }
+
+    public static void main(String[] args) throws Exception {
+        AtomicInteger created = new AtomicInteger(0);
+        try (UnidbgWorkerPool<DummyWorker> pool = new UnidbgWorkerPool<>(
+                "growth",
+                1,
+                3,
+                2000L,
+                () -> {
+                    created.incrementAndGet();
+                    return new DummyWorker();
+                },
+                w -> true,
+                w -> w.key
+        )) {
+            for (int r = 0; r < 6; r++) {
+                String k = "dev_" + (r % 3);
+                DummyWorker w = pool.borrowObject(k);
+                w.bind(k);
+                pool.returnObject(w);
+            }
+            DummyWorker w0 = pool.borrowObject("dev_0");
+            DummyWorker w1 = pool.borrowObject("dev_1");
+            DummyWorker w2 = pool.borrowObject("dev_2");
+            System.out.println("CREATED=" + created.get() + " SWITCHES=" + w0.switchCount + "," + w1.switchCount + "," + w2.switchCount);
+            pool.returnObject(w0);
+            pool.returnObject(w1);
+            pool.returnObject(w2);
+        }
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            comp = subprocess.run(
+                ["javac", "--release", "21", "-encoding", "UTF-8", "-d", str(classes_dir), str(pool_src), str(probe)],
+                capture_output=True,
+                text=True,
+            )
+            if comp.returncode != 0:
+                self.fail(f"javac failed:\n{comp.stderr}\n{comp.stdout}")
+            proc = subprocess.run(
+                ["java", "-cp", str(classes_dir), "PoolGrowthProbe"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"java failed:\n{proc.stderr}\n{proc.stdout}")
+            self.assertIn("CREATED=3 SWITCHES=1,1,1", proc.stdout)
+
+    def test_step1a_compute_session_identity_key_applies_top_level_ids(self) -> None:
+        jar_path = _UNIDBG_DIR / "app.jar"
+        if not jar_path.is_file():
+            self.skipTest("unidbg-signer/app.jar not present")
+        sign_server_src = (_UNIDBG_DIR / "src" / "main" / "java" / "com" / "ide" / "tiktok" / "metasec" / "SignServer.java").read_text(encoding="utf-8")
+        self.assertIn("MetaSecEngine.computeSessionIdentityKey(", sign_server_src)
+        self.assertNotIn("computeSessionIdentityKey(parsed.reqProfile)", sign_server_src)
+        self.assertNotIn("computeSessionIdentityKey(reqProfile)", sign_server_src)
+        self.assertNotIn("computeSessionIdentityKey(parsedItems.get(i).reqProfile)", sign_server_src)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            classes_dir = Path(td) / "classes"
+            classes_dir.mkdir(parents=True, exist_ok=True)
+            java_sources = [
+                str(p)
+                for p in (_UNIDBG_DIR / "src" / "main" / "java").rglob("*.java")
+                if p.name not in ("Bootstrap.java", "SignTwice.java")
+            ]
+            probe = Path(td) / "SessionKeyProbe.java"
+            probe.write_text(
+                "\n".join([
+                    "import com.ide.tiktok.metasec.DeviceProfileConfig;",
+                    "import com.ide.tiktok.metasec.MetaSecEngine;",
+                    "public class SessionKeyProbe {",
+                    "  public static void main(String[] args) {",
+                    "    DeviceProfileConfig base = DeviceProfileConfig.loadDefault();",
+                    "    DeviceProfileConfig expected = base.copy();",
+                    "    expected.deviceId = \"7712260435706414602\";",
+                    "    expected.installId = \"7712262302921492244\";",
+                    "    String kMerged = MetaSecEngine.computeSessionIdentityKey(base, \"7712260435706414602\", \"7712262302921492244\");",
+                    "    String kExp = MetaSecEngine.computeSessionIdentityKey(expected);",
+                    "    if (!kMerged.equals(kExp)) { throw new AssertionError(kMerged + \" != \" + kExp); }",
+                    "    System.out.println(\"KEY_MATCH=\" + kMerged);",
+                    "  }",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            comp = subprocess.run(
+                ["javac", "--release", "21", "-encoding", "UTF-8", "-d", str(classes_dir), "-cp", str(jar_path), *java_sources, str(probe)],
+                capture_output=True,
+                text=True,
+            )
+            if comp.returncode != 0:
+                self.fail(f"javac failed:\n{comp.stderr}\n{comp.stdout}")
+            proc = subprocess.run(
+                ["java", "-cp", f"{classes_dir};{jar_path}", "SessionKeyProbe"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"java failed:\n{proc.stderr}\n{proc.stdout}")
+            self.assertIn("KEY_MATCH=", proc.stdout)
+
+    def test_step1e_signserver_batch_endpoint_groups_by_device_and_preserves_order(self) -> None:
+        jar_path = _UNIDBG_DIR / "app.jar"
+        if not jar_path.is_file():
+            self.skipTest("unidbg-signer/app.jar not present")
+        import socket
+        import time
+        import urllib.request
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            classes_dir = Path(td) / "classes"
+            classes_dir.mkdir(parents=True, exist_ok=True)
+            java_sources = [
+                str(p)
+                for p in (_UNIDBG_DIR / "src" / "main" / "java").rglob("*.java")
+                if p.name not in ("Bootstrap.java", "SignTwice.java")
+            ]
+            comp = subprocess.run(
+                ["javac", "--release", "21", "-encoding", "UTF-8", "-d", str(classes_dir), "-cp", str(jar_path), *java_sources],
+                capture_output=True,
+                text=True,
+            )
+            if comp.returncode != 0:
+                self.fail(f"javac failed:\n{comp.stderr}\n{comp.stdout}")
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+
+            env = {
+                **os.environ,
+                "METASEC_ALLOW_INSECURE_NO_SECRET": "true",
+                "METASEC_BACKEND": "unicorn2",
+                "ENCRYPTOR_BACKEND": "unicorn2",
+            }
+            proc = subprocess.Popen(
+                [
+                    "java",
+                    "-Dmetasec.bind=127.0.0.1",
+                    "-Dmetasec.backend=unicorn2",
+                    "-Dmetasec.pool.minIdle=1",
+                    "-Dmetasec.pool.maxActive=1",
+                    "-Dmetasec.workerProcess=false",
+                    "-cp",
+                    f"{classes_dir};{jar_path}",
+                    "com.ide.tiktok.metasec.SignServer",
+                    str(port),
+                ],
+                cwd=td,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            try:
+                health = None
+                deadline = time.time() + 60.0
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        out = proc.stdout.read() if proc.stdout else ""
+                        self.fail(f"SignServer exited early rc={proc.returncode}:\n{out}")
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as resp:
+                            if resp.status == 200:
+                                health = json.loads(resp.read().decode("utf-8"))
+                                if health.get("ready"):
+                                    break
+                    except Exception:
+                        time.sleep(0.5)
+                self.assertIsNotNone(health, "SignServer /health did not become ready")
+                self.assertTrue(health.get("ready"))
+                self.assertTrue(health.get("batch"))
+                self.assertEqual((health.get("worker_telemetry") or {}).get("backend_class"), "Unicorn2Backend")
+
+                prof_a = {
+                    "deviceId": "7710009000000000101",
+                    "installId": "7720008000000000101",
+                    "model": "23127PN0CG",
+                    "appVersion": "36.5.4",
+                    "osRelease": "14",
+                    "sdkInt": 34,
+                    "secDeviceToken": "1_MS_SEC_TOK_BATCH_111_OK",
+                    "signSeq": 12,
+                    "firstInstallTimeMs": 1780000000000,
+                }
+                prof_a2 = {**prof_a, "signSeq": 13}
+                prof_b = {
+                    "deviceId": "7710009000123456102",
+                    "installId": "7720008000198765102",
+                    "model": "SM-S931B",
+                    "appVersion": "36.5.4",
+                    "osRelease": "15",
+                    "sdkInt": 35,
+                    "secDeviceToken": "",
+                    "signSeq": 25,
+                    "firstInstallTimeMs": 1782000000000,
+                }
+                batch_payload = {
+                    "items": [
+                        {
+                            "url": "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=" + prof_a["deviceId"],
+                            "device_id": prof_a["deviceId"],
+                            "iid": prof_a["installId"],
+                            "device_profile": prof_a,
+                            "headers": {"cookie": "sessionid=aaa"},
+                        },
+                        {
+                            "url": "https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233&device_id=" + prof_b["deviceId"],
+                            "device_id": prof_b["deviceId"],
+                            "iid": prof_b["installId"],
+                            "device_profile": prof_b,
+                            "headers": {"cookie": "sessionid=bbb"},
+                        },
+                        {
+                            "url": "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=" + prof_a2["deviceId"],
+                            "device_id": prof_a2["deviceId"],
+                            "iid": prof_a2["installId"],
+                            "device_profile": prof_a2,
+                            "headers": {"cookie": "sessionid=aaa"},
+                        },
+                    ]
+                }
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/batch",
+                    data=json.dumps(batch_payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=30.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body.get("ok"))
+                items = body["items"]
+                self.assertEqual(len(items), 3)
+                pb0 = decrypt_argus_protobuf(items[0]["result"]["x-argus"])
+                pb1 = decrypt_argus_protobuf(items[1]["result"]["x-argus"])
+                pb2 = decrypt_argus_protobuf(items[2]["result"]["x-argus"])
+                self.assertIn(16, pb0, msg=f"pb0 keys={sorted(pb0.keys())} body0={items[0]}")
+                self.assertEqual(pb0[16][0][1], b"1_MS_SEC_TOK_BATCH_111_OK")
+                self.assertEqual(decode_pb(pb0[23][0][1])[1][0][1], b"23127PN0CG")  # type: ignore[arg-type]
+                self.assertEqual(int(decode_pb(pb0[15][0][1])[1][0][1]) >> 1, 12)  # type: ignore[arg-type]
+                self.assertEqual(pb1.get(16, [(2, b"")])[0][1], b"")
+                self.assertEqual(decode_pb(pb1[23][0][1])[1][0][1], b"SM-S931B")  # type: ignore[arg-type]
+                self.assertEqual(decode_pb(pb2[23][0][1])[1][0][1], b"23127PN0CG")  # type: ignore[arg-type]
+                self.assertEqual(int(decode_pb(pb2[15][0][1])[1][0][1]) >> 1, 13)  # type: ignore[arg-type]
+                self.assertIn(16, pb2, msg=f"pb2 keys={sorted(pb2.keys())} body2={items[2]}")
+                self.assertEqual(pb2[16][0][1], b"1_MS_SEC_TOK_BATCH_111_OK")
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
 
 if __name__ == "__main__":
     unittest.main()
