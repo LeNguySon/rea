@@ -6,6 +6,7 @@ import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.List;
 import java.util.Map;
 
 public final class ApkVersionSignatureSpec {
@@ -14,6 +15,19 @@ public final class ApkVersionSignatureSpec {
     public static final String DEFAULT_MS_SETTINGS_ANDROID =
             "5d3a57922d5da57e49f3625d79d0d4669632612f6582c496d8487843468bbb85fcbe5f71fde92348b08d9efdd9971c3040dcbab55c2b2843";
     public static final String DEFAULT_APK_SIG_MD5 = "194326e82c84a639a52e5c023116f12a";
+
+    public static final class UnsupportedApkVersionException extends IllegalArgumentException {
+        private final String requestedVersion;
+
+        public UnsupportedApkVersionException(String requestedVersion, String message) {
+            super(message);
+            this.requestedVersion = requestedVersion;
+        }
+
+        public String getRequestedVersion() {
+            return this.requestedVersion;
+        }
+    }
 
     public record Spec(
             String appVersion,
@@ -33,10 +47,11 @@ public final class ApkVersionSignatureSpec {
             long bssJniTlsOff,
             int bssJniTlsLen,
             long bssEmutlsCtrlOff,
-            int bssEmutlsCtrlLen
+            int bssEmutlsCtrlLen,
+            boolean verified
     ) {
         public boolean hasVerifiedTlsOffsets() {
-            return this.bssSignSeqOff > 0L && this.bssInitTsOff > 0L;
+            return this.verified && this.bssSignSeqOff > 0L && this.bssInitTsOff > 0L;
         }
     }
 
@@ -51,7 +66,7 @@ public final class ApkVersionSignatureSpec {
             "36.5.4",
             2023605040L,
             2023605040,
-            "v05.02.09-alpha.3",
+            "v05.02.09-ov-android",
             84019488,
             DEFAULT_APK_SIG_MD5,
             DeviceProfileConfig.CERT_MUSICAL_LY_907B_HEX,
@@ -65,7 +80,8 @@ public final class ApkVersionSignatureSpec {
             0x200cc0L,
             0x08,
             0x202380L,
-            0x40
+            0x40,
+            true
     );
 
     private static final Spec V40_1_4 = new Spec(
@@ -86,7 +102,8 @@ public final class ApkVersionSignatureSpec {
             0L,
             0,
             0L,
-            0
+            0,
+            false
     );
 
     private static final Spec V47_1_1 = new Spec(
@@ -107,7 +124,8 @@ public final class ApkVersionSignatureSpec {
             0L,
             0,
             0L,
-            0
+            0,
+            false
     );
 
     private static final Map<String, Spec> SPECS = Map.of(
@@ -116,14 +134,49 @@ public final class ApkVersionSignatureSpec {
             "47.1.1", V47_1_1
     );
 
+    private static final List<String> VERIFIED_VERSIONS = SPECS.values().stream()
+            .filter(Spec::verified)
+            .map(Spec::appVersion)
+            .sorted()
+            .toList();
+
     private ApkVersionSignatureSpec() {
+    }
+
+    private static boolean allowUnverifiedApk() {
+        return Boolean.getBoolean("metasec.allowUnverifiedApk")
+                || "true".equalsIgnoreCase(System.getenv("METASEC_ALLOW_UNVERIFIED_APK"));
+    }
+
+    public static List<String> supportedVerifiedVersions() {
+        return VERIFIED_VERSIONS;
+    }
+
+    public static boolean isVerifiedVersion(String appVersion) {
+        if (appVersion == null || appVersion.isBlank()) {
+            return false;
+        }
+        Spec spec = SPECS.get(appVersion.trim());
+        return spec != null && spec.verified();
     }
 
     public static Spec forVersion(String appVersion) {
         if (appVersion == null || appVersion.isBlank()) {
             return V36_5_4;
         }
-        return SPECS.getOrDefault(appVersion.trim(), V36_5_4);
+        String trimmed = appVersion.trim();
+        Spec spec = SPECS.get(trimmed);
+        if (spec == null) {
+            throw new UnsupportedApkVersionException(
+                    trimmed,
+                    "Unsupported apk_version; supported_apk_versions=" + VERIFIED_VERSIONS);
+        }
+        if (!spec.verified() && !allowUnverifiedApk()) {
+            throw new UnsupportedApkVersionException(
+                    trimmed,
+                    "APK version is not verified for production; supported_apk_versions=" + VERIFIED_VERSIONS);
+        }
+        return spec;
     }
 
     public static Spec bundledSoSpec() {

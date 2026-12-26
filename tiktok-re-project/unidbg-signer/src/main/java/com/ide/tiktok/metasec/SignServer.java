@@ -1,11 +1,14 @@
 package com.ide.tiktok.metasec;
 
+import com.fasterxml.jackson.core.JsonParseException;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.undertow.Undertow;
 import io.undertow.UndertowOptions;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.server.handlers.BlockingHandler;
+import io.undertow.util.HeaderValues;
 import io.undertow.util.Headers;
 import io.undertow.util.HttpString;
 import java.io.ByteArrayOutputStream;
@@ -24,10 +27,15 @@ import java.util.Map;
 import java.util.concurrent.TimeoutException;
 
 public final class SignServer {
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    public static final String CONTRACT_VERSION = "1.0";
+    private static final int SUPPORTED_CONTRACT_MAJOR = 1;
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     private static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
     private static final HttpString HEADER_INTERNAL_SECRET = new HttpString("X-Internal-Secret");
     private static final HttpString HEADER_RETRY_AFTER = new HttpString("Retry-After");
+    private static final HttpString HEADER_CONTRACT_VERSION = new HttpString("X-Signing-Contract-Version");
+    private static final HttpString HEADER_CONTENT_ENCODING = new HttpString("Content-Encoding");
 
     private static volatile DeviceProfileConfig defaultProfile = DeviceProfileConfig.loadDefault();
     private static volatile String internalSecret = resolveInternalSecret();
@@ -223,7 +231,16 @@ public final class SignServer {
             return;
         }
         if (!checkInternalSecret(ex)) {
-            writeJson(ex, 401, Map.of("ok", false, "success", false, "error", "Unauthorized"));
+            writeErrorJson(ex, 401, "UNAUTHORIZED", "Unauthorized");
+            return;
+        }
+        try {
+            validateRequestHeaders(ex);
+        } catch (ContractVersionMismatchException mismatch) {
+            writeErrorJson(ex, 400, "CONTRACT_VERSION_MISMATCH", mismatch.getMessage());
+            return;
+        } catch (UnsupportedContentEncodingException encErr) {
+            writeErrorJson(ex, 415, "UNSUPPORTED_CONTENT_ENCODING", encErr.getMessage());
             return;
         }
         switch (path) {
@@ -269,6 +286,8 @@ public final class SignServer {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("ok", true);
         body.put("ready", cachedReady);
+        body.put("contract_version", CONTRACT_VERSION);
+        body.put("supported_apk_versions", ApkVersionSignatureSpec.supportedVerifiedVersions());
         if (checkInternalSecret(ex)) {
             body.put("encryptor_ready", encPool != null);
             body.put("encryptor_backend_class", cachedEncryptorBackendClass);
@@ -407,7 +426,9 @@ public final class SignServer {
         return false;
     }
 
-    private static ParsedSignRequest parseSignRequest(JsonNode req) throws Exception {
+    private static ParsedSignRequest parseSignRequest(JsonNode req, String headerContractVer) throws Exception {
+        validateContractVersion(headerContractVer, textOrNull(req, "contract_version"));
+        String resolvedApkVer = resolveAndValidateApkVersion(req);
         String params = textOrDefault(req, "params", "");
         String data = textOrNull(req, "data");
         if (data == null) {
@@ -464,6 +485,9 @@ public final class SignServer {
         DeviceProfileConfig reqProfile = defaultProfile.copy();
         if (req.has("device_profile") && req.get("device_profile").isObject()) {
             reqProfile.applyOverrides(req.get("device_profile"));
+        }
+        if (resolvedApkVer != null && !resolvedApkVer.isEmpty()) {
+            reqProfile.appVersion = resolvedApkVer;
         }
         String topSecTok = textOrNull(req, "sec_device_token");
         if (topSecTok == null || topSecTok.isEmpty()) {
@@ -588,15 +612,27 @@ public final class SignServer {
         final ParsedSignRequest parsed;
         try {
             JsonNode req = parseJsonBody(ex);
-            parsed = parseSignRequest(req);
+            parsed = parseSignRequest(req, firstContractVersionHeader(ex));
         } catch (BodyTooLargeException tooLarge) {
-            writeJson(ex, 413, Map.of("success", false, "ok", false, "error", tooLarge.getMessage()));
+            writeErrorJson(ex, 413, "BODY_TOO_LARGE", tooLarge.getMessage());
+            return;
+        } catch (ContractVersionMismatchException mismatch) {
+            writeErrorJson(ex, 400, "CONTRACT_VERSION_MISMATCH", mismatch.getMessage());
+            return;
+        } catch (ApkVersionConflictException conflict) {
+            writeErrorJson(ex, 400, "APK_VERSION_CONFLICT", conflict.getMessage());
+            return;
+        } catch (ApkVersionSignatureSpec.UnsupportedApkVersionException unsup) {
+            writeErrorJson(ex, 422, "UNSUPPORTED_APK_VERSION", unsup.getMessage());
+            return;
+        } catch (DuplicateJsonKeyException dup) {
+            writeErrorJson(ex, 400, "DUPLICATE_JSON_KEY", dup.getMessage());
             return;
         } catch (IllegalArgumentException badReq) {
-            writeJson(ex, 400, Map.of("success", false, "ok", false, "error", "Invalid sign request parameters"));
+            writeErrorJson(ex, 400, "SIGN_FAILED", "Invalid sign request parameters");
             return;
         } catch (Exception parseErr) {
-            writeJson(ex, 400, Map.of("success", false, "ok", false, "error", "Malformed request payload"));
+            writeErrorJson(ex, 400, "INVALID_JSON", "Malformed request payload");
             return;
         }
 
@@ -660,7 +696,9 @@ public final class SignServer {
         }
         final List<ParsedSignRequest> parsedItems;
         try {
+            String hdrVer = firstContractVersionHeader(ex);
             JsonNode req = parseJsonBody(ex);
+            validateContractVersion(hdrVer, textOrNull(req, "contract_version"));
             JsonNode itemsNode = req.get("items");
             if (itemsNode == null || !itemsNode.isArray() || itemsNode.isEmpty() || itemsNode.size() > 20) {
                 throw new IllegalArgumentException("items must contain 1..20 entries");
@@ -670,16 +708,28 @@ public final class SignServer {
                 if (itemNode == null || !itemNode.isObject()) {
                     throw new IllegalArgumentException("batch item must be a JSON object");
                 }
-                parsedItems.add(parseSignRequest(itemNode));
+                parsedItems.add(parseSignRequest(itemNode, hdrVer));
             }
         } catch (BodyTooLargeException tooLarge) {
-            writeJson(ex, 413, Map.of("success", false, "ok", false, "error", tooLarge.getMessage()));
+            writeErrorJson(ex, 413, "BODY_TOO_LARGE", tooLarge.getMessage());
+            return;
+        } catch (ContractVersionMismatchException mismatch) {
+            writeErrorJson(ex, 400, "CONTRACT_VERSION_MISMATCH", mismatch.getMessage());
+            return;
+        } catch (ApkVersionConflictException conflict) {
+            writeErrorJson(ex, 400, "APK_VERSION_CONFLICT", conflict.getMessage());
+            return;
+        } catch (ApkVersionSignatureSpec.UnsupportedApkVersionException unsup) {
+            writeErrorJson(ex, 422, "UNSUPPORTED_APK_VERSION", unsup.getMessage());
+            return;
+        } catch (DuplicateJsonKeyException dup) {
+            writeErrorJson(ex, 400, "DUPLICATE_JSON_KEY", dup.getMessage());
             return;
         } catch (IllegalArgumentException badReq) {
-            writeJson(ex, 400, Map.of("success", false, "ok", false, "error", badReq.getMessage()));
+            writeErrorJson(ex, 400, "SIGN_FAILED", badReq.getMessage());
             return;
         } catch (Exception parseErr) {
-            writeJson(ex, 400, Map.of("success", false, "ok", false, "error", "Malformed batch payload"));
+            writeErrorJson(ex, 400, "INVALID_JSON", "Malformed batch payload");
             return;
         }
 
@@ -739,6 +789,8 @@ public final class SignServer {
         final DeviceProfileConfig reqProfile;
         try {
             JsonNode req = parseJsonBody(ex);
+            validateContractVersion(firstContractVersionHeader(ex), textOrNull(req, "contract_version"));
+            String resolvedApkVer = resolveAndValidateApkVersion(req);
             String d = textOrNull(req, "data");
             if (d == null || d.isEmpty()) {
                 d = textOrNull(req, "url");
@@ -758,11 +810,26 @@ public final class SignServer {
             if (req.has("device_profile") && req.get("device_profile").isObject()) {
                 reqProfile.applyOverrides(req.get("device_profile"));
             }
+            if (resolvedApkVer != null && !resolvedApkVer.isEmpty()) {
+                reqProfile.appVersion = resolvedApkVer;
+            }
         } catch (BodyTooLargeException tooLarge) {
-            writeJson(ex, 413, Map.of("success", false, "ok", false, "error", tooLarge.getMessage()));
+            writeErrorJson(ex, 413, "BODY_TOO_LARGE", tooLarge.getMessage());
+            return;
+        } catch (ContractVersionMismatchException mismatch) {
+            writeErrorJson(ex, 400, "CONTRACT_VERSION_MISMATCH", mismatch.getMessage());
+            return;
+        } catch (ApkVersionConflictException conflict) {
+            writeErrorJson(ex, 400, "APK_VERSION_CONFLICT", conflict.getMessage());
+            return;
+        } catch (ApkVersionSignatureSpec.UnsupportedApkVersionException unsup) {
+            writeErrorJson(ex, 422, "UNSUPPORTED_APK_VERSION", unsup.getMessage());
+            return;
+        } catch (DuplicateJsonKeyException dup) {
+            writeErrorJson(ex, 400, "DUPLICATE_JSON_KEY", dup.getMessage());
             return;
         } catch (Exception parseErr) {
-            writeJson(ex, 400, Map.of("success", false, "ok", false, "error", "Malformed frame-sign payload"));
+            writeErrorJson(ex, 400, "INVALID_JSON", "Malformed frame-sign payload");
             return;
         }
 
@@ -822,6 +889,7 @@ public final class SignServer {
         final int sdkInt;
         try {
             JsonNode req = parseJsonBody(ex);
+            validateContractVersion(firstContractVersionHeader(ex), textOrNull(req, "contract_version"));
             String dataB64 = textOrNull(req, "data_b64");
             if (dataB64 != null && !dataB64.isEmpty()) {
                 raw = Base64.getDecoder().decode(dataB64);
@@ -845,10 +913,16 @@ public final class SignServer {
             }
             sdkInt = parsedSdk;
         } catch (BodyTooLargeException tooLarge) {
-            writeJson(ex, 413, Map.of("ok", false, "error", tooLarge.getMessage()));
+            writeErrorJson(ex, 413, "BODY_TOO_LARGE", tooLarge.getMessage());
+            return;
+        } catch (ContractVersionMismatchException mismatch) {
+            writeErrorJson(ex, 400, "CONTRACT_VERSION_MISMATCH", mismatch.getMessage());
+            return;
+        } catch (DuplicateJsonKeyException dup) {
+            writeErrorJson(ex, 400, "DUPLICATE_JSON_KEY", dup.getMessage());
             return;
         } catch (Exception parseErr) {
-            writeJson(ex, 400, Map.of("ok", false, "error", "Malformed ttencrypt payload"));
+            writeErrorJson(ex, 400, "INVALID_JSON", "Malformed ttencrypt payload");
             return;
         }
 
@@ -907,7 +981,7 @@ public final class SignServer {
         final byte[] rawBody;
         try {
             req = parseJsonBody(ex);
-            parsed = parseSignRequest(req);
+            parsed = parseSignRequest(req, firstContractVersionHeader(ex));
             encryptBody = req.has("encrypt_body") && req.get("encrypt_body").asBoolean(false);
             gzipBody = !req.has("gzip") || req.get("gzip").asBoolean(true);
             String dataB64 = textOrNull(req, "data_b64");
@@ -921,10 +995,22 @@ public final class SignServer {
                 rawBody = data == null ? new byte[0] : data.getBytes(StandardCharsets.UTF_8);
             }
         } catch (BodyTooLargeException tooLarge) {
-            writeJson(ex, 413, Map.of("ok", false, "success", false, "error", tooLarge.getMessage()));
+            writeErrorJson(ex, 413, "BODY_TOO_LARGE", tooLarge.getMessage());
+            return;
+        } catch (ContractVersionMismatchException mismatch) {
+            writeErrorJson(ex, 400, "CONTRACT_VERSION_MISMATCH", mismatch.getMessage());
+            return;
+        } catch (ApkVersionConflictException conflict) {
+            writeErrorJson(ex, 400, "APK_VERSION_CONFLICT", conflict.getMessage());
+            return;
+        } catch (ApkVersionSignatureSpec.UnsupportedApkVersionException unsup) {
+            writeErrorJson(ex, 422, "UNSUPPORTED_APK_VERSION", unsup.getMessage());
+            return;
+        } catch (DuplicateJsonKeyException dup) {
+            writeErrorJson(ex, 400, "DUPLICATE_JSON_KEY", dup.getMessage());
             return;
         } catch (Exception parseErr) {
-            writeJson(ex, 400, Map.of("ok", false, "success", false, "error", "Malformed envelope payload"));
+            writeErrorJson(ex, 400, "INVALID_JSON", "Malformed envelope payload");
             return;
         }
 
@@ -1011,10 +1097,12 @@ public final class SignServer {
         }
         try {
             JsonNode req = parseJsonBody(ex);
+            validateContractVersion(firstContractVersionHeader(ex), textOrNull(req, "contract_version"));
+            String resolvedApkVer = resolveAndValidateApkVersion(req);
             String did = textOrDefault(req, "device_id", "");
             String iid = textOrDefault(req, "iid", textOrDefault(req, "install_id", ""));
             if (did.length() > 64 || iid.length() > 64 || hasControlChars(did) || hasControlChars(iid)) {
-                writeJson(ex, 400, Map.of("ok", false, "error", "Invalid device_id or iid"));
+                writeErrorJson(ex, 400, "INVALID_SDI_REQUEST", "Invalid device_id or iid");
                 return;
             }
             boolean includeRiReport = req.has("include_ri_report") && req.get("include_ri_report").asBoolean(false);
@@ -1022,16 +1110,27 @@ public final class SignServer {
             if (req.has("device_profile") && req.get("device_profile").isObject()) {
                 reqProfile.applyOverrides(req.get("device_profile"));
             }
+            if (resolvedApkVer != null && !resolvedApkVer.isEmpty()) {
+                reqProfile.appVersion = resolvedApkVer;
+            }
             Map<String, Object> res = sdiManager.start(reqProfile, did, iid, includeRiReport);
             writeJson(ex, 200, res);
         } catch (BodyTooLargeException tooLarge) {
-            writeJson(ex, 413, Map.of("ok", false, "error", tooLarge.getMessage()));
+            writeErrorJson(ex, 413, "BODY_TOO_LARGE", tooLarge.getMessage());
+        } catch (ContractVersionMismatchException mismatch) {
+            writeErrorJson(ex, 400, "CONTRACT_VERSION_MISMATCH", mismatch.getMessage());
+        } catch (ApkVersionConflictException conflict) {
+            writeErrorJson(ex, 400, "APK_VERSION_CONFLICT", conflict.getMessage());
+        } catch (ApkVersionSignatureSpec.UnsupportedApkVersionException unsup) {
+            writeErrorJson(ex, 422, "UNSUPPORTED_APK_VERSION", unsup.getMessage());
+        } catch (DuplicateJsonKeyException dup) {
+            writeErrorJson(ex, 400, "DUPLICATE_JSON_KEY", dup.getMessage());
         } catch (SdiHandshakeManager.BusyException busy) {
             writeBusy(ex, busy.getMessage());
         } catch (IllegalArgumentException bad) {
-            writeJson(ex, 400, Map.of("ok", false, "error", bad.getMessage()));
+            writeErrorJson(ex, 400, "INVALID_SDI_REQUEST", bad.getMessage());
         } catch (Exception e) {
-            writeJson(ex, 500, Map.of("ok", false, "error", "SDI handshake start failed"));
+            writeErrorJson(ex, 500, "INTERNAL_ERROR", "SDI handshake start failed");
         }
     }
 
@@ -1042,24 +1141,29 @@ public final class SignServer {
         }
         try {
             JsonNode req = parseJsonBody(ex);
+            validateContractVersion(firstContractVersionHeader(ex), textOrNull(req, "contract_version"));
             String handshakeId = textOrDefault(req, "handshake_id", "");
             int statusCode = req.has("status_code") ? req.get("status_code").asInt(200) : 200;
             String bodyB64 = textOrDefault(req, "body_b64", "");
             if (bodyB64.length() > 96 * 1024) {
-                writeJson(ex, 400, Map.of("ok", false, "error", "body_b64 exceeds limit"));
+                writeErrorJson(ex, 400, "INVALID_SDI_BODY", "body_b64 exceeds limit");
                 return;
             }
             byte[] rawBody = bodyB64.isEmpty() ? new byte[0] : Base64.getDecoder().decode(bodyB64);
             Map<String, Object> res = sdiManager.continueStep(handshakeId, statusCode, rawBody);
             writeJson(ex, 200, res);
         } catch (BodyTooLargeException tooLarge) {
-            writeJson(ex, 413, Map.of("ok", false, "error", tooLarge.getMessage()));
+            writeErrorJson(ex, 413, "BODY_TOO_LARGE", tooLarge.getMessage());
+        } catch (ContractVersionMismatchException mismatch) {
+            writeErrorJson(ex, 400, "CONTRACT_VERSION_MISMATCH", mismatch.getMessage());
+        } catch (DuplicateJsonKeyException dup) {
+            writeErrorJson(ex, 400, "DUPLICATE_JSON_KEY", dup.getMessage());
         } catch (SdiHandshakeManager.NotFoundException notFound) {
-            writeJson(ex, 404, Map.of("ok", false, "error", notFound.getMessage()));
+            writeErrorJson(ex, 404, "NOT_FOUND", notFound.getMessage());
         } catch (IllegalArgumentException bad) {
-            writeJson(ex, 400, Map.of("ok", false, "error", "Invalid handshake continue payload"));
+            writeErrorJson(ex, 400, "INVALID_SDI_REQUEST", "Invalid handshake continue payload");
         } catch (Exception e) {
-            writeJson(ex, 500, Map.of("ok", false, "error", "SDI handshake continue failed"));
+            writeErrorJson(ex, 500, "INTERNAL_ERROR", "SDI handshake continue failed");
         }
     }
 
@@ -1161,17 +1265,126 @@ public final class SignServer {
         return bos.toByteArray();
     }
 
-    private static JsonNode parseJsonBody(HttpServerExchange ex) throws IOException, BodyTooLargeException {
+    private static JsonNode parseJsonBody(HttpServerExchange ex)
+            throws IOException, BodyTooLargeException, DuplicateJsonKeyException {
         byte[] raw = readAllCapped(ex.getInputStream());
+        return parseStrictJsonObject(raw);
+    }
+
+    static JsonNode parseStrictJsonObject(byte[] raw) throws IOException, DuplicateJsonKeyException {
         String body = new String(raw, StandardCharsets.UTF_8).trim();
         if (body.isEmpty()) {
             throw new IllegalArgumentException("empty JSON request body");
         }
-        JsonNode obj = MAPPER.readTree(body);
-        if (obj == null || !obj.isObject()) {
-            throw new IllegalArgumentException("JSON body must be an object");
+        try {
+            JsonNode obj = MAPPER.readTree(body);
+            if (obj == null || !obj.isObject()) {
+                throw new IllegalArgumentException("JSON body must be an object");
+            }
+            return obj;
+        } catch (JsonParseException parseErr) {
+            String msg = parseErr.getOriginalMessage();
+            if (msg != null && msg.toLowerCase(Locale.ROOT).contains("duplicate field")) {
+                throw new DuplicateJsonKeyException("Duplicate JSON keys are not permitted");
+            }
+            throw parseErr;
         }
-        return obj;
+    }
+
+    private static String firstContractVersionHeader(HttpServerExchange ex) {
+        HeaderValues vals = ex.getRequestHeaders().get(HEADER_CONTRACT_VERSION);
+        return (vals == null || vals.isEmpty()) ? null : vals.getFirst();
+    }
+
+    private static void validateRequestHeaders(HttpServerExchange ex) {
+        String enc = ex.getRequestHeaders().getFirst(HEADER_CONTENT_ENCODING);
+        if (enc != null && !enc.trim().isEmpty() && !"identity".equalsIgnoreCase(enc.trim())) {
+            throw new UnsupportedContentEncodingException("Compressed request bodies are not accepted");
+        }
+        HeaderValues verVals = ex.getRequestHeaders().get(HEADER_CONTRACT_VERSION);
+        if (verVals != null && verVals.size() > 1) {
+            throw new ContractVersionMismatchException("Duplicate X-Signing-Contract-Version header");
+        }
+        if (verVals != null && !verVals.isEmpty()) {
+            validateContractVersion(verVals.getFirst(), null);
+        }
+    }
+
+    static void validateContractVersion(String headerVer, String bodyVer) {
+        String h = headerVer == null ? "" : headerVer.trim();
+        String b = bodyVer == null ? "" : bodyVer.trim();
+        if (!h.isEmpty() && parseContractMajor(h) != SUPPORTED_CONTRACT_MAJOR) {
+            throw new ContractVersionMismatchException("Unsupported signing contract major version");
+        }
+        if (!b.isEmpty() && parseContractMajor(b) != SUPPORTED_CONTRACT_MAJOR) {
+            throw new ContractVersionMismatchException("Unsupported signing contract major version");
+        }
+        if (!h.isEmpty() && !b.isEmpty() && !h.equals(b)) {
+            throw new ContractVersionMismatchException("Header and body contract_version mismatch");
+        }
+    }
+
+    private static int parseContractMajor(String raw) {
+        int dot = raw.indexOf('.');
+        if (dot <= 0 || dot >= raw.length() - 1 || raw.indexOf('.', dot + 1) >= 0) {
+            return -1;
+        }
+        String majorPart = raw.substring(0, dot);
+        String minorPart = raw.substring(dot + 1);
+        if (!isAsciiDigits(majorPart) || !isAsciiDigits(minorPart)) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(majorPart);
+        } catch (NumberFormatException nfe) {
+            return -1;
+        }
+    }
+
+    private static boolean isAsciiDigits(String s) {
+        if (s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String resolveAndValidateApkVersion(JsonNode req) {
+        String rootVer = textOrNull(req, "apk_version");
+        String resolved = (rootVer != null && !rootVer.trim().isEmpty()) ? rootVer.trim() : null;
+        JsonNode dp = req.get("device_profile");
+        if (dp != null && dp.isObject()) {
+            for (String key : List.of("appVersion", "version_name", "app_version")) {
+                String val = textOrNull(dp, key);
+                if (val == null || val.trim().isEmpty()) {
+                    continue;
+                }
+                String trimmed = val.trim();
+                if (resolved != null && !resolved.equals(trimmed)) {
+                    throw new ApkVersionConflictException(
+                            "Conflicting apk_version and device_profile.appVersion declarations");
+                }
+                resolved = trimmed;
+            }
+        }
+        ApkVersionSignatureSpec.Spec spec = ApkVersionSignatureSpec.forVersion(resolved == null ? "" : resolved);
+        return spec.appVersion();
+    }
+
+    private static void writeErrorJson(HttpServerExchange ex, int status, String code, String message)
+            throws IOException {
+        LinkedHashMap<String, Object> err = new LinkedHashMap<>();
+        err.put("ok", false);
+        err.put("success", false);
+        err.put("contract_version", CONTRACT_VERSION);
+        err.put("code", code);
+        err.put("error", message);
+        writeJson(ex, status, err);
     }
 
     private static void writeJson(HttpServerExchange ex, int code, Object body) throws IOException {
@@ -1181,8 +1394,32 @@ public final class SignServer {
         ex.getResponseSender().send(ByteBuffer.wrap(bytes));
     }
 
-    private static final class BodyTooLargeException extends Exception {
+    static final class BodyTooLargeException extends Exception {
         BodyTooLargeException(String message) {
+            super(message);
+        }
+    }
+
+    static final class DuplicateJsonKeyException extends Exception {
+        DuplicateJsonKeyException(String message) {
+            super(message);
+        }
+    }
+
+    static final class ContractVersionMismatchException extends IllegalArgumentException {
+        ContractVersionMismatchException(String message) {
+            super(message);
+        }
+    }
+
+    static final class ApkVersionConflictException extends IllegalArgumentException {
+        ApkVersionConflictException(String message) {
+            super(message);
+        }
+    }
+
+    static final class UnsupportedContentEncodingException extends IllegalArgumentException {
+        UnsupportedContentEncodingException(String message) {
             super(message);
         }
     }
