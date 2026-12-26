@@ -2118,6 +2118,15 @@ class TikTokQuicCronetEngine:
 # PHASE 2B: PLUGGABLE TRANSPORT ADAPTERS (PRIMP / CURL_CFFI / URLLIB)
 # ============================================================================
 
+def resolve_endpoint_min_timeout(url: str) -> float:
+    low = (url or "").lower()
+    if "/service/settings/v3" in low:
+        return 45.0
+    if "/aweme/v1/feed" in low or "/aweme/v2/feed" in low:
+        return 30.0
+    return 0.0
+
+
 class TikTokTransportAdapter(ABC):
     """Abstract wire-level HTTP transport driver."""
 
@@ -2138,12 +2147,18 @@ class TikTokTransportAdapter(ABC):
 
     def execute_prepared(self, prepared: dict[str, Any], timeout: float = 15.0) -> ApiResponse:
         """Execute a prepared 7-stage request dictionary preserving canonical header ordering & raw body."""
+        url = str(prepared["url"])
+        eff_timeout = max(
+            float(timeout or 15.0),
+            float(prepared.get("timeout") or 0.0),
+            resolve_endpoint_min_timeout(url),
+        )
         return self.send(
             method=str(prepared["method"]),
-            url=str(prepared["url"]),
+            url=url,
             headers=dict(prepared["headers"]),
             body=prepared.get("body") if prepared.get("body") else None,
-            timeout=timeout,
+            timeout=eff_timeout,
         )
 
     def send_request(
@@ -2365,6 +2380,13 @@ def format_transport_error_detail(
         )
         return (-408, msg)
     if any(tok in low for tok in ("timed out", "timeout", "deadline elapsed")):
+        if any(ep in low for ep in ("/service/settings/v3", "/aweme/v1/feed", "/aweme/v2/feed")):
+            msg = (
+                "Máy chủ TikTok phản hồi gói cấu hình hoặc bảng tin quá chậm qua proxy — hãy thử lại"
+                if proxy_active
+                else "Máy chủ TikTok phản hồi gói cấu hình hoặc bảng tin quá chậm — hãy thử lại"
+            )
+            return (-408, msg)
         msg = (
             "Proxy quá chậm hoặc đã chết — hết thời gian chờ phản hồi"
             if proxy_active

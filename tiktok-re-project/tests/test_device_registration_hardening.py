@@ -895,6 +895,169 @@ class TestDeviceRegistrationHardening(unittest.TestCase):
         default_enc = inspect.signature(TikTokDeviceRegistrar.prepare_register_request).parameters["encrypt_body"].default
         self.assertIs(default_enc, True)
 
+    def test_settings_v3_and_feed_use_extended_transport_timeout_and_specific_timeout_detail(self) -> None:
+        from src.transport_pipeline import TikTokTransportAdapter, format_transport_error_detail
+
+        seen_timeouts: list[tuple[str, float]] = []
+
+        class _CaptureTransport(TikTokTransportAdapter):
+            def send(
+                self,
+                method: str,
+                url: str,
+                headers: dict[str, str],
+                body: bytes | None = None,
+                timeout: float = 15.0,
+            ) -> ApiResponse:
+                seen_timeouts.append((url, timeout))
+                return ApiResponse(status_code=200, url=url, headers={}, body=b"{}", json_data={})
+
+        tr = _CaptureTransport()
+        tr.execute_prepared({"method": "GET", "url": "https://api.tiktokv.com/service/settings/v3/?aid=1233", "headers": {}}, timeout=15.0)
+        tr.execute_prepared({"method": "GET", "url": "https://api16-core-c-alisg.tiktokv.com/aweme/v1/feed/?count=6", "headers": {}}, timeout=15.0)
+        tr.execute_prepared({"method": "GET", "url": "https://log.tiktokv.com/service/2/log_settings/?aid=1233", "headers": {}}, timeout=15.0)
+
+        self.assertGreaterEqual(seen_timeouts[0][1], 35.0)
+        self.assertGreaterEqual(seen_timeouts[1][1], 30.0)
+        self.assertEqual(seen_timeouts[2][1], 15.0)
+
+        code_ep, msg_ep = format_transport_error_detail(
+            "HTTP request to https://api.tiktokv.com/service/settings/v3/?aid=1233 failed: TimeoutError: timed out",
+            proxy_active=True,
+        )
+        self.assertEqual(code_ep, -408)
+        self.assertIn("Máy chủ TikTok phản hồi gói cấu hình hoặc bảng tin quá chậm", msg_ep)
+
+        code_generic, msg_generic = format_transport_error_detail(
+            "curl: (28) Operation timed out after 15000 milliseconds",
+            proxy_active=True,
+        )
+        self.assertEqual(code_generic, -408)
+        self.assertIn("Proxy quá chậm hoặc đã chết", msg_generic)
+
+    def test_bootstrap_initial_trust_retries_settings_v3_and_cli_register_preserves_device_id_on_bootstrap_failure(self) -> None:
+        import argparse
+        import contextlib
+        import io
+        import json
+        from src.exceptions import TransportError
+        from src.sdk import _dispatch_cli_args
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "shard_boot.sqlite"
+            store = DeviceStore(db_path)
+            prof = generate_realistic_device(region="MX", seed="mx_boot_01", now_ms=1_797_500_000_000)
+            sdk = TikTokSDK(profile=prof, store=store, use_unidbg=False, fallback_python=True)
+            sdk.client.device_id = "7723570448965174785"
+            sdk.client.iid = "7723570782836115220"
+            sdk.registration = DeviceRegistrationResult(
+                device_id="7723570448965174785",
+                install_id="7723570782836115220",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+                store_idc="alisg",
+                store_country="mx",
+                new_user=True,
+            )
+            store.save(prof, sdk.registration)
+
+            attempts = {"settings_v3": 0}
+
+            def _flaky_catalog(name: str, **kwargs: object) -> ApiResponse:
+                if name == "settings_v3":
+                    attempts["settings_v3"] += 1
+                    raise TransportError("HTTP request to https://api.tiktokv.com/service/settings/v3/ failed: timed out")
+                return ApiResponse(status_code=200, url=f"https://api.tiktokv.com/{name}", headers={}, body=b"{}", json_data={"status_code": 0})
+
+            with (
+                patch.object(sdk, "discover_tnc_domains", return_value={"status_code": 200}),
+                patch.object(sdk, "call_catalog", side_effect=_flaky_catalog),
+                patch.object(sdk, "log_settings", return_value=ApiResponse(200, "https://log.tiktokv.com/service/2/log_settings/", {}, b"{}", {"status_code": 0})),
+                patch.object(sdk, "compliance_settings", return_value=ApiResponse(200, "https://api.tiktokv.com/cmpl/", {}, b"{}", {"status_code": 0})),
+                patch.object(sdk, "send_device_sdk_stats", return_value=ApiResponse(200, "https://api.tiktokv.com/stats/", {}, b"{}", {"status_code": 0})),
+                patch.object(sdk, "send_browsing_precondition", return_value=ApiResponse(200, "https://log.tiktokv.com/service/2/app_log/", {}, b"{}", {"status_code": 0})),
+            ):
+                summary = sdk.bootstrap_initial_trust()
+
+            self.assertEqual(attempts["settings_v3"], 2)
+            self.assertEqual(summary.get("warmup_stage"), 2)
+            self.assertIn("settings_v3", summary.get("degraded_steps", []))
+
+            auth_attempts = {"settings_v3": 0}
+
+            def _auth407_catalog(name: str, **kwargs: object) -> ApiResponse:
+                if name == "settings_v3":
+                    auth_attempts["settings_v3"] += 1
+                    raise TransportError("HTTP 407 Proxy Authentication Required")
+                return ApiResponse(status_code=200, url=f"https://api.tiktokv.com/{name}", headers={}, body=b"{}", json_data={"status_code": 0})
+
+            with (
+                patch.object(sdk, "discover_tnc_domains", return_value={"status_code": 200}),
+                patch.object(sdk, "call_catalog", side_effect=_auth407_catalog),
+                patch.object(sdk, "log_settings", return_value=ApiResponse(200, "https://log.tiktokv.com/service/2/log_settings/", {}, b"{}", {"status_code": 0})),
+                patch.object(sdk, "compliance_settings", return_value=ApiResponse(200, "https://api.tiktokv.com/cmpl/", {}, b"{}", {"status_code": 0})),
+                patch.object(sdk, "send_device_sdk_stats", return_value=ApiResponse(200, "https://api.tiktokv.com/stats/", {}, b"{}", {"status_code": 0})),
+                patch.object(sdk, "send_browsing_precondition", return_value=ApiResponse(200, "https://log.tiktokv.com/service/2/app_log/", {}, b"{}", {"status_code": 0})),
+            ):
+                _ = sdk.bootstrap_initial_trust()
+            self.assertEqual(auth_attempts["settings_v3"], 1)
+
+            db_cli = Path(tmp) / "shard_cli_reg.sqlite"
+
+            def _fake_reg_save(
+                self_sdk: TikTokSDK,
+                *,
+                activate: bool = True,
+                encrypt_body: bool = True,
+                persist: bool = True,
+                bootstrap_trust: bool = False,
+            ) -> DeviceRegistrationResult:
+                res = DeviceRegistrationResult(
+                    device_id="7499111222333444555",
+                    install_id="7499111222333444556",
+                    cdid=self_sdk.profile.cdid,
+                    openudid=self_sdk.profile.openudid,
+                    store_idc="alisg",
+                    store_country="mx",
+                    new_user=True,
+                )
+                self_sdk.registration = res
+                self_sdk.client.device_id = res.device_id
+                self_sdk.client.iid = res.install_id
+                if persist and self_sdk.store is not None:
+                    self_sdk.store.save(self_sdk.profile, res)
+                if bootstrap_trust:
+                    self_sdk.bootstrap_initial_trust()
+                return res
+
+            args = argparse.Namespace(
+                cmd="register",
+                fresh=True,
+                encrypt=True,
+                bootstrap=True,
+                region="MX",
+                db=str(db_cli),
+                device_id=None,
+                seed="mx_cli_seed_01",
+                proxy_file=None,
+                require_proxy=False,
+                preset_index=None,
+                model=None,
+            )
+            buf = io.StringIO()
+            with (
+                patch.object(TikTokSDK, "register", _fake_reg_save),
+                patch.object(TikTokSDK, "bootstrap_initial_trust", side_effect=TransportError("log_settings timed out")),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = _dispatch_cli_args(args)
+
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["device_id"], "7499111222333444555")
+            self.assertFalse(payload["bootstrap_ok"])
+            self.assertTrue(bool(payload.get("bootstrap_error")))
+
 
 if __name__ == "__main__":
     unittest.main()

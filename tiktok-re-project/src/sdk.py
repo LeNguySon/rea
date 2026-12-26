@@ -94,7 +94,7 @@ from .device_register import (
 )
 from .device_store import DEFAULT_DB_PATH, DeviceStore, sanitize_real_device_token
 from .device_validator import CoherenceViolation, DeviceCoherenceValidator
-from .exceptions import RegistrationError, SignatureError
+from .exceptions import RegistrationError, SignatureError, TransportError
 from .feature_suites import (
     ACTION_APPEAL,
     ACTION_DEEP_LINK_BYPASS,
@@ -1346,8 +1346,38 @@ class TikTokSDK:
                     redact_lease_tokens(redact_proxy_url(str(exc))),
                 )
                 summary["steps"]["sdi_get_token"] = False
-        r_set = self.call_catalog("settings_v3", params={"googleServiceEnable": "1"})
-        summary["steps"]["settings_v3"] = r_set.status_code
+        degraded_steps: list[str] = []
+        r_set: ApiResponse | None = None
+        for attempt in range(2):
+            try:
+                r_set = self.call_catalog("settings_v3", params={"googleServiceEnable": "1"})
+                break
+            except TransportError as exc:
+                low_exc = str(exc).lower()
+                transient_exc = any(
+                    tok in low_exc
+                    for tok in (
+                        "timed out",
+                        "timeout",
+                        "deadline elapsed",
+                        "connection reset",
+                        "unexpected eof",
+                        "502",
+                        "503",
+                        "504",
+                    )
+                )
+                if attempt == 0 and transient_exc:
+                    continue
+                logging.getLogger(__name__).warning(
+                    "settings_v3 degraded during bootstrap: %s",
+                    redact_lease_tokens(redact_proxy_url(str(exc))),
+                )
+                degraded_steps.append("settings_v3")
+                break
+        summary["steps"]["settings_v3"] = r_set.status_code if r_set is not None else 0
+        if degraded_steps:
+            summary["degraded_steps"] = degraded_steps
 
         r_log = self.log_settings()
         summary["steps"]["log_settings"] = r_log.status_code
@@ -5567,6 +5597,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 if spec.model.lower() == target_model:
                     template_index = idx
                     break
+        bootstrap_ok = True
+        bootstrap_error = ""
         if args.fresh:
             probe_fresh_proxy = bool(
                 reg_proxy
@@ -5587,7 +5619,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 activate=True,
                 encrypt_body=args.encrypt,
                 persist=True,
-                bootstrap_trust=args.bootstrap,
+                bootstrap_trust=False,
             )
         else:
             sdk = TikTokSDK.from_store(
@@ -5598,20 +5630,35 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 proxy=reg_proxy,
                 seed=getattr(args, "seed", None),
             )
-            if args.bootstrap:
-                sdk.bootstrap_initial_trust()
             res = sdk.registration
+        if args.bootstrap:
+            try:
+                boot_summary = sdk.bootstrap_initial_trust()
+                degraded = boot_summary.get("degraded_steps") if isinstance(boot_summary, dict) else None
+                if isinstance(degraded, list) and degraded:
+                    bootstrap_error = (
+                        "Máy chủ TikTok phản hồi gói cấu hình hoặc bảng tin quá chậm qua proxy — đã hoàn tất các bước tin cậy còn lại"
+                        if reg_proxy
+                        else "Máy chủ TikTok phản hồi gói cấu hình hoặc bảng tin quá chậm — đã hoàn tất các bước tin cậy còn lại"
+                    )
+            except Exception as boot_exc:
+                bootstrap_ok = False
+                bootstrap_error = redact_lease_tokens(
+                    format_transport_error_detail(boot_exc, proxy_active=bool(reg_proxy))[1]
+                )
         profile_payload = asdict(sdk.profile)
         profile_payload["hardware_dna_hash"] = sdk.profile.hardware_dna_hash
         print(
             json.dumps(
                 {
-                    "device_id": sdk.device_id,
-                    "install_id": sdk.install_id,
+                    "device_id": sdk.device_id or (res.device_id if res else ""),
+                    "install_id": sdk.install_id or (res.install_id if res else ""),
                     "proxy_geo_verified": bool(
                         reg_proxy
                         and MobileCarrierProxySynchronizer.is_proxy_geo_verified(reg_proxy, require_live=True)
                     ),
+                    "bootstrap_ok": bootstrap_ok,
+                    "bootstrap_error": bootstrap_error,
                     "collected_keys": sdk.collected_keys_snapshot(),
                     "profile": profile_payload,
                     "registration": asdict(res) if res else None,
