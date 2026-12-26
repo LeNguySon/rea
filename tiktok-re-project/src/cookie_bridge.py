@@ -1145,6 +1145,12 @@ class TikTokTokenBeatManager:
                 self.sdk._x_tt_token = token_val
                 if token_val != prev_x_tt_token and not harvested.get("ts_sign"):
                     self.sdk._ts_sign = ""
+                    self.sdk._ticket_guard_ts_refreshed = False
+            if not is_web_resp and (
+                request_path in (Endpoints.PASSPORT_TOKEN_BEAT_V2, Endpoints.PASSPORT_TOKEN_BEAT)
+                or bool(harvested.get("ts_sign"))
+            ):
+                self.sdk._ticket_guard_ts_refreshed = True
 
             store_country = str(
                 inner.get("store_country")

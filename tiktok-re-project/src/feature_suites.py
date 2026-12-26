@@ -10017,6 +10017,9 @@ class TikTokVideoUploadOrchestrator:
                 if "video_token_v5" in web_auth_json or "video_config" in web_auth_json:
                     used_studio_auth = True
             else:
+                tg_fn = getattr(self.sdk, "ensure_ticket_guard_ready", None)
+                if callable(tg_fn):
+                    tg_fn("upload_authkey")
                 auth_resp = self.sdk.call_catalog("upload_authkey", payload={})
                 auth_json = auth_resp.json_data if isinstance(auth_resp.json_data, dict) else {}
             if "video_config" not in auth_json and "video_token_v5" not in auth_json and not auth_json.get("access_key_id"):

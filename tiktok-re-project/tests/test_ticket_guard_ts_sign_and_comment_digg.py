@@ -391,6 +391,255 @@ class TicketGuardTsSignAndCommentDiggTests(unittest.TestCase):
         self.assertEqual(red["ts_sign"], "***")
         self.assertEqual(red["x-tt-store-idc"], "no1a")
 
+    def test_follow_user_calls_ensure_ticket_guard_ready_and_refreshes_or_fails_closed(self) -> None:
+        from src.exceptions import SignatureError
+        from src.legacy_cli_compat import dispatch_legacy_cli_command
+
+        sdk_fail = TikTokSDK(use_unidbg=False, fallback_python=True)
+        sdk_fail.client.import_cookies({"sessionid": "sess_follow_fail"})
+        sdk_fail._x_tt_token = ""
+        fail_catalog_calls: list[str] = []
+
+        def fake_fail_catalog(name, **kwargs):
+            fail_catalog_calls.append(name)
+            return ApiResponse(
+                status_code=200,
+                url="https://api16-normal-no1a.tiktokv.eu/passport/token/beat/v2/",
+                headers={},
+                body=b"{}",
+                json_data={"message": "success", "data": {}},
+            )
+
+        sdk_fail.call_catalog = fake_fail_catalog  # type: ignore[method-assign]
+        sdk_fail.client.execute = lambda *a, **kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            AssertionError("follow network request must not fire without x-tt-token")
+        )
+        with self.assertRaises(SignatureError):
+            sdk_fail.follow_user("1234567890")
+        self.assertEqual(fail_catalog_calls, ["passport_token_beat_v2"])
+
+        sdk_ok = TikTokSDK(use_unidbg=False, fallback_python=True)
+        sdk_ok.client.import_cookies({"sessionid": "sess_follow_ok"})
+        sdk_ok._x_tt_token = "tok_follow_ok"
+        sdk_ok._ts_sign = ""
+        ok_catalog_calls: list[str] = []
+        executed_urls: list[str] = []
+
+        def fake_ok_catalog(name, **kwargs):
+            ok_catalog_calls.append(name)
+            return ApiResponse(
+                status_code=200,
+                url="https://api16-normal-no1a.tiktokv.eu/passport/token/beat/v2/",
+                headers={},
+                body=b"{}",
+                json_data={"message": "success", "data": {}},
+            )
+
+        sdk_ok.call_catalog = fake_ok_catalog  # type: ignore[method-assign]
+        sdk_ok.client.execute = lambda req, **kw: (  # type: ignore[method-assign]
+            executed_urls.append(str(req.get("url") or ""))
+            or ApiResponse(
+                status_code=200,
+                url=str(req.get("url") or ""),
+                headers={},
+                body=b'{"status_code":0}',
+                json_data={"status_code": 0},
+            )
+        )
+        resp = sdk_ok.follow_user("1234567890")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(ok_catalog_calls, ["passport_token_beat_v2"])
+        self.assertTrue(any("/commit/follow/user/" in u for u in executed_urls))
+
+        cli_sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        cli_sdk.client.import_cookies({"sessionid": "sess_follow_cli"})
+        cli_sdk._x_tt_token = ""
+        cli_sdk.call_catalog = fake_fail_catalog  # type: ignore[method-assign]
+        args = SimpleNamespace(
+            cmd="tiktok-interact",
+            interact_subaction="follow",
+            user_id="1234567890",
+            sec_user_id="",
+            unique_id="",
+            aweme_id="",
+            unfollow=False,
+            dry_run=False,
+        )
+        buf: list[str] = []
+        with (
+            patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=cli_sdk),
+            patch("builtins.print", side_effect=lambda s: buf.append(str(s))),
+        ):
+            rc = dispatch_legacy_cli_command(args)
+        self.assertEqual(rc, 1)
+        payload = json.loads(buf[-1])
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload.get("status_code"), -2)
+        self.assertEqual(payload.get("challenge_kind"), "ticket_guard")
+
+    def test_upload_video_calls_ensure_ticket_guard_ready_and_cli_emits_session_expired_on_signature_error(
+        self,
+    ) -> None:
+        from src.exceptions import SignatureError
+        from src.feature_suites import MIN_MP4_HEADER_BYTES, TikTokVideoUploadOrchestrator, VideoUploadTask
+        from src.sdk import run_cli_entrypoint
+
+        sdk_orch = TikTokSDK(use_unidbg=False, fallback_python=True)
+        sdk_orch.client.import_cookies({"sessionid": "sess_upload_orch"})
+        sdk_orch._x_tt_token = ""
+        orch_calls: list[str] = []
+        tg_spy: list[str] = []
+        orig_tg = sdk_orch.ensure_ticket_guard_ready
+
+        def wrapped_tg(endpoint_name: str = "social_interact", **kwargs) -> None:
+            tg_spy.append(endpoint_name)
+            return orig_tg(endpoint_name, **kwargs)
+
+        def fake_orch_catalog(name, **kwargs):
+            orch_calls.append(name)
+            return ApiResponse(
+                status_code=200,
+                url="https://api16-normal-no1a.tiktokv.eu/passport/token/beat/v2/",
+                headers={},
+                body=b"{}",
+                json_data={"message": "success", "data": {}},
+            )
+
+        sdk_orch.ensure_ticket_guard_ready = wrapped_tg  # type: ignore[method-assign]
+        sdk_orch.call_catalog = fake_orch_catalog  # type: ignore[method-assign]
+        orch = TikTokVideoUploadOrchestrator(sdk_orch)
+        task = VideoUploadTask(
+            video_bytes=MIN_MP4_HEADER_BYTES,
+            caption="tg test",
+            dry_run=False,
+            use_studio_web_publish=False,
+            emit_applog_precondition=False,
+        )
+        try:
+            res = orch.execute_upload(task)
+            self.assertFalse(res.success)
+        except SignatureError:
+            pass
+        self.assertEqual(tg_spy, ["upload_authkey"])
+        self.assertEqual(orch_calls, ["passport_token_beat_v2"])
+        self.assertNotIn("upload_authkey", orch_calls)
+
+        sdk_cli = TikTokSDK(use_unidbg=False, fallback_python=True)
+        sdk_cli.client.import_cookies({"sessionid": "sess_upload_cli"})
+        sdk_cli._x_tt_token = ""
+        sdk_cli.ensure_session_trust_ready = lambda **kw: {"ok": True}  # type: ignore[method-assign]
+        sdk_cli.call_catalog = lambda name, **kw: ApiResponse(  # type: ignore[method-assign]
+            status_code=200,
+            url="https://api16-normal-no1a.tiktokv.eu/passport/token/beat/v2/",
+            headers={},
+            body=b"{}",
+            json_data={"message": "success", "data": {}},
+        )
+        cli_tg_spy: list[str] = []
+        orig_cli_tg = sdk_cli.ensure_ticket_guard_ready
+
+        def wrapped_cli_tg(endpoint_name: str = "social_interact", **kwargs) -> None:
+            cli_tg_spy.append(endpoint_name)
+            return orig_cli_tg(endpoint_name, **kwargs)
+
+        sdk_cli.ensure_ticket_guard_ready = wrapped_cli_tg  # type: ignore[method-assign]
+        buf: list[str] = []
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            vid_path = Path(tmp) / "clip.mp4"
+            vid_path.write_bytes(MIN_MP4_HEADER_BYTES)
+            with (
+                patch.object(TikTokSDK, "from_store", return_value=sdk_cli),
+                patch("builtins.print", side_effect=lambda s: buf.append(str(s))),
+            ):
+                rc = run_cli_entrypoint(["upload-video", "--live", "--video", str(vid_path)])
+        self.assertEqual(rc, 1)
+        self.assertEqual(cli_tg_spy, ["upload_authkey"])
+        cli_out = json.loads(buf[-1])
+        self.assertFalse(cli_out["success"])
+        self.assertTrue(cli_out.get("session_expired"))
+        self.assertEqual(cli_out.get("error_code"), -2)
+        err_low = str(cli_out.get("error_message") or "").lower()
+        for forbidden in ("ticketguard", "x-tt-token", "unidbg", "cli", "signserver"):
+            self.assertNotIn(forbidden, err_low)
+        self.assertTrue("phiên" in err_low or "đăng nhập" in err_low, err_low)
+
+    def test_cookie_bridge_elevation_marks_ts_refreshed_avoiding_duplicate_token_beat(self) -> None:
+        from src.cookie_bridge import TikTokBrowserToMobileSessionBridge
+
+        sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+        bridge = TikTokBrowserToMobileSessionBridge(sdk)
+
+        def fake_execute(req, **kwargs):
+            url = str(req.get("url") or "")
+            if "/passport/token/beat/" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={"x-tt-token": "tok_elev_1"},
+                    body=b'{"message":"success","data":{"app_id":1233}}',
+                    json_data={"message": "success", "data": {"app_id": 1233}},
+                )
+            if "/passport/account/info/" in url:
+                return ApiResponse(
+                    status_code=200,
+                    url=url,
+                    headers={},
+                    body=b'{"message":"success","data":{"user_id":7718088497927832615,"screen_name":"demo","app_id":1233}}',
+                    json_data={
+                        "message": "success",
+                        "data": {"user_id": 7718088497927832615, "screen_name": "demo", "app_id": 1233},
+                    },
+                )
+            return ApiResponse(
+                status_code=200,
+                url=url,
+                headers={},
+                body=b'{"status_code":0,"user":{"uid":"7718088497927832615"}}',
+                json_data={"status_code": 0, "user": {"uid": "7718088497927832615"}},
+            )
+
+        sdk.client.execute = fake_execute  # type: ignore[method-assign]
+        res = bridge.elevate_browser_cookies_to_mobile_session(
+            "sessionid=sess_elev_1; store-idc=no1a; store-country-code=de",
+            execute_network=True,
+        )
+        self.assertTrue(res.success)
+        self.assertEqual(sdk._x_tt_token, "tok_elev_1")
+        self.assertEqual(sdk._ts_sign, "")
+        self.assertTrue(getattr(sdk, "_ticket_guard_ts_refreshed", False))
+
+        beat_calls: list[str] = []
+
+        def fake_beat_catalog(name, **kwargs):
+            beat_calls.append(name)
+            return ApiResponse(
+                status_code=200,
+                url="https://api16-normal-no1a.tiktokv.eu/passport/token/beat/v2/",
+                headers={},
+                body=b"{}",
+                json_data={"message": "success", "data": {}},
+            )
+
+        sdk.call_catalog = fake_beat_catalog  # type: ignore[method-assign]
+        sdk.ensure_ticket_guard_ready("like_video")
+        self.assertEqual(beat_calls, [])
+
+        sdk._harvest_response_security_keys(
+            ApiResponse(
+                status_code=200,
+                url="https://api16-normal-no1a.tiktokv.eu/aweme/v1/commit/follow/user/",
+                headers={"x-tt-token": "tok_elev_2"},
+                body=b"{}",
+                json_data={},
+            )
+        )
+        self.assertEqual(sdk._x_tt_token, "tok_elev_2")
+        self.assertEqual(sdk._ts_sign, "")
+        self.assertFalse(getattr(sdk, "_ticket_guard_ts_refreshed", True))
+
+        sdk.ensure_ticket_guard_ready("follow_user")
+        self.assertEqual(beat_calls, ["passport_token_beat_v2"])
+
 
 if __name__ == "__main__":
     unittest.main()

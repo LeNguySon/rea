@@ -589,6 +589,7 @@ class TikTokSDK:
         )
         self._bdturing_verify_ticket = persisted_state.bdturing_verify_ticket if persisted_state else ""
         self._ts_sign = persisted_state.ts_sign if persisted_state else ""
+        self._ticket_guard_ts_refreshed = False
         self._sec_device_token = (persisted_state.sec_device_token if persisted_state else "") or ""
         self._cloud_token = (persisted_state.cloud_token if persisted_state else "") or ""
         self._cloud_token_retry_after = int(
@@ -1016,10 +1017,12 @@ class TikTokSDK:
                 parsed_ts_sign = ""
         if parsed_ts_sign:
             self._ts_sign = parsed_ts_sign
+            self._ticket_guard_ts_refreshed = True
             harvested["ts_sign"] = parsed_ts_sign
             ts_sign_arg = parsed_ts_sign
         elif x_tt_tok and x_tt_tok != prev_x_tt_token:
             self._ts_sign = ""
+            self._ticket_guard_ts_refreshed = False
             ts_sign_arg = ""
 
         store_idc = (
@@ -3349,6 +3352,7 @@ class TikTokSDK:
         use_dex_get: bool = True,
     ) -> ApiResponse:
         """Execute Follow (`follow_type=1`) or Unfollow (`follow_type=0`) on `/aweme/v1/commit/follow/user/`."""
+        self.ensure_ticket_guard_ready("follow_user")
         req = self.prepare_follow_user(
             user_id=user_id,
             sec_user_id=sec_user_id,
@@ -6536,6 +6540,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             if args.live and not args.studio_web and not session_warmed:
                 sdk.ensure_session_trust_ready(dwell_sec=1.2, send_applog=True)
                 session_warmed = True
+            if args.live and not args.studio_web:
+                tg_fn = getattr(sdk, "ensure_ticket_guard_ready", None)
+                if callable(tg_fn):
+                    tg_fn("upload_authkey")
             res = sdk.upload_video(
                 video_path=live_video_raw if args.live else args.video,
                 caption=args.caption,
@@ -6564,6 +6572,19 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             _attach_rotated_mobile_session_fields(out_payload, sdk, always_include_keys=True)
             print(json.dumps(out_payload, indent=2, ensure_ascii=False))
             return 0 if res.success else 1
+        except SignatureError as exc:
+            err_text = redact_lease_tokens(format_transport_error_detail(exc, proxy_active=bool(upload_proxy))[1])
+            logging.getLogger(__name__).warning("upload-video mobile session check failed: %s", err_text)
+            err_out = {
+                "success": False,
+                "is_ambiguous": False,
+                "cookie_elevated": cookie_elevated,
+                "session_expired": True,
+                "error_code": -2,
+                "error_message": "Phiên đăng nhập di động đã hết hạn hoặc chưa sẵn sàng; vui lòng làm mới hoặc đăng nhập lại.",
+            }
+            print(json.dumps(err_out, indent=2, ensure_ascii=False))
+            return 1
         except Exception as exc:
             err_code, err_text = format_transport_error_detail(exc, proxy_active=bool(upload_proxy))
             err_out = {
