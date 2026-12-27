@@ -53,6 +53,21 @@ public final class ApkVersionSignatureSpec {
         public boolean hasVerifiedTlsOffsets() {
             return this.verified && this.bssSignSeqOff > 0L && this.bssInitTsOff > 0L;
         }
+
+        public String soResourcePath(String libraryName) {
+            String lib = libraryName == null ? "" : libraryName.trim();
+            if ("libc++_shared.so".equals(lib) || "36.5.4".equals(this.appVersion)) {
+                return "native/" + lib;
+            }
+            return "native/" + this.appVersion + "/" + lib;
+        }
+
+        public String appRegisterSdkVer() {
+            if ("40.1.4".equals(this.appVersion)) {
+                return "v05.02.00-alpha.5";
+            }
+            return "v05.02.09-alpha.3";
+        }
     }
 
     public record ElfRwWindow(long vaddrStart, long memSize) {
@@ -88,22 +103,22 @@ public final class ApkVersionSignatureSpec {
             "40.1.4",
             2024001040L,
             2024001040,
-            "v05.02.09-ov-android",
-            84019488,
+            "v05.02.00-ov-android",
+            84017184,
             DEFAULT_APK_SIG_MD5,
             DeviceProfileConfig.CERT_MUSICAL_LY_907B_HEX,
             DEFAULT_METASEC_LICENSE,
             DEFAULT_MS_SETTINGS_ANDROID,
-            0L,
-            0L,
-            0L,
-            0L,
-            0,
-            0L,
-            0,
-            0L,
-            0,
-            false
+            0x1da9a8L,
+            0x1f5a00L,
+            0x1f6378L,
+            0x1f52d8L,
+            64,
+            0x1f9cc0L,
+            8,
+            0x1fb338L,
+            64,
+            true
     );
 
     private static final Spec V47_1_1 = new Spec(

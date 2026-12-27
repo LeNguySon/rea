@@ -138,31 +138,53 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     private boolean bootstrappingSdk = false;
 
     public MetaSecEngine() throws Exception {
-        this(DeviceProfileConfig::loadDefault, resolveDefaultBackend());
+        this(DeviceProfileConfig::loadDefault, resolveDefaultBackend(), "36.5.4");
     }
 
     public MetaSecEngine(DeviceProfileConfig initialProfile) throws Exception {
-        this(() -> initialProfile != null ? initialProfile : DeviceProfileConfig.loadDefault(), resolveDefaultBackend());
+        this(
+                () -> initialProfile != null ? initialProfile : DeviceProfileConfig.loadDefault(),
+                resolveDefaultBackend(),
+                initialProfile != null ? initialProfile.appVersion : null);
     }
 
     public MetaSecEngine(Supplier<DeviceProfileConfig> defaultProfileSupplier) throws Exception {
-        this(defaultProfileSupplier, resolveDefaultBackend());
+        this(defaultProfileSupplier, resolveDefaultBackend(), null);
     }
 
     public MetaSecEngine(Supplier<DeviceProfileConfig> defaultProfileSupplier, String requestedBackend) throws Exception {
+        this(defaultProfileSupplier, requestedBackend, null);
+    }
+
+    public MetaSecEngine(
+            Supplier<DeviceProfileConfig> defaultProfileSupplier,
+            String requestedBackend,
+            String targetApkVersion
+    ) throws Exception {
         this.defaultProfileSupplier = defaultProfileSupplier != null ? defaultProfileSupplier : DeviceProfileConfig::loadDefault;
         String effBackend = requestedBackend == null ? "dynarmic" : requestedBackend.trim().toLowerCase(java.util.Locale.ROOT);
         boolean useDynarmic = "dynarmic".equals(effBackend) || "auto".equals(effBackend);
         DeviceProfileConfig initial = this.defaultProfileSupplier.get();
-        this.baseProfile = initial != null ? initial.copy() : DeviceProfileConfig.loadDefault();
+        DeviceProfileConfig base = initial != null ? initial.copy() : DeviceProfileConfig.loadDefault();
+        String effVersion = (targetApkVersion != null && !targetApkVersion.isBlank())
+                ? targetApkVersion.trim()
+                : (base.appVersion != null && !base.appVersion.isBlank() ? base.appVersion.trim() : "36.5.4");
+        this.soSpec = ApkVersionSignatureSpec.forVersion(effVersion);
+        if (!this.soSpec.appVersion().equals(base.appVersion)) {
+            base.appVersion = this.soSpec.appVersion();
+            base.versionCode = this.soSpec.versionCode();
+            base.manifestVersionCode = this.soSpec.manifestVersionCode();
+            base.sdkVersionStr = this.soSpec.sdkVersionStr();
+        }
+        this.baseProfile = base;
         this.activeProfile = this.baseProfile.copy();
         this.deviceId = this.activeProfile.deviceId;
         this.installId = this.activeProfile.installId;
-        this.sdkVersionStr = this.activeProfile.sdkVersionStr;
+        this.sdkVersionStr = this.soSpec.appRegisterSdkVer();
 
         this.workDir = Files.createTempDirectory("tiktok-metasec-", new FileAttribute[0]);
-        File metasec = this.materializeResource("native/libmetasec_ov.so", "libmetasec_ov.so");
-        File cxx = this.materializeResource("native/libc++_shared.so", "libc++_shared.so");
+        File metasec = this.materializeResource(this.soSpec.soResourcePath("libmetasec_ov.so"), "libmetasec_ov.so");
+        File cxx = this.materializeResource(this.soSpec.soResourcePath("libc++_shared.so"), "libc++_shared.so");
 
         final ResilientARM64SyscallHandler[] handlerHolder = new ResilientARM64SyscallHandler[1];
         AndroidEmulatorBuilder builder = new AndroidEmulatorBuilder(true) {
@@ -189,7 +211,6 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         }
         this.unicornActive = !dynarmicAttached;
         this.unicornBackend = IS_WINDOWS && !dynarmicAttached;
-        this.soSpec = ApkVersionSignatureSpec.bundledSoSpec();
         this.lockUnicorn();
         try {
             builder.setProcessName(this.activeProfile.packageName);
@@ -359,7 +380,14 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     private void syncBaseProfileFromSupplier() {
         DeviceProfileConfig latest = this.defaultProfileSupplier.get();
         if (latest != null) {
-            this.baseProfile = latest.copy();
+            DeviceProfileConfig copy = latest.copy();
+            if (this.soSpec != null && !this.soSpec.appVersion().equals(copy.appVersion)) {
+                copy.appVersion = this.soSpec.appVersion();
+                copy.versionCode = this.soSpec.versionCode();
+                copy.manifestVersionCode = this.soSpec.manifestVersionCode();
+                copy.sdkVersionStr = this.soSpec.sdkVersionStr();
+            }
+            this.baseProfile = copy;
         }
     }
 
@@ -564,6 +592,14 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                 this.syncBaseProfileFromSupplier();
                 DeviceProfileConfig merged = (requestProfile != null ? requestProfile.copy() : this.baseProfile.copy());
                 applyRequestIds(merged, reqDid, reqIid, requestProfile == null ? this.baseProfile : null);
+                ApkVersionSignatureSpec.Spec incomingSpec = ApkVersionSignatureSpec.forVersion(merged.appVersion);
+                if (!incomingSpec.appVersion().equals(this.soSpec.appVersion())) {
+                    throw new IllegalArgumentException(
+                            "Cross-version profile routed to MetaSecEngine("
+                                    + this.soSpec.appVersion()
+                                    + "): "
+                                    + incomingSpec.appVersion());
+                }
                 String targetKey = computeSessionIdentityKey(merged);
                 this.activeProfile = merged;
                 this.vfsResolver.setProfile(merged);
@@ -678,16 +714,19 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     this.activeProfile.installId = iid;
                 }
                 this.seedPrefStoreFromProfile(this.activeProfile);
-                try {
-                    DvmObject<?> ver = this.callNative(OP_DECRYPT_STR, 0, 0L, "936948",
-                            new ByteArray(this.vm, A3_SDK_VER_CIPHER));
-                    if (ver instanceof StringObject) {
-                        String decoded = ((StringObject) ver).getValue();
-                        if (decoded != null && decoded.startsWith("v") && decoded.length() < 64) {
-                            this.sdkVersionStr = decoded;
+                this.sdkVersionStr = this.soSpec.appRegisterSdkVer();
+                if ("36.5.4".equals(this.soSpec.appVersion())) {
+                    try {
+                        DvmObject<?> ver = this.callNative(OP_DECRYPT_STR, 0, 0L, "936948",
+                                new ByteArray(this.vm, A3_SDK_VER_CIPHER));
+                        if (ver instanceof StringObject) {
+                            String decoded = ((StringObject) ver).getValue();
+                            if (decoded != null && decoded.startsWith("v") && decoded.length() < 64) {
+                                this.sdkVersionStr = decoded;
+                            }
                         }
+                    } catch (Throwable ignored) {
                     }
-                } catch (Throwable ignored) {
                 }
                 try {
                     this.callNative(OP_SDK_INIT, 0, 0L, null, this.appContext);

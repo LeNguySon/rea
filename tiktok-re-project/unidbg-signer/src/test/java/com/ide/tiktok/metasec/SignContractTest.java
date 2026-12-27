@@ -34,19 +34,28 @@ public final class SignContractTest {
     }
 
     public static void main(String[] args) throws Exception {
-        // 1. D4 drift fix: 36.5.4 sdkVersionStr aligned to v05.02.09-ov-android & verified=true
+        // 1. Verified versions: 36.5.4 + 40.1.4 side-by-side (EXTRACTED metadata + TLS offsets)
         ApkVersionSignatureSpec.Spec v36 = ApkVersionSignatureSpec.forVersion("36.5.4");
         assertEquals("36.5.4", v36.appVersion(), "v36 appVersion");
         assertEquals("v05.02.09-ov-android", v36.sdkVersionStr(), "v36 sdkVersionStr D4 alignment");
         assertTrue(v36.verified(), "v36 verified");
         assertTrue(v36.hasVerifiedTlsOffsets(), "v36 verified TLS offsets");
-        assertEquals(List.of("36.5.4"), ApkVersionSignatureSpec.supportedVerifiedVersions(), "verified list");
-        assertTrue(ApkVersionSignatureSpec.isVerifiedVersion("36.5.4"), "isVerified 36.5.4");
-        assertTrue(!ApkVersionSignatureSpec.isVerifiedVersion("40.1.4"), "isVerified 40.1.4 false");
 
-        // 2. ADR-0002 fail-closed: unverified / unknown versions never silently fall back to 36.5.4
-        assertThrows(ApkVersionSignatureSpec.UnsupportedApkVersionException.class,
-                () -> ApkVersionSignatureSpec.forVersion("40.1.4"), "40.1.4 unverified rejected");
+        ApkVersionSignatureSpec.Spec v40 = ApkVersionSignatureSpec.forVersion("40.1.4");
+        assertEquals("40.1.4", v40.appVersion(), "v40 appVersion");
+        assertEquals("v05.02.00-ov-android", v40.sdkVersionStr(), "v40 sdkVersionStr");
+        assertEquals(84017184, v40.sdkVersionCode(), "v40 sdkVersionCode");
+        assertEquals("v05.02.00-alpha.5", v40.appRegisterSdkVer(), "v40 appRegisterSdkVer");
+        assertEquals("native/40.1.4/libmetasec_ov.so", v40.soResourcePath("libmetasec_ov.so"), "v40 metasec path");
+        assertTrue(v40.verified(), "v40 verified");
+        assertTrue(v40.hasVerifiedTlsOffsets(), "v40 verified TLS offsets");
+
+        assertEquals(List.of("36.5.4", "40.1.4"), ApkVersionSignatureSpec.supportedVerifiedVersions(), "verified list");
+        assertTrue(ApkVersionSignatureSpec.isVerifiedVersion("36.5.4"), "isVerified 36.5.4");
+        assertTrue(ApkVersionSignatureSpec.isVerifiedVersion("40.1.4"), "isVerified 40.1.4");
+        assertTrue(!ApkVersionSignatureSpec.isVerifiedVersion("47.1.1"), "isVerified 47.1.1 false");
+
+        // 2. ADR-0002 fail-closed: unverified / unknown versions never silently fall back
         assertThrows(ApkVersionSignatureSpec.UnsupportedApkVersionException.class,
                 () -> ApkVersionSignatureSpec.forVersion("47.1.1"), "47.1.1 unverified rejected");
         assertThrows(ApkVersionSignatureSpec.UnsupportedApkVersionException.class,
@@ -81,11 +90,16 @@ public final class SignContractTest {
         assertThrows(SignServer.ApkVersionConflictException.class,
                 () -> SignServer.resolveAndValidateApkVersion(conflictReq), "root/profile conflict rejected");
 
-        JsonNode unsupReq = SignServer.parseStrictJsonObject(
+        JsonNode ok40Req = SignServer.parseStrictJsonObject(
                 "{\"apk_version\":\"40.1.4\",\"device_profile\":{\"appVersion\":\"40.1.4\"}}"
                         .getBytes(StandardCharsets.UTF_8));
+        assertEquals("40.1.4", SignServer.resolveAndValidateApkVersion(ok40Req), "matching 40.1.4 accepted");
+
+        JsonNode unsupReq = SignServer.parseStrictJsonObject(
+                "{\"apk_version\":\"47.1.1\",\"device_profile\":{\"appVersion\":\"47.1.1\"}}"
+                        .getBytes(StandardCharsets.UTF_8));
         assertThrows(ApkVersionSignatureSpec.UnsupportedApkVersionException.class,
-                () -> SignServer.resolveAndValidateApkVersion(unsupReq), "unverified 40.1.4 rejected");
+                () -> SignServer.resolveAndValidateApkVersion(unsupReq), "unverified 47.1.1 rejected");
 
         // 5. SEC-13 duplicate JSON key rejection
         boolean caughtDup = false;

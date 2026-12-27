@@ -13,16 +13,20 @@ from src.apk_spec import (
 
 
 class ApkSpecFailClosedTests(unittest.TestCase):
-    def test_verified_36_5_4_and_rejects_unverified_or_unknown(self) -> None:
-        self.assertEqual(supported_verified_apk_versions(), ("36.5.4",))
+    def test_verified_36_5_4_and_40_1_4_and_rejects_unverified_or_unknown(self) -> None:
+        self.assertEqual(supported_verified_apk_versions(), ("36.5.4", "40.1.4"))
         spec = get_verified_apk_version_spec(DEFAULT_APP_VERSION)
         self.assertTrue(spec.verified)
         self.assertEqual(spec.sdk_version_str, "v05.02.09-ov-android")
 
-        unverified = get_apk_version_spec("40.1.4")
+        spec40 = get_verified_apk_version_spec("40.1.4")
+        self.assertTrue(spec40.verified)
+        self.assertEqual(spec40.sdk_version_str, "v05.02.00-ov-android")
+        self.assertEqual(spec40.sdk_version_code, 84017184)
+        self.assertEqual(spec40.cronet_version, "b09ff604_2025-04-18")
+
+        unverified = get_apk_version_spec("47.1.1")
         self.assertFalse(unverified.verified)
-        with self.assertRaises(ValueError):
-            get_verified_apk_version_spec("40.1.4")
         with self.assertRaises(ValueError):
             get_verified_apk_version_spec("47.1.1")
         with self.assertRaises(ValueError):

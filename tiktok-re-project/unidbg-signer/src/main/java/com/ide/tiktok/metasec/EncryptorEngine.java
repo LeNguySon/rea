@@ -46,17 +46,24 @@ public final class EncryptorEngine implements AutoCloseable {
     private final Path workDir;
     private final NativeMemoryGuard memoryGuard;
     private final AtomicLong invocationCount = new AtomicLong(0);
+    private final String appVersion;
     private volatile boolean ready;
 
     public EncryptorEngine() throws Exception {
-        this(resolveDefaultBackend());
+        this(resolveDefaultBackend(), "36.5.4");
     }
 
     public EncryptorEngine(String requestedBackend) throws Exception {
+        this(requestedBackend, "36.5.4");
+    }
+
+    public EncryptorEngine(String requestedBackend, String targetApkVersion) throws Exception {
+        ApkVersionSignatureSpec.Spec spec = ApkVersionSignatureSpec.forVersion(targetApkVersion);
+        this.appVersion = spec.appVersion();
         String effBackend = requestedBackend == null ? "dynarmic" : requestedBackend.trim().toLowerCase(java.util.Locale.ROOT);
         boolean useDynarmic = "dynarmic".equals(effBackend) || "auto".equals(effBackend);
         this.workDir = Files.createTempDirectory("tiktok-encryptor-");
-        File soFile = this.materializeResource("native/libEncryptor.so", "libEncryptor.so");
+        File soFile = this.materializeResource(spec.soResourcePath("libEncryptor.so"), "libEncryptor.so");
         AndroidEmulatorBuilder builder = new AndroidEmulatorBuilder(true) {
             @Override
             public AndroidEmulator build() {

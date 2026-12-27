@@ -599,9 +599,14 @@ public final class SdiHandshakeManager implements AutoCloseable {
                 includeRiReport = init.path("include_ri_report").asBoolean(false);
                 DeviceProfileConfig profile = DeviceProfileConfig.fromJson(init.get("profile"));
                 profile.secDeviceToken = "";
+                ApkVersionSignatureSpec.Spec sdiSpec = ApkVersionSignatureSpec.forVersion(profile.appVersion);
 
-                File metasec = extractNative("native/libmetasec_ov.so", workDir.resolve("libmetasec_ov.so"));
-                File cxx = extractNative("native/libc++_shared.so", workDir.resolve("libc++_shared.so"));
+                File metasec = extractNative(
+                        sdiSpec.soResourcePath("libmetasec_ov.so"),
+                        workDir.resolve("libmetasec_ov.so"));
+                File cxx = extractNative(
+                        sdiSpec.soResourcePath("libc++_shared.so"),
+                        workDir.resolve("libc++_shared.so"));
                 AndroidEmulatorBuilder builder = new AndroidEmulatorBuilder(true) {
                     @Override
                     public AndroidEmulator build() {
@@ -846,7 +851,9 @@ public final class SdiHandshakeManager implements AutoCloseable {
             String iid = p.installId == null ? "" : p.installId;
             String ch = p.channel == null ? "googleplay" : p.channel;
             String aid = p.appId == null ? "1233" : p.appId;
-            String ver = (p.sdkVersionStr == null || p.sdkVersionStr.isEmpty()) ? spec.sdkVersionStr() : p.sdkVersionStr;
+            String ver = (p.sdkVersionStr != null && p.sdkVersionStr.contains("-alpha."))
+                    ? p.sdkVersionStr
+                    : spec.appRegisterSdkVer();
             String msSettings = (p.msSettingsAndroid != null && !p.msSettingsAndroid.isEmpty())
                     ? p.msSettingsAndroid
                     : spec.defaultMsSettings();

@@ -43,6 +43,7 @@ public final class SignServer {
     private static volatile long cachedSessionHandle = 0L;
     private static volatile Map<String, Object> cachedWorkerTelemetry = Map.of();
     private static volatile String cachedEncryptorBackendClass = "disabled";
+    private static final Map<String, Boolean> READY_BY_VERSION = new java.util.concurrent.ConcurrentHashMap<>();
 
     private static void updateCachedHealth(MetaSecWorker engine) {
         if (engine == null) {
@@ -51,12 +52,65 @@ public final class SignServer {
         cachedReady = engine.isReady();
         cachedSessionHandle = engine.getSessionHandle();
         cachedWorkerTelemetry = new LinkedHashMap<>(engine.telemetrySnapshot());
+        DeviceProfileConfig prof = engine.getActiveProfile();
+        if (prof != null && prof.appVersion != null && !prof.appVersion.isBlank()) {
+            READY_BY_VERSION.put(prof.appVersion.trim(), engine.isReady());
+        }
     }
 
     private static void markEngineHealthy(MetaSecWorker engine) {
         if (engine != null && engine.isReady()) {
             updateCachedHealth(engine);
         }
+    }
+
+    private static DeviceProfileConfig profileForVersion(DeviceProfileConfig base, String appVersion) {
+        DeviceProfileConfig copy = (base != null ? base : DeviceProfileConfig.loadDefault()).copy();
+        ApkVersionSignatureSpec.Spec spec = ApkVersionSignatureSpec.forVersion(appVersion);
+        if (!spec.appVersion().equals(copy.appVersion)) {
+            copy.appVersion = spec.appVersion();
+            copy.versionCode = spec.versionCode();
+            copy.manifestVersionCode = spec.manifestVersionCode();
+            copy.sdkVersionStr = spec.sdkVersionStr();
+        }
+        return copy;
+    }
+
+    private static UnidbgWorkerPool<MetaSecWorker> metaSecPoolFor(
+            Map<String, UnidbgWorkerPool<MetaSecWorker>> pools,
+            String appVersion
+    ) {
+        ApkVersionSignatureSpec.Spec spec = ApkVersionSignatureSpec.forVersion(appVersion);
+        UnidbgWorkerPool<MetaSecWorker> pool = pools != null ? pools.get(spec.appVersion()) : null;
+        if (pool == null) {
+            throw new ApkVersionSignatureSpec.UnsupportedApkVersionException(
+                    spec.appVersion(),
+                    "No MetaSec worker pool initialized for " + spec.appVersion());
+        }
+        return pool;
+    }
+
+    private static UnidbgWorkerPool<EncryptorEngine> encryptorPoolFor(
+            Map<String, UnidbgWorkerPool<EncryptorEngine>> pools,
+            String appVersion
+    ) {
+        if (pools == null || pools.isEmpty()) {
+            return null;
+        }
+        ApkVersionSignatureSpec.Spec spec = ApkVersionSignatureSpec.forVersion(appVersion);
+        return pools.get(spec.appVersion());
+    }
+
+    private static boolean allPoolsReady(Map<String, UnidbgWorkerPool<MetaSecWorker>> pools) {
+        if (pools == null || pools.isEmpty()) {
+            return false;
+        }
+        for (String ver : pools.keySet()) {
+            if (!Boolean.TRUE.equals(READY_BY_VERSION.get(ver))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean useSignWorkerSubprocess(String requestedBackend) {
@@ -122,67 +176,78 @@ public final class SignServer {
         }
 
         final boolean subprocessWorker = useSignWorkerSubprocess(requestedMetasecBackend);
-        System.out.println("[metasec] booting UnidbgWorkerPool (metasec_backend=" + requestedMetasecBackend
+        final List<String> verifiedVersions = ApkVersionSignatureSpec.supportedVerifiedVersions();
+        System.out.println("[metasec] booting UnidbgWorkerPool versions=" + verifiedVersions
+                + " (metasec_backend=" + requestedMetasecBackend
                 + ", encryptor_backend=" + requestedEncryptorBackend
                 + ", worker_process=" + subprocessWorker
                 + ", minIdle=" + minIdle + ", maxActive=" + maxActive + ")...");
-        UnidbgWorkerPool<MetaSecWorker> metaSecPool = new UnidbgWorkerPool<>(
-                "metasec-ov",
-                minIdle,
-                maxActive,
-                borrowTimeoutMs,
-                () -> {
-                    MetaSecWorker eng;
-                    if (subprocessWorker) {
-                        eng = new SubprocessMetaSecWorker(() -> defaultProfile, requestedMetasecBackend);
-                    } else if (tryMetasecDynarmicFirst) {
-                        try {
-                            eng = new MetaSecEngine(() -> defaultProfile, "dynarmic");
-                        } catch (Throwable dynErr) {
-                            System.out.println("[metasec] dynarmic init/warmup failed (" + dynErr + "); falling back to unicorn2");
-                            eng = new MetaSecEngine(() -> defaultProfile, "unicorn2");
-                        }
-                    } else {
-                        eng = new MetaSecEngine(() -> defaultProfile, requestedMetasecBackend);
-                    }
-                    updateCachedHealth(eng);
-                    return eng;
-                },
-                MetaSecWorker::resetAfterRequest,
-                MetaSecWorker::getBoundSessionIdentityKey
-        );
-
-        UnidbgWorkerPool<EncryptorEngine> encryptorPool = null;
-        try {
-            encryptorPool = new UnidbgWorkerPool<>(
-                    "libencryptor",
+        final Map<String, UnidbgWorkerPool<MetaSecWorker>> metaSecPools = new LinkedHashMap<>();
+        for (String ver : verifiedVersions) {
+            final String poolVer = ver;
+            UnidbgWorkerPool<MetaSecWorker> versionPool = new UnidbgWorkerPool<>(
+                    "metasec-ov-" + poolVer,
                     minIdle,
                     maxActive,
                     borrowTimeoutMs,
                     () -> {
-                        EncryptorEngine enc;
-                        if (tryEncryptorDynarmicFirst) {
+                        MetaSecWorker eng;
+                        DeviceProfileConfig verBase = profileForVersion(defaultProfile, poolVer);
+                        if (subprocessWorker) {
+                            eng = new SubprocessMetaSecWorker(() -> verBase, requestedMetasecBackend, poolVer);
+                        } else if (tryMetasecDynarmicFirst) {
                             try {
-                                enc = new EncryptorEngine("dynarmic");
+                                eng = new MetaSecEngine(() -> verBase, "dynarmic", poolVer);
                             } catch (Throwable dynErr) {
-                                System.out.println("[encryptor] dynarmic init/warmup failed (" + dynErr + "); falling back to unicorn2");
-                                enc = new EncryptorEngine("unicorn2");
+                                System.out.println("[metasec] dynarmic init/warmup failed (" + dynErr + "); falling back to unicorn2");
+                                eng = new MetaSecEngine(() -> verBase, "unicorn2", poolVer);
                             }
                         } else {
-                            enc = new EncryptorEngine(requestedEncryptorBackend);
+                            eng = new MetaSecEngine(() -> verBase, requestedMetasecBackend, poolVer);
                         }
-                        cachedEncryptorBackendClass = enc.getBackendClassName();
-                        return enc;
+                        updateCachedHealth(eng);
+                        return eng;
                     },
-                    EncryptorEngine::resetAfterRequest
+                    MetaSecWorker::resetAfterRequest,
+                    MetaSecWorker::getBoundSessionIdentityKey
             );
-        } catch (Throwable t) {
-            System.out.println("[encryptor] warning: disabled (" + t + ")");
+            metaSecPools.put(poolVer, versionPool);
         }
-        final UnidbgWorkerPool<EncryptorEngine> encPoolRef = encryptorPool;
+
+        final Map<String, UnidbgWorkerPool<EncryptorEngine>> encryptorPools = new LinkedHashMap<>();
+        for (String ver : verifiedVersions) {
+            final String poolVer = ver;
+            try {
+                UnidbgWorkerPool<EncryptorEngine> verEncPool = new UnidbgWorkerPool<>(
+                        "libencryptor-" + poolVer,
+                        minIdle,
+                        maxActive,
+                        borrowTimeoutMs,
+                        () -> {
+                            EncryptorEngine enc;
+                            if (tryEncryptorDynarmicFirst) {
+                                try {
+                                    enc = new EncryptorEngine("dynarmic", poolVer);
+                                } catch (Throwable dynErr) {
+                                    System.out.println("[encryptor] dynarmic init/warmup failed (" + dynErr + "); falling back to unicorn2");
+                                    enc = new EncryptorEngine("unicorn2", poolVer);
+                                }
+                            } else {
+                                enc = new EncryptorEngine(requestedEncryptorBackend, poolVer);
+                            }
+                            cachedEncryptorBackendClass = enc.getBackendClassName();
+                            return enc;
+                        },
+                        EncryptorEngine::resetAfterRequest
+                );
+                encryptorPools.put(poolVer, verEncPool);
+            } catch (Throwable t) {
+                System.out.println("[encryptor] warning for " + poolVer + ": disabled (" + t + ")");
+            }
+        }
         final SdiHandshakeManager sdiManager = new SdiHandshakeManager(
                 () -> defaultProfile,
-                cfg -> resolveTokenViaPool(metaSecPool, cfg));
+                cfg -> resolveTokenViaPool(metaSecPools, cfg));
 
         String bind = System.getProperty("metasec.bind", "127.0.0.1").trim();
         if (bind.isEmpty()) {
@@ -190,7 +255,7 @@ public final class SignServer {
         }
 
         int workerThreads = Math.max(8, maxActive * 2);
-        BlockingHandler blockingApiHandler = new BlockingHandler(ex -> route(ex, metaSecPool, encPoolRef, sdiManager));
+        BlockingHandler blockingApiHandler = new BlockingHandler(ex -> route(ex, metaSecPools, encryptorPools, sdiManager));
         Undertow server = Undertow.builder()
                 .addHttpListener(port, bind)
                 .setServerOption(UndertowOptions.ENABLE_HTTP2, true)
@@ -200,7 +265,7 @@ public final class SignServer {
                 .setWorkerThreads(workerThreads)
                 .setHandler(ex -> {
                     if ("/health".equals(ex.getRequestPath())) {
-                        handleHealth(ex, metaSecPool, encPoolRef);
+                        handleHealth(ex, metaSecPools, encryptorPools);
                         return;
                     }
                     blockingApiHandler.handleRequest(ex);
@@ -212,22 +277,24 @@ public final class SignServer {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop();
             sdiManager.close();
-            metaSecPool.close();
-            if (encPoolRef != null) {
-                encPoolRef.close();
+            for (UnidbgWorkerPool<MetaSecWorker> p : metaSecPools.values()) {
+                p.close();
+            }
+            for (UnidbgWorkerPool<EncryptorEngine> p : encryptorPools.values()) {
+                p.close();
             }
         }));
     }
 
     private static void route(
             HttpServerExchange ex,
-            UnidbgWorkerPool<MetaSecWorker> metaSecPool,
-            UnidbgWorkerPool<EncryptorEngine> encPool,
+            Map<String, UnidbgWorkerPool<MetaSecWorker>> metaSecPools,
+            Map<String, UnidbgWorkerPool<EncryptorEngine>> encPools,
             SdiHandshakeManager sdiManager
     ) throws Exception {
         String path = ex.getRequestPath();
         if ("/health".equals(path)) {
-            handleHealth(ex, metaSecPool, encPool);
+            handleHealth(ex, metaSecPools, encPools);
             return;
         }
         if (!checkInternalSecret(ex)) {
@@ -246,12 +313,12 @@ public final class SignServer {
         switch (path) {
             case "/mapping" -> handleMappingReport(ex);
             case "/profile" -> handleProfileEndpoint(ex);
-            case "/snapshot/restore" -> handleSnapshotRestore(ex, metaSecPool);
-            case "/sign" -> handleSign(ex, metaSecPool);
-            case "/batch" -> handleBatch(ex, metaSecPool);
-            case "/frame-sign" -> handleFrameSign(ex, metaSecPool);
-            case "/ttencrypt" -> handleTtEncrypt(ex, encPool);
-            case "/sign-envelope" -> handleSignEnvelope(ex, metaSecPool, encPool);
+            case "/snapshot/restore" -> handleSnapshotRestore(ex, metaSecPools);
+            case "/sign" -> handleSign(ex, metaSecPools);
+            case "/batch" -> handleBatch(ex, metaSecPools);
+            case "/frame-sign" -> handleFrameSign(ex, metaSecPools);
+            case "/ttencrypt" -> handleTtEncrypt(ex, encPools);
+            case "/sign-envelope" -> handleSignEnvelope(ex, metaSecPools, encPools);
             case "/sdi/handshake/start" -> handleSdiHandshakeStart(ex, sdiManager);
             case "/sdi/handshake/continue" -> handleSdiHandshakeContinue(ex, sdiManager);
             default -> writeJson(ex, 404, Map.of("ok", false, "success", false, "error", "Not found"));
@@ -280,22 +347,38 @@ public final class SignServer {
 
     private static void handleHealth(
             HttpServerExchange ex,
-            UnidbgWorkerPool<MetaSecWorker> metaSecPool,
-            UnidbgWorkerPool<EncryptorEngine> encPool
+            Map<String, UnidbgWorkerPool<MetaSecWorker>> metaSecPools,
+            Map<String, UnidbgWorkerPool<EncryptorEngine>> encPools
     ) throws IOException {
         Map<String, Object> body = new LinkedHashMap<>();
+        boolean readyAll = allPoolsReady(metaSecPools);
         body.put("ok", true);
-        body.put("ready", cachedReady);
+        body.put("ready", readyAll || cachedReady);
         body.put("contract_version", CONTRACT_VERSION);
         body.put("supported_apk_versions", ApkVersionSignatureSpec.supportedVerifiedVersions());
+        body.put("ready_by_version", new LinkedHashMap<>(READY_BY_VERSION));
         if (checkInternalSecret(ex)) {
-            body.put("encryptor_ready", encPool != null);
+            UnidbgWorkerPool<MetaSecWorker> defaultMetaPool = metaSecPools.get("36.5.4");
+            UnidbgWorkerPool<EncryptorEngine> defaultEncPool = encPools != null ? encPools.get("36.5.4") : null;
+            LinkedHashMap<String, Object> metaPoolStats = new LinkedHashMap<>();
+            for (Map.Entry<String, UnidbgWorkerPool<MetaSecWorker>> e : metaSecPools.entrySet()) {
+                metaPoolStats.put(e.getKey(), e.getValue().stats());
+            }
+            LinkedHashMap<String, Object> encPoolStats = new LinkedHashMap<>();
+            if (encPools != null) {
+                for (Map.Entry<String, UnidbgWorkerPool<EncryptorEngine>> e : encPools.entrySet()) {
+                    encPoolStats.put(e.getKey(), e.getValue().stats());
+                }
+            }
+            body.put("encryptor_ready", encPools != null && !encPools.isEmpty());
             body.put("encryptor_backend_class", cachedEncryptorBackendClass);
             body.put("session_handle", cachedSessionHandle);
             body.put("stateless_mode", true);
             body.put("batch", true);
-            body.put("metasec_pool", metaSecPool.stats());
-            body.put("encryptor_pool", encPool != null ? encPool.stats() : Map.of("enabled", false));
+            body.put("metasec_pool", defaultMetaPool != null ? defaultMetaPool.stats() : Map.of("enabled", false));
+            body.put("metasec_pools", metaPoolStats);
+            body.put("encryptor_pool", defaultEncPool != null ? defaultEncPool.stats() : Map.of("enabled", false));
+            body.put("encryptor_pools", encPoolStats);
             body.put("worker_telemetry", cachedWorkerTelemetry);
             body.put("active_profile_model", defaultProfile.model);
             body.put("active_profile_fingerprint", defaultProfile.fingerprint);
@@ -393,7 +476,19 @@ public final class SignServer {
         }
     }
 
-    private static void handleSnapshotRestore(HttpServerExchange ex, UnidbgWorkerPool<MetaSecWorker> pool) throws IOException {
+    private static void handleSnapshotRestore(
+            HttpServerExchange ex,
+            Map<String, UnidbgWorkerPool<MetaSecWorker>> pools
+    ) throws IOException {
+        var verDeque = ex.getQueryParameters().get("apk_version");
+        String reqVer = (verDeque != null && !verDeque.isEmpty()) ? verDeque.peekFirst() : "36.5.4";
+        UnidbgWorkerPool<MetaSecWorker> pool;
+        try {
+            pool = metaSecPoolFor(pools, reqVer);
+        } catch (ApkVersionSignatureSpec.UnsupportedApkVersionException unsup) {
+            writeErrorJson(ex, 422, "UNSUPPORTED_APK_VERSION", unsup.getMessage());
+            return;
+        }
         MetaSecWorker engine = null;
         try {
             engine = pool.borrowObject();
@@ -482,7 +577,7 @@ public final class SignServer {
             throw new IllegalArgumentException("sign request contains invalid control characters or oversized ids");
         }
 
-        DeviceProfileConfig reqProfile = defaultProfile.copy();
+        DeviceProfileConfig reqProfile = profileForVersion(defaultProfile, resolvedApkVer);
         if (req.has("device_profile") && req.get("device_profile").isObject()) {
             reqProfile.applyOverrides(req.get("device_profile"));
         }
@@ -604,15 +699,20 @@ public final class SignServer {
         return new ParsedSignRequest(parsedUrl, parsedDid, parsedIid, parsedStub, reqProfile, flat.toArray(new String[0]));
     }
 
-    private static void handleSign(HttpServerExchange ex, UnidbgWorkerPool<MetaSecWorker> pool) throws IOException {
+    private static void handleSign(
+            HttpServerExchange ex,
+            Map<String, UnidbgWorkerPool<MetaSecWorker>> pools
+    ) throws IOException {
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
             writeJson(ex, 405, Map.of("ok", false, "error", "POST required"));
             return;
         }
         final ParsedSignRequest parsed;
+        final UnidbgWorkerPool<MetaSecWorker> pool;
         try {
             JsonNode req = parseJsonBody(ex);
             parsed = parseSignRequest(req, firstContractVersionHeader(ex));
+            pool = metaSecPoolFor(pools, parsed.reqProfile.appVersion);
         } catch (BodyTooLargeException tooLarge) {
             writeErrorJson(ex, 413, "BODY_TOO_LARGE", tooLarge.getMessage());
             return;
@@ -689,7 +789,10 @@ public final class SignServer {
         return itemBody;
     }
 
-    private static void handleBatch(HttpServerExchange ex, UnidbgWorkerPool<MetaSecWorker> pool) throws IOException {
+    private static void handleBatch(
+            HttpServerExchange ex,
+            Map<String, UnidbgWorkerPool<MetaSecWorker>> pools
+    ) throws IOException {
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
             writeJson(ex, 405, Map.of("ok", false, "error", "POST required"));
             return;
@@ -736,17 +839,31 @@ public final class SignServer {
         LinkedHashMap<String, List<Integer>> groups = new LinkedHashMap<>();
         for (int i = 0; i < parsedItems.size(); i++) {
             ParsedSignRequest item = parsedItems.get(i);
-            String key = MetaSecEngine.computeSessionIdentityKey(item.reqProfile, item.did, item.iid);
+            String ver = (item.reqProfile != null && item.reqProfile.appVersion != null)
+                    ? item.reqProfile.appVersion
+                    : "36.5.4";
+            String key = ver + "::" + MetaSecEngine.computeSessionIdentityKey(item.reqProfile, item.did, item.iid);
             groups.computeIfAbsent(key, unused -> new ArrayList<>()).add(i);
         }
 
         @SuppressWarnings("unchecked")
         LinkedHashMap<String, Object>[] orderedOut = new LinkedHashMap[parsedItems.size()];
         for (Map.Entry<String, List<Integer>> entry : groups.entrySet()) {
+            ParsedSignRequest repItem = parsedItems.get(entry.getValue().get(0));
+            final UnidbgWorkerPool<MetaSecWorker> pool;
+            try {
+                pool = metaSecPoolFor(pools, repItem.reqProfile.appVersion);
+            } catch (ApkVersionSignatureSpec.UnsupportedApkVersionException unsup) {
+                writeErrorJson(ex, 422, "UNSUPPORTED_APK_VERSION", unsup.getMessage());
+                return;
+            }
             MetaSecWorker engine = null;
             boolean invalidate = false;
             try {
-                engine = pool.borrowObject(entry.getKey());
+                String groupKey = entry.getKey();
+                int sep = groupKey.indexOf("::");
+                String sessionKey = sep >= 0 ? groupKey.substring(sep + 2) : groupKey;
+                engine = pool.borrowObject(sessionKey);
                 for (int idx : entry.getValue()) {
                     orderedOut[idx] = signParsedWithEngine(engine, parsedItems.get(idx));
                 }
@@ -777,7 +894,10 @@ public final class SignServer {
         ));
     }
 
-    private static void handleFrameSign(HttpServerExchange ex, UnidbgWorkerPool<MetaSecWorker> pool) throws IOException {
+    private static void handleFrameSign(
+            HttpServerExchange ex,
+            Map<String, UnidbgWorkerPool<MetaSecWorker>> pools
+    ) throws IOException {
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
             writeJson(ex, 405, Map.of("ok", false, "error", "POST required"));
             return;
@@ -787,10 +907,12 @@ public final class SignServer {
         final String reqDid;
         final String reqIid;
         final DeviceProfileConfig reqProfile;
+        final UnidbgWorkerPool<MetaSecWorker> pool;
         try {
             JsonNode req = parseJsonBody(ex);
             validateContractVersion(firstContractVersionHeader(ex), textOrNull(req, "contract_version"));
             String resolvedApkVer = resolveAndValidateApkVersion(req);
+            pool = metaSecPoolFor(pools, resolvedApkVer);
             String d = textOrNull(req, "data");
             if (d == null || d.isEmpty()) {
                 d = textOrNull(req, "url");
@@ -806,7 +928,7 @@ public final class SignServer {
                     || (reqIid != null && (reqIid.length() > 64 || hasControlChars(reqIid)))) {
                 throw new IllegalArgumentException("invalid device_id or iid");
             }
-            reqProfile = defaultProfile.copy();
+            reqProfile = profileForVersion(defaultProfile, resolvedApkVer);
             if (req.has("device_profile") && req.get("device_profile").isObject()) {
                 reqProfile.applyOverrides(req.get("device_profile"));
             }
@@ -875,21 +997,31 @@ public final class SignServer {
         }
     }
 
-    private static void handleTtEncrypt(HttpServerExchange ex, UnidbgWorkerPool<EncryptorEngine> pool) throws IOException {
+    private static void handleTtEncrypt(
+            HttpServerExchange ex,
+            Map<String, UnidbgWorkerPool<EncryptorEngine>> pools
+    ) throws IOException {
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
             writeJson(ex, 405, Map.of("ok", false, "error", "POST required"));
             return;
         }
-        if (pool == null) {
+        if (pools == null || pools.isEmpty()) {
             writeJson(ex, 503, Map.of("ok", false, "error", "EncryptorEngine pool unavailable"));
             return;
         }
         final byte[] raw;
         final boolean compress;
         final int sdkInt;
+        final UnidbgWorkerPool<EncryptorEngine> pool;
         try {
             JsonNode req = parseJsonBody(ex);
             validateContractVersion(firstContractVersionHeader(ex), textOrNull(req, "contract_version"));
+            String resolvedApkVer = resolveAndValidateApkVersion(req);
+            pool = encryptorPoolFor(pools, resolvedApkVer);
+            if (pool == null) {
+                writeJson(ex, 503, Map.of("ok", false, "error", "EncryptorEngine pool unavailable for " + resolvedApkVer));
+                return;
+            }
             String dataB64 = textOrNull(req, "data_b64");
             if (dataB64 != null && !dataB64.isEmpty()) {
                 raw = Base64.getDecoder().decode(dataB64);
@@ -917,6 +1049,12 @@ public final class SignServer {
             return;
         } catch (ContractVersionMismatchException mismatch) {
             writeErrorJson(ex, 400, "CONTRACT_VERSION_MISMATCH", mismatch.getMessage());
+            return;
+        } catch (ApkVersionConflictException conflict) {
+            writeErrorJson(ex, 400, "APK_VERSION_CONFLICT", conflict.getMessage());
+            return;
+        } catch (ApkVersionSignatureSpec.UnsupportedApkVersionException unsup) {
+            writeErrorJson(ex, 422, "UNSUPPORTED_APK_VERSION", unsup.getMessage());
             return;
         } catch (DuplicateJsonKeyException dup) {
             writeErrorJson(ex, 400, "DUPLICATE_JSON_KEY", dup.getMessage());
@@ -967,8 +1105,8 @@ public final class SignServer {
 
     private static void handleSignEnvelope(
             HttpServerExchange ex,
-            UnidbgWorkerPool<MetaSecWorker> metaSecPool,
-            UnidbgWorkerPool<EncryptorEngine> encPool
+            Map<String, UnidbgWorkerPool<MetaSecWorker>> metaSecPools,
+            Map<String, UnidbgWorkerPool<EncryptorEngine>> encPools
     ) throws IOException {
         if (!"POST".equalsIgnoreCase(ex.getRequestMethod().toString())) {
             writeJson(ex, 405, Map.of("ok", false, "success", false, "error", "POST required"));
@@ -979,9 +1117,13 @@ public final class SignServer {
         final boolean encryptBody;
         final boolean gzipBody;
         final byte[] rawBody;
+        final UnidbgWorkerPool<MetaSecWorker> metaSecPool;
+        final UnidbgWorkerPool<EncryptorEngine> encPool;
         try {
             req = parseJsonBody(ex);
             parsed = parseSignRequest(req, firstContractVersionHeader(ex));
+            metaSecPool = metaSecPoolFor(metaSecPools, parsed.reqProfile.appVersion);
+            encPool = encryptorPoolFor(encPools, parsed.reqProfile.appVersion);
             encryptBody = req.has("encrypt_body") && req.get("encrypt_body").asBoolean(false);
             gzipBody = !req.has("gzip") || req.get("gzip").asBoolean(true);
             String dataB64 = textOrNull(req, "data_b64");
@@ -1106,7 +1248,7 @@ public final class SignServer {
                 return;
             }
             boolean includeRiReport = req.has("include_ri_report") && req.get("include_ri_report").asBoolean(false);
-            DeviceProfileConfig reqProfile = defaultProfile.copy();
+            DeviceProfileConfig reqProfile = profileForVersion(defaultProfile, resolvedApkVer);
             if (req.has("device_profile") && req.get("device_profile").isObject()) {
                 reqProfile.applyOverrides(req.get("device_profile"));
             }
@@ -1167,8 +1309,17 @@ public final class SignServer {
         }
     }
 
-    private static String resolveTokenViaPool(UnidbgWorkerPool<MetaSecWorker> pool, DeviceProfileConfig cfg) {
-        if (pool == null || cfg == null) {
+    private static String resolveTokenViaPool(
+            Map<String, UnidbgWorkerPool<MetaSecWorker>> pools,
+            DeviceProfileConfig cfg
+    ) {
+        if (pools == null || pools.isEmpty() || cfg == null) {
+            return "";
+        }
+        UnidbgWorkerPool<MetaSecWorker> pool;
+        try {
+            pool = metaSecPoolFor(pools, cfg.appVersion);
+        } catch (ApkVersionSignatureSpec.UnsupportedApkVersionException unsup) {
             return "";
         }
         MetaSecWorker engine = null;

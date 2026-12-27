@@ -49,12 +49,28 @@ public final class SubprocessMetaSecWorker implements MetaSecWorker {
 
     public SubprocessMetaSecWorker(Supplier<DeviceProfileConfig> defaultProfileSupplier, String requestedBackend)
             throws Exception {
+        this(defaultProfileSupplier, requestedBackend, null);
+    }
+
+    public SubprocessMetaSecWorker(
+            Supplier<DeviceProfileConfig> defaultProfileSupplier,
+            String requestedBackend,
+            String targetApkVersion
+    ) throws Exception {
         this.defaultProfileSupplier = defaultProfileSupplier != null
                 ? defaultProfileSupplier
                 : DeviceProfileConfig::loadDefault;
         this.backend = requestedBackend == null ? "unicorn2" : requestedBackend.trim().toLowerCase(Locale.ROOT);
         DeviceProfileConfig initProf = this.defaultProfileSupplier.get();
         this.activeProfile = initProf != null ? initProf.copy() : DeviceProfileConfig.loadDefault();
+        String effVer = (targetApkVersion != null && !targetApkVersion.isBlank())
+                ? targetApkVersion.trim()
+                : this.activeProfile.appVersion;
+        ApkVersionSignatureSpec.Spec spec = ApkVersionSignatureSpec.forVersion(effVer);
+        this.activeProfile.appVersion = spec.appVersion();
+        this.activeProfile.versionCode = spec.versionCode();
+        this.activeProfile.manifestVersionCode = spec.manifestVersionCode();
+        this.activeProfile.sdkVersionStr = spec.sdkVersionStr();
         this.pendingProfile = this.activeProfile.copy();
         this.workDir = Files.createTempDirectory("metasec-sw-");
         String workTmp = this.workDir.toString();
@@ -92,6 +108,7 @@ public final class SubprocessMetaSecWorker implements MetaSecWorker {
                     new InputStreamReader(this.process.getInputStream(), StandardCharsets.UTF_8));
             Map<String, Object> initCmd = new LinkedHashMap<>();
             initCmd.put("op", "boot");
+            initCmd.put("apk_version", this.activeProfile.appVersion);
             initCmd.put("profile", this.activeProfile.toJsonObject());
             JsonNode bootResp = sendCommand(initCmd);
             applyStateFromNode(bootResp);
@@ -354,7 +371,9 @@ public final class SubprocessMetaSecWorker implements MetaSecWorker {
             if (bootNode.has("profile") && bootNode.get("profile").isObject()) {
                 holder[0] = DeviceProfileConfig.fromJson(bootNode.get("profile"));
             }
-            engine = new MetaSecEngine(() -> holder[0], reqBackend);
+            String bootApkVer = bootNode.has("apk_version") ? bootNode.path("apk_version").asText("") : "";
+            String targetVer = !bootApkVer.isBlank() ? bootApkVer : holder[0].appVersion;
+            engine = new MetaSecEngine(() -> holder[0], reqBackend, targetVer);
             emitState(engine, Map.of("ok", true));
 
             String line;
