@@ -75,7 +75,9 @@ class TestPocoDeviceUploadParity(unittest.TestCase):
         form = TikTokVideoUploadEngine.build_create_aweme_form_payload(spec_short)
         c2pa = json.loads(form["c2pa_info"])
         self.assertEqual(c2pa["total_audio"], 0)
-        self.assertEqual(json.loads(c2pa["c2pa_extra_data"]), {"aigc_percentage_type": 0})
+        c2pa_extra = json.loads(c2pa["c2pa_extra_data"])
+        self.assertEqual(c2pa_extra["aigc_percentage_type"], 0)
+        self.assertEqual(c2pa_extra["has_invisible_watermark"], 2)
         self.assertEqual(c2pa["total_vid"], 1)
         self.assertEqual(c2pa["total_src"], 1)
         self.assertGreater(c2pa["upload_dur"], 0.0)
@@ -125,7 +127,7 @@ class TestPocoDeviceUploadParity(unittest.TestCase):
             video_duration_ms=65000,
         )
         form_long = TikTokVideoUploadEngine.build_create_aweme_form_payload(spec_long)
-        self.assertEqual(form_long["tab_name"], "video_60")
+        self.assertEqual(form_long["tab_name"], "")
 
     def test_mobile_vod_headers_match_bdfileupload_and_isolate_web_space(self) -> None:
         from src.sdk import TikTokSDK

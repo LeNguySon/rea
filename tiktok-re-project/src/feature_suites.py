@@ -1057,9 +1057,9 @@ class TikTokTwoStepAndPasskeySuite:
             step=step if ok else f"{step}_failed",
             available_ways=ways if step == "available_ways" else (),
             enabled_ways=ways if step == "verification_list" else (),
-            totp_secret=str(inner.get("secret") or inner.get("key_uri_secret") or ""),
-            totp_uri=str(inner.get("key_uri") or inner.get("otpauth_uri") or ""),
-            fido2_options=inner.get("public_key_options") if isinstance(inner.get("public_key_options"), dict) else {},
+            totp_secret=str(inner.get("totp_secret") or inner.get("secret") or inner.get("key_uri_secret") or ""),
+            totp_uri=str(inner.get("totp_key_uri") or inner.get("key_uri") or inner.get("otpauth_uri") or ""),
+            fido2_options=inner.get("public_key_options") if isinstance(inner.get("public_key_options"), dict) else inner,
             error_code=err_code,
             error_message="" if ok else err_desc,
             raw_response=raw,
@@ -1082,14 +1082,19 @@ class TikTokTwoStepAndPasskeySuite:
         verify_way: str,
         verify_ticket: str,
         *,
-        mix_mode: int = 1,
+        is_default: int = 1,
         ts: int | None = None,
     ) -> dict[str, Any]:
         if not verify_ticket:
             raise ValueError("AgentShield: caller must supply a valid safe_verify verify_ticket")
+        eff_way = "totp_verify" if verify_way.strip().lower() == "totp" else verify_way
         return self.sdk.prepare_catalog_request(
             "passport_2fa_add",
-            payload={"verify_way": verify_way, "verify_ticket": verify_ticket, "mix_mode": str(mix_mode)},
+            payload={
+                "verify_ticket": verify_ticket,
+                "verify_way": eff_way,
+                "is_default": str(int(is_default)),
+            },
             ts=ts,
         )
 
@@ -1123,20 +1128,25 @@ class TikTokTwoStepAndPasskeySuite:
             raise ValueError("AgentShield: caller must supply verify_ticket for TOTP registration")
         return self.sdk.prepare_catalog_request(
             "passport_totp_register_v2",
-            payload={"verify_ticket": verify_ticket, "aid": str(self.sdk.client.aid)},
+            payload={
+                "aid": str(self.sdk.client.aid),
+                "device_id": str(self.sdk.device_id or "0"),
+                "verify_ticket": verify_ticket,
+            },
             ts=ts,
         )
 
     def prepare_totp_bind_verify(
         self,
         totp_code: str,
-        verify_ticket: str,
+        verify_ticket: str = "",
         *,
         ts: int | None = None,
     ) -> dict[str, Any]:
+        del verify_ticket
         return self.sdk.prepare_catalog_request(
             "passport_totp_bind_verify",
-            payload={"code": xor5_hex_encode(totp_code), "verify_ticket": verify_ticket, "mix_mode": "1"},
+            payload={"aid": str(self.sdk.client.aid), "code": str(totp_code).strip()},
             ts=ts,
         )
 
@@ -1168,7 +1178,7 @@ class TikTokTwoStepAndPasskeySuite:
     def prepare_fido2_begin_registration(self, *, ts: int | None = None) -> dict[str, Any]:
         return self.sdk.prepare_catalog_request(
             "passport_fido2_begin_registration",
-            payload={"aid": self.sdk.client.aid, "authenticator_attachment": "platform"},
+            payload={"entrance": "account_settings"},
             ts=ts,
         )
 
@@ -2801,6 +2811,28 @@ class HotmailOtpAutoFetcher:
                     return action(imap_reader)
             raise
 
+    def preflight_seen_message_ids(
+        self,
+        cred: ParsedLoginCredential,
+        *,
+        top: int = 10,
+        folder: str = "both",
+        proxy_url: str | None = None,
+    ) -> tuple[set[str], str]:
+        if not cred.has_hotmail_oauth_credentials and self._reader_factory is None:
+            return set(), "Missing Hotmail OAuth2 fields"
+        try:
+            msgs = self._run_with_imap_fallback(
+                cred,
+                proxy_url=proxy_url,
+                action=lambda r: r.get_latest_messages(top=top, folder=folder),
+            )
+            return {str(m.message_id) for m in (msgs or []) if getattr(m, "message_id", None)}, ""
+        except Exception as exc:
+            from .remote_mobile_signer import redact_lease_tokens
+
+            return set(), f"{type(exc).__name__}: {redact_lease_tokens(str(exc))}"
+
     def snapshot_seen_message_ids(
         self,
         cred: ParsedLoginCredential,
@@ -2810,17 +2842,8 @@ class HotmailOtpAutoFetcher:
         proxy_url: str | None = None,
     ) -> set[str]:
         """Record existing `message_id`s in Inbox & Junk prior to triggering a new TikTok OTP email."""
-        if not cred.has_hotmail_oauth_credentials and self._reader_factory is None:
-            return set()
-        try:
-            msgs = self._run_with_imap_fallback(
-                cred,
-                proxy_url=proxy_url,
-                action=lambda r: r.get_latest_messages(top=top, folder=folder),
-            )
-            return {str(m.message_id) for m in (msgs or []) if getattr(m, "message_id", None)}
-        except Exception:
-            return set()
+        ids, _ = self.preflight_seen_message_ids(cred, top=top, folder=folder, proxy_url=proxy_url)
+        return ids
 
     def poll_tiktok_otp(
         self,
@@ -2932,7 +2955,7 @@ class HotmailOtpAutoFetcher:
             return HotmailOtpFetchResult(
                 success=False,
                 email=cred.hotmail_email or cred.username,
-                error_message=f"Hotmail OTP reader error: {redact_lease_tokens(str(exc))}",
+                error_message=f"Hotmail OTP reader error ({type(exc).__name__}): {redact_lease_tokens(str(exc))}",
             )
 
 
@@ -9438,8 +9461,11 @@ class TikTokVideoUploadOrchestrator:
         if space_name:
             merged.setdefault("X-TT-Vod-Space-Name", space_name)
         if is_tos_upload:
+            if file_type == "video":
+                merged.setdefault("X-TT-Vod-Business-TAG", "publish_video")
             merged.setdefault("Accept-Encoding", "identity")
             merged.setdefault("x-tt-pba-enable", "1")
+            merged.setdefault("x-tt-pba-encode", "4020")
             merged.setdefault("rpc-persist-pyxis-policy-v-tnc", "1")
             merged.setdefault("x-tt-trace-id", f"00-{uuid.uuid4().hex}-{uuid.uuid4().hex[:16]}-01")
         return merged
@@ -11113,16 +11139,28 @@ class TikTokVideoUploadOrchestrator:
 
             pub_json: dict[str, Any] = {}
             pub_status_http = 0
+            pub_resp_obj: ApiResponse | None = None
 
             try:
                 if not use_web_post:
+                    if (time.perf_counter() - upload_flow_t0) >= 60.0:
+                        tg_refresh = getattr(self.sdk, "ensure_ticket_guard_ready", None)
+                        if callable(tg_refresh):
+                            try:
+                                tg_refresh("create_aweme")
+                            except Exception as tg_exc:
+                                import logging as _logging
+
+                                _logging.getLogger(__name__).warning(
+                                    "Pre-Stage5 TicketGuard refresh warning: %s",
+                                    redact_lease_tokens(str(tg_exc)),
+                                )
                     create_form = self.sdk.video_uploader.build_create_aweme_form_payload(spec)
                     create_form["creation_id"] = creation_id
                     pub_resp = self.sdk.call_catalog("create_aweme", payload=create_form)
+                    pub_resp_obj = pub_resp
                     pub_status_http = pub_resp.status_code
                     pub_json = pub_resp.json_data if isinstance(pub_resp.json_data, dict) else {}
-                    # Only fall back to Studio Web if the Vid was minted in the web "tiktok" space;
-                    # a mobile "musical.ly" Vid (v24044...) can never be published on /tiktok/web/project/post/v1/.
                     if used_studio_auth and (pub_json.get("status_code") in (8, 2483, 2484) or not extract_published_aweme_id(pub_json)):
                         use_web_post = True
 
@@ -11140,6 +11178,7 @@ class TikTokVideoUploadOrchestrator:
                         params={"app_name": "tiktok_web", "channel": "tiktok_web", "device_platform": "web", "aid": "1988"},
                         payload=studio_body,
                     )
+                    pub_resp_obj = web_pub_resp
                     pub_status_http = web_pub_resp.status_code
                     if isinstance(web_pub_resp.json_data, dict):
                         pub_json = web_pub_resp.json_data
@@ -11246,6 +11285,35 @@ class TikTokVideoUploadOrchestrator:
 
             explicit_rejection = (root_code not in (0, "0", None)) or (400 <= pub_status_http < 500)
             err_code, is_cap, is_rl, is_exp = self._classify_error_flags(pub_status_http, pub_json, status_msg)
+            diag_map: dict[str, Any] = {}
+            diag_parts: list[str] = []
+            if pub_resp_obj is not None:
+                raw_b = getattr(pub_resp_obj, "body", b"") or b""
+                low_h = {str(k).lower(): str(v).strip() for k, v in (getattr(pub_resp_obj, "headers", None) or {}).items()}
+                diag_map["body_len"] = len(raw_b)
+                diag_parts.append(f"body_len={len(raw_b)}")
+                for hdr_k, label in (
+                    ("tt_orcas_res", "orcas"),
+                    ("x-tt-passport-ztis", "ztis"),
+                    ("tt-ticket-guard-result", "tg_res"),
+                    ("tt-idc-switch", "idc"),
+                    ("content-type", "ct"),
+                    ("content-encoding", "ce"),
+                    ("x-tt-logid", "logid"),
+                ):
+                    hv = low_h.get(hdr_k, "")
+                    if hv:
+                        safe_hv = redact_lease_tokens(hv.splitlines()[0][:64])
+                        diag_map[label] = safe_hv
+                        diag_parts.append(f"{label}={safe_hv}")
+                if raw_b and root_code is None:
+                    snip = redact_lease_tokens(raw_b[:120].decode("utf-8", errors="replace")).replace("\n", " ").strip()
+                    if snip:
+                        diag_map["body_head"] = snip
+            diag_suffix = f", {', '.join(diag_parts)}" if diag_parts else ""
+            raw_out = dict(pub_json)
+            if diag_map:
+                raw_out["_stage5_diag"] = diag_map
             return VideoUploadResult(
                 success=False,
                 video_id=final_vid,
@@ -11265,14 +11333,14 @@ class TikTokVideoUploadOrchestrator:
                 stages_completed=stages_completed,
                 error_message=(
                     f"Stage 5 publish {'rejected' if explicit_rejection else 'unconfirmed'} after VOD commit "
-                    f"(Vid={final_vid}, HTTP={pub_status_http}, status_code={root_code}, msg={status_msg})"
+                    f"(Vid={final_vid}, HTTP={pub_status_http}, status_code={root_code}, msg={status_msg}{diag_suffix})"
                 ),
                 error_code=err_code,
                 captcha_required=is_cap,
                 rate_limited=is_rl,
                 session_expired=is_exp,
                 duration_sec=_elapsed_sec(),
-                raw_publish_response=pub_json,
+                raw_publish_response=raw_out,
             )
         finally:
             if media_future is not None:

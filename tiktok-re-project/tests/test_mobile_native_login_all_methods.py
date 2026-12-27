@@ -70,7 +70,7 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
         self.assertEqual(TIKTOK_API_CATALOG["passport_app_region"].method, "POST")
         self.assertEqual(
             Endpoints.PASSPORT_FIDO2_FINISH_LOGIN,
-            "/passport/fido2/finish_discoverable_user_login",
+            "/passport/fido2/finish_discoverable_user_login/",
         )
         self.assertEqual(len(STORE_REGION_PASSPORT_PATHS), 27)
         self.assertNotIn("/passport/user/login", STORE_REGION_PASSPORT_PATHS)
@@ -213,7 +213,7 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
         self.assertIn("/passport/oidc/login/", sdk.native_auth.prepare_oidc_login("u1", "id_1", "ds_1", ts=1795654562)["url"])
         self.assertIn("/passport/fido2/begin_discoverable_user_login/", sdk.native_auth.prepare_fido2_begin_login(ts=1795654562)["url"])
         fin = sdk.native_auth.prepare_fido2_finish_login({"id": "cred_1"}, ts=1795654562)
-        self.assertTrue(urlparse(fin["url"]).path.endswith("/passport/fido2/finish_discoverable_user_login"))
+        self.assertTrue(urlparse(fin["url"]).path.endswith("/passport/fido2/finish_discoverable_user_login/"))
         self.assertIn("/passport/user/confirm_notification/", sdk.native_auth.prepare_confirm_notification("tkt_1", ts=1795654562)["url"])
 
     def test_totp_2fa_flow_retries_original_login_and_persists_mobile_native_session(self) -> None:

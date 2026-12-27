@@ -1079,23 +1079,23 @@ class ProxyBinding:
                 "SELECT * FROM proxy_pool WHERE proxy_url = ?", (norm,)
             ).fetchone()
             if row is not None:
-                if row["region"].upper() != target_region:
-                    raise ValueError(
-                        f"Proxy {redact_proxy_url(norm)} is registered for region {row['region']}, "
-                        f"cannot bind to {target_region} device {device_id}"
-                    )
                 existing_owner = row["bound_device_id"]
                 if existing_owner and existing_owner != device_id and not allow_shared:
                     raise ValueError(
                         f"1-Device-1-Proxy violation: proxy {redact_proxy_url(norm)} already bound to {existing_owner}"
                     )
+                if row["region"].upper() != target_region and existing_owner != device_id and not allow_shared:
+                    raise ValueError(
+                        f"Proxy {redact_proxy_url(norm)} is registered for region {row['region']}, "
+                        f"cannot bind to {target_region} device {device_id}"
+                    )
                 conn.execute(
                     """
                     UPDATE proxy_pool
-                    SET bound_device_id = ?, status = 'active', network_mode = ?, carrier = ?, mcc_mnc = ?
+                    SET region = ?, bound_device_id = ?, status = 'active', network_mode = ?, carrier = ?, mcc_mnc = ?
                     WHERE proxy_url = ?
                     """,
-                    (device_id, net_prof.network_mode, net_prof.carrier, net_prof.mcc_mnc, norm),
+                    (target_region, device_id, net_prof.network_mode, net_prof.carrier, net_prof.mcc_mnc, norm),
                 )
             else:
                 conn.execute(

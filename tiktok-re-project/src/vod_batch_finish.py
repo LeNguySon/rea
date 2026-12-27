@@ -216,6 +216,10 @@ def build_multi_media_data(
     app_ver = spec.app_version
     payload: dict[str, Any] = {
         "te_os": 1, "te_ve_version": "16.5.0.0", "te_system": f"Android {os_ver}", "te_user_device": dev_model,
+        "not_edit_is_reencode": 0, "te_composition_file_duration": duration_ms,
+        "te_composition_video_frame_rate": fps, "te_composition_video_resolution_width": width,
+        "te_composition_video_resolution_height": height, "te_audio_type": 1, "te_source_type": "tt",
+        "te_publish_type": 1, "upload_HD_button": 1, "upload_HD": False,
         "te_is_fast_import": 1, "te_import_resolution": f"{width}*{height}", "te_import_video_bit_rate": bitrate,
         "te_import_video_fps": fps, "te_import_file_encode_type": encode_type, "te_import_file_duration": duration_ms,
         "bit_depth": "8bit",

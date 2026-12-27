@@ -1303,6 +1303,7 @@ class TikTokSDK:
                     res.device_id,
                     self.proxy,
                     expected_region=self.profile.region,
+                    allow_shared=True,
                     network_mode=self.profile.access or None,
                     carrier_hint=self.profile.carrier or None,
                 )
@@ -2016,6 +2017,7 @@ class TikTokSDK:
         body_bytes = b""
         content_type: str | None = None
         content_encoding: str | None = None
+        bd_content_encoding: str | None = None
         if raw_body is not None:
             body_bytes = raw_body
             content_type = "application/octet-stream"
@@ -2039,15 +2041,22 @@ class TikTokSDK:
             use_cloud
             and (encrypt or ticket_guard_spec is not None or bool(self._device_token))
         )
+        is_bd_gzip = isinstance(compress_type, str) and compress_type.strip().lower() == "bd_gzip"
 
         if use_cloud_envelope:
             encrypted = bool(encrypt and body_bytes and len(body_bytes) <= MAX_TTENCRYPT_BODY_BYTES)
             final_body = body_bytes
             if not encrypted and compress_type is not None and final_body:
-                final_body, content_encoding = TTRequestCompressManager.compress_body(
-                    final_body,
-                    compress_type=compress_type,
-                )
+                if is_bd_gzip:
+                    final_body, bd_content_encoding = TTRequestCompressManager.compress_body(
+                        final_body,
+                        compress_type="gzip",
+                    )
+                else:
+                    final_body, content_encoding = TTRequestCompressManager.compress_body(
+                        final_body,
+                        compress_type=compress_type,
+                    )
         else:
             final_body, encrypted = maybe_encrypt_body(
                 body_bytes,
@@ -2060,10 +2069,16 @@ class TikTokSDK:
         if encrypted:
             content_type = "application/octet-stream;tt-data=a"
         elif not use_cloud_envelope and compress_type is not None and final_body:
-            final_body, content_encoding = TTRequestCompressManager.compress_body(
-                final_body,
-                compress_type=compress_type,
-            )
+            if is_bd_gzip:
+                final_body, bd_content_encoding = TTRequestCompressManager.compress_body(
+                    final_body,
+                    compress_type="gzip",
+                )
+            else:
+                final_body, content_encoding = TTRequestCompressManager.compress_body(
+                    final_body,
+                    compress_type=compress_type,
+                )
 
         query_items: list[tuple[str, str]] = []
         endpoint_items: list[tuple[str, str]] = []
@@ -2102,12 +2117,13 @@ class TikTokSDK:
         has_post_body_contract = method.upper() == "POST" and (
             raw_body is not None or json_body is not None or form is not None
         )
+        stub_source = body_bytes if bd_content_encoding else final_body
         stub = (
             ""
             if (use_cloud_envelope and encrypted)
             else (
-                compute_x_ss_stub(final_body)
-                if final_body
+                compute_x_ss_stub(stub_source)
+                if stub_source
                 else ("D41D8CD98F00B204E9800998ECF8427E" if has_post_body_contract else "")
             )
         )
@@ -2144,6 +2160,8 @@ class TikTokSDK:
             headers["content-type"] = content_type
         if content_encoding:
             headers["content-encoding"] = content_encoding
+        if bd_content_encoding:
+            headers["x-bd-content-encoding"] = bd_content_encoding
         if stub:
             headers["x-ss-stub"] = stub
         if cookie_hdr:
@@ -2844,7 +2862,10 @@ class TikTokSDK:
                     "Missing mobile x-tt-token required for TicketGuard v3 signature; re-import or refresh mobile session",
                     None,
                 )
-        elif not self._ts_sign and has_session_cookies and not getattr(self, "_ticket_guard_ts_refreshed", False):
+        elif has_session_cookies and (
+            endpoint_name == "create_aweme"
+            or (not self._ts_sign and not getattr(self, "_ticket_guard_ts_refreshed", False))
+        ):
             self._ticket_guard_ts_refreshed = True
             self.call_catalog("passport_token_beat_v2")
 
@@ -5053,8 +5074,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_login.add_argument(
         "--passkey-action",
         default="",
-        choices=("", "begin", "finish"),
-        help="Passkey sub-action when --method passkey (begin: fetch FIDO2 options, finish: submit assertion from --ticket-file)",
+        choices=("", "begin", "finish", "auto"),
+        help="Passkey sub-action when --method passkey (begin: fetch FIDO2 options, finish: submit assertion, auto: sign with saved Passkey)",
     )
     p_login.add_argument("--otp-code-file", default=None, help="DACL ephemeral file containing caller-supplied OTP or TOTP code")
     p_login.add_argument("--ticket-file", default=None, help="DACL ephemeral JSON file for ticket/token/oauth/oidc/passkey payloads")
@@ -5129,6 +5150,14 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_hotmail.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing the account proxy URL")
     p_hotmail.add_argument("--timeout", type=float, default=20.0, help="Seconds to wait for a fresh OTP email")
     p_hotmail.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
+
+    p_sec = sub.add_parser("account-security", help="Inspect or enable 2FA TOTP, FIDO2 Passkey, and linked social accounts")
+    p_sec.add_argument("--action", default="status", choices=("status", "enable-totp", "enable-passkey"), help="Security operation")
+    p_sec.add_argument("--credential-file", default=None, help="Path to DACL ephemeral JSON file containing account credentials")
+    p_sec.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
+    p_sec.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
+    p_sec.add_argument("--dry-run", action="store_true", help="Inspect offline plan without live network calls")
+    p_sec.add_argument("--require-proxy", action="store_true", help="Fail closed if no proxy URL was provided")
 
     register_legacy_cli_subparsers(sub)
     return parser
@@ -5765,6 +5794,62 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         res = sdk.reinstall_clear()
         print(json.dumps({"device_id": res.device_id, "install_id": res.install_id, "openudid": res.openudid, "cdid": sdk.profile.cdid}, indent=2))
         return 0
+    if args.cmd == "account-security":
+        from .security_2fa_passkey import run_account_security_action
+
+        raw_sec_proxy = resolve_secret_cli_arg(None, getattr(args, "proxy_file", None))
+        sec_proxy = _require_proxy_if_enforced(raw_sec_proxy, args) if not args.dry_run else raw_sec_proxy
+        sdk = TikTokSDK.from_store(
+            region=args.region,
+            db_path=args.db,
+            device_id=args.device_id,
+            auto_register=False,
+            proxy=sec_proxy,
+            seed=getattr(args, "seed", None),
+        )
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "success": True,
+                        "dry_run": True,
+                        "action": args.action,
+                        "enabled_ways": [],
+                        "available_ways": [],
+                        "has_passkey_on_server": False,
+                        "linked_socials": [],
+                        "error_message": "",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        cred_json_raw = resolve_secret_cli_arg(None, getattr(args, "credential_file", None)) or "{}"
+        try:
+            cred_dict = json.loads(cred_json_raw)
+        except Exception:
+            cred_dict = None
+        if not isinstance(cred_dict, dict):
+            bad_out = {
+                "success": False,
+                "action": args.action,
+                "enabled_ways": [],
+                "available_ways": [],
+                "has_passkey_on_server": False,
+                "linked_socials": [],
+                "error_message": "Tệp thông tin xác thực không đúng định dạng JSON",
+            }
+            print(json.dumps(bad_out, indent=2, ensure_ascii=False))
+            return 1
+        sec_out = run_account_security_action(
+            sdk,
+            action=args.action,
+            credentials=cred_dict,
+            proxy_url=sec_proxy,
+        )
+        _attach_rotated_mobile_session_fields(sec_out, sdk)
+        print(json.dumps(sec_out, indent=2, ensure_ascii=False))
+        return 0 if sec_out.get("success") else 1
     if args.cmd == "call":
         raw_call_proxy = resolve_secret_cli_arg(None, args.proxy_file)
         call_proxy = _require_proxy_if_enforced(raw_call_proxy, args) if not args.dry_run else raw_call_proxy
@@ -6154,6 +6239,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                         sdk.align_proxy_and_warn_geo(login_proxy)
                     effective_mode = login_method
                     meta_m: dict[str, Any] = {}
+                    updated_passkey_out: dict[str, Any] | None = None
                     if login_method == "cloud-token":
                         ct = str(ticket_payload.get("cloud_token") or sdk._cloud_token or "").strip()
                         if not ct:
@@ -6206,17 +6292,53 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                             str(ticket_payload.get("device_secret") or sdk._oidc_device_secret or ""),
                         )
                     elif login_method == "passkey":
+                        from .security_2fa_passkey import build_webauthn_login_assertion
+
                         pk_action = str(getattr(args, "passkey_action", "") or "").strip().lower()
                         assertion_raw = ticket_payload.get("assertion")
+                        saved_pk = ticket_payload.get("passkey_credential")
                         if not pk_action:
-                            pk_action = "finish" if assertion_raw is not None else "begin"
-                        if pk_action == "finish":
+                            if isinstance(saved_pk, dict) and saved_pk.get("private_key_hex"):
+                                pk_action = "auto"
+                            else:
+                                pk_action = "finish" if assertion_raw is not None else "begin"
+                        if pk_action == "auto":
+                            if not isinstance(saved_pk, dict) or not saved_pk.get("private_key_hex"):
+                                raise ValueError("Missing saved 'passkey_credential' in --ticket-file for auto passkey login")
+                            begin_resp = sdk.client.execute(sdk.native_auth.prepare_fido2_begin_login())
+                            begin_parsed = sdk.passport_suite._parse_auth_resp(begin_resp, "passkey_begin_login")
+                            if not begin_parsed.success:
+                                res_m = begin_parsed
+                                is_passkey_begin = False
+                                req_m = None
+                            else:
+                                raw_b = begin_parsed.raw_response if isinstance(begin_parsed.raw_response, dict) else {}
+                                inner_b = raw_b.get("data") if isinstance(raw_b.get("data"), dict) else {}
+                                wa_ticket = str(inner_b.get("webauthn_ticket") or "").strip()
+                                updated_pk, auto_assertion = build_webauthn_login_assertion(inner_b, saved_pk)
+                                updated_passkey_out = updated_pk
+                                req_m = sdk.native_auth.prepare_fido2_finish_login(
+                                    auto_assertion,
+                                    webauthn_ticket=wa_ticket,
+                                )
+                                is_passkey_begin = False
+                        elif pk_action == "finish":
                             if not isinstance(assertion_raw, dict) or not assertion_raw:
                                 raise ValueError("Missing non-empty 'assertion' object in --ticket-file for passkey finish")
-                            has_fido_field = any(k in assertion_raw for k in ("id", "rawId", "response", "credential_id", "assertion"))
+                            has_fido_field = any(
+                                k in assertion_raw
+                                for k in ("id", "rawId", "response", "credential_id", "assertion", "credential_assertion_data")
+                            )
                             if not has_fido_field:
                                 raise ValueError("Invalid passkey assertion payload: missing WebAuthn assertion fields")
-                            req_m = sdk.native_auth.prepare_fido2_finish_login(assertion_raw)
+                            explicit_wa_tkt = str(ticket_payload.get("webauthn_ticket") or "").strip()
+                            if explicit_wa_tkt:
+                                req_m = sdk.native_auth.prepare_fido2_finish_login(
+                                    assertion_raw,
+                                    webauthn_ticket=explicit_wa_tkt,
+                                )
+                            else:
+                                req_m = sdk.native_auth.prepare_fido2_finish_login(assertion_raw)
                             is_passkey_begin = False
                         else:
                             req_m = sdk.native_auth.prepare_fido2_begin_login()
@@ -6227,7 +6349,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     if login_method != "passkey":
                         is_passkey_begin = False
                     passkey_options_out: dict[str, Any] | None = None
-                    if login_method not in ("cloud-token", "device-one-login"):
+                    if login_method not in ("cloud-token", "device-one-login") and req_m is not None:
                         resp_m = sdk.client.execute(req_m)
                         res_m = sdk.passport_suite._parse_auth_resp(resp_m, f"{login_method}_login")
                     is_non_terminal = is_passkey_begin
@@ -6271,6 +6393,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     }
                     if passkey_options_out is not None:
                         out_m["passkey_options"] = passkey_options_out
+                    if terminal_ok and updated_passkey_out is not None:
+                        out_m["updated_passkey_credential"] = updated_passkey_out
                     print(json.dumps(out_m, indent=2, ensure_ascii=False))
                     return 0 if res_m.success else 1
                 print(

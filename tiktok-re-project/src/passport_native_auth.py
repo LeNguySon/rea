@@ -1257,15 +1257,36 @@ class NativePassportAuthBuilder:
     def prepare_fido2_begin_login(self, *, host: str | None = None, ts: int | None = None) -> dict[str, Any]:
         return self.sdk.prepare_catalog_request(
             "passport_fido2_begin_login",
-            payload={"aid": self.sdk.client.aid},
+            payload={},
             host=host,
             ts=ts,
         )
 
-    def prepare_fido2_finish_login(self, assertion: dict[str, Any], *, host: str | None = None, ts: int | None = None) -> dict[str, Any]:
+    def prepare_fido2_finish_login(
+        self,
+        assertion: dict[str, Any],
+        *,
+        webauthn_ticket: str = "",
+        entrance: str = "account_settings",
+        host: str | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        if "credential_assertion_data" in assertion:
+            form_payload = dict(assertion)
+            form_payload.setdefault("entrance", entrance)
+            if webauthn_ticket:
+                form_payload["webauthn_ticket"] = webauthn_ticket
+        else:
+            clean_assertion = {k: v for k, v in assertion.items() if k != "webauthn_ticket"}
+            eff_ticket = str(webauthn_ticket or assertion.get("webauthn_ticket") or "").strip()
+            form_payload = {
+                "entrance": entrance,
+                "credential_assertion_data": json.dumps(clean_assertion, separators=(",", ":")),
+                "webauthn_ticket": eff_ticket,
+            }
         return self.sdk.prepare_catalog_request(
             "passport_fido2_finish_login",
-            payload=dict(assertion),
+            payload=form_payload,
             host=host,
             ts=ts,
         )

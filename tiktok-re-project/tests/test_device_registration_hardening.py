@@ -1058,6 +1058,36 @@ class TestDeviceRegistrationHardening(unittest.TestCase):
             self.assertFalse(payload["bootstrap_ok"])
             self.assertTrue(bool(payload.get("bootstrap_error")))
 
+    def test_proxy_manager_bind_updates_stale_proxy_pool_region_when_device_geo_backfilled(self) -> None:
+        from dataclasses import replace
+        from src.device_register import DeviceRegistrationResult
+
+        raw_proxy = "http://u1:p1@185.48.55.15:6491"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeviceStore(Path(tmp) / "shard_00.sqlite")
+            prof_us = generate_realistic_device(region="US", seed="mx_backfill_01")
+            sdk = TikTokSDK(profile=prof_us, store=store, use_unidbg=False, fallback_python=True)
+            assert sdk.proxy_manager is not None
+            reg = DeviceRegistrationResult(
+                device_id="7723085490240931342",
+                install_id="7723085656352425741",
+                cdid=prof_us.cdid,
+                openudid=prof_us.openudid,
+            )
+            store.save(prof_us, reg, proxy=raw_proxy)
+            sdk.proxy_manager.bind("7723085490240931342", raw_proxy, expected_region="US", probe_live=False)
+
+            prof_mx = replace(prof_us, region="MX")
+            store.save(prof_mx, reg, proxy=raw_proxy)
+            rec = sdk.proxy_manager.bind(
+                "7723085490240931342",
+                raw_proxy,
+                expected_region="MX",
+                allow_shared=True,
+                probe_live=False,
+            )
+            self.assertEqual(rec.region, "MX")
+
 
 if __name__ == "__main__":
     unittest.main()

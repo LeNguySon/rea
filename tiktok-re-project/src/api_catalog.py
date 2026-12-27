@@ -385,6 +385,7 @@ class Endpoints:
     PASSPORT_APP_EMAIL_REGISTER_TICKET_REGISTER = "/passport/app/email/register/ticket_register/"
     PASSPORT_EMAIL_BIND = "/passport/email/bind/"
     PASSPORT_EMAIL_CHANGE = "/passport/email/change/"
+    PASSPORT_EMAIL_VERIFY = "/passport/email/verify/"
     PASSPORT_USER_CHECK_EMAIL_REGISTERED = "/passport/user/check_email_registered/"
     PASSPORT_PASSWORD_RESET_BY_EMAIL_TICKET = "/passport/password/reset_by_email_ticket/"
     PASSPORT_PASSWORD_RESET_BY_TICKET = "/passport/password/reset_by_ticket/"
@@ -414,6 +415,7 @@ class Endpoints:
     PASSPORT_AUTH_ONE_LOGIN = "/passport/auth/one_login/"
     PASSPORT_OIDC_PREPARE = "/passport/oidc/prepare/"
     PASSPORT_OIDC_LOGIN = "/passport/oidc/login/"
+    PASSPORT_ACCOUNT_VERIFY = "/passport/account/verify/"
     PASSPORT_SHARK_SAFE_VERIFY = "/passport/shark/safe_verify/"
     PASSPORT_SHARK_SAFE_VERIFY_V2 = "/passport/shark/safe_verify/v2/"
     PASSPORT_SHARK_SAFE_VERIFY_MANAGE = "/passport/shark/safe_verify/verification_manage/"
@@ -436,7 +438,7 @@ class Endpoints:
     PASSPORT_FIDO2_BEGIN_REGISTRATION = "/passport/fido2/begin_user_registration/"
     PASSPORT_FIDO2_FINISH_REGISTRATION = "/passport/fido2/finish_user_registration/"
     PASSPORT_FIDO2_BEGIN_LOGIN = "/passport/fido2/begin_discoverable_user_login/"
-    PASSPORT_FIDO2_FINISH_LOGIN = "/passport/fido2/finish_discoverable_user_login"
+    PASSPORT_FIDO2_FINISH_LOGIN = "/passport/fido2/finish_discoverable_user_login/"
     PASSPORT_WEB_VERIFY_STATUS = "/passport/web/verify/status/"
     PASSPORT_WEB_ACCOUNT_INFO = "/passport/web/account/info/"
 
@@ -754,12 +756,14 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("passport_auth_one_login", "passport", "POST", Endpoints.PASSPORT_AUTH_ONE_LOGIN, "passport", _FORM_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="One-tap device token login"),
         ApiEndpointSpec("passport_oidc_prepare", "passport", "POST", Endpoints.PASSPORT_OIDC_PREPARE, "passport", _FORM_CT, False, False, True, 2, dex_sources=("classes15.dex",), description="Prepare Google One Tap / OIDC login session"),
         ApiEndpointSpec("passport_oidc_login", "passport", "POST", Endpoints.PASSPORT_OIDC_LOGIN, "passport", _FORM_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="Complete Google One Tap / OIDC login"),
+        ApiEndpointSpec("passport_account_verify", "passport", "POST", Endpoints.PASSPORT_ACCOUNT_VERIFY, "passport_va", _FORM_CT, False, True, False, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Verify account password to upgrade 2SV management verify_ticket"),
+        ApiEndpointSpec("passport_email_verify", "passport", "POST", Endpoints.PASSPORT_EMAIL_VERIFY, "passport_va", _FORM_CT, False, True, True, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Verify bound email OTP to acquire data.ticket for 2SV management"),
         ApiEndpointSpec("passport_shark_safe_verify", "passport", "POST", Endpoints.PASSPORT_SHARK_SAFE_VERIFY, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes.dex", "classes15.dex"), description="Shark safe_verify security challenge gate (v1)"),
         ApiEndpointSpec("passport_shark_safe_verify_v2", "passport", "POST", Endpoints.PASSPORT_SHARK_SAFE_VERIFY_V2, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes.dex", "classes15.dex"), description="Shark safe_verify security challenge gate (v2)"),
-        ApiEndpointSpec("passport_shark_safe_verify_manage", "passport", "POST", Endpoints.PASSPORT_SHARK_SAFE_VERIFY_MANAGE, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Shark safe_verify gate for 2FA management"),
+        ApiEndpointSpec("passport_shark_safe_verify_manage", "passport", "GET", Endpoints.PASSPORT_SHARK_SAFE_VERIFY_MANAGE, "passport_va", None, False, True, True, 3, default_params={"scene": "two_step_manage"}, dex_sources=("classes15.dex",), description="Shark safe_verify gate for 2FA management"),
         ApiEndpointSpec("passport_2fa_available_ways", "passport", "GET", Endpoints.PASSPORT_2FA_AVAILABLE_WAYS, "passport_va", None, False, True, True, 3, dex_sources=("classes15.dex",), description="List available 2FA verification methods"),
         ApiEndpointSpec("passport_2fa_get_list", "passport", "GET", Endpoints.PASSPORT_2FA_GET_LIST, "passport_va", None, False, True, True, 3, default_params={"support_webview": "1"}, dex_sources=("classes15.dex",), description="List enabled 2FA verification methods"),
-        ApiEndpointSpec("passport_2fa_add", "passport", "POST", Endpoints.PASSPORT_2FA_ADD, "passport_va", _FORM_CT, False, True, True, 3, default_payload={"mix_mode": "1"}, dex_sources=("classes15.dex",), description="Enable a 2FA method using a safe_verify ticket"),
+        ApiEndpointSpec("passport_2fa_add", "passport", "POST", Endpoints.PASSPORT_2FA_ADD, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Enable a 2FA method using a safe_verify ticket"),
         ApiEndpointSpec("passport_2fa_remove", "passport", "POST", Endpoints.PASSPORT_2FA_REMOVE, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Disable a specific 2FA method"),
         ApiEndpointSpec("passport_2fa_remove_all", "passport", "POST", Endpoints.PASSPORT_2FA_REMOVE_ALL, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Disable all 2FA methods"),
         ApiEndpointSpec("passport_2fa_add_auth_device", "passport", "POST", Endpoints.PASSPORT_2FA_ADD_AUTH_DEVICE, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Add current device to 2FA trusted devices list"),
@@ -768,15 +772,15 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("passport_safe_login_device_list", "passport", "GET", Endpoints.PASSPORT_SAFE_LOGIN_DEVICE_LIST, "passport_va", None, False, True, True, 2, dex_sources=("classes15.dex",), description="List active logged-in devices on account"),
         ApiEndpointSpec("passport_safe_recommend_device_list", "passport", "GET", Endpoints.PASSPORT_SAFE_RECOMMEND_DEVICE_LIST, "passport_va", None, False, True, True, 2, dex_sources=("classes15.dex",), description="List recommended devices for 2FA verification"),
         ApiEndpointSpec("passport_totp_register_v2", "passport", "POST", Endpoints.PASSPORT_TOTP_REGISTER_V2, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Register authenticator app TOTP secret (v2)"),
-        ApiEndpointSpec("passport_totp_bind_verify", "passport", "POST", Endpoints.PASSPORT_TOTP_BIND_VERIFY, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Confirm TOTP binding with 6-digit code"),
-        ApiEndpointSpec("passport_totp_verify", "passport", "POST", Endpoints.PASSPORT_TOTP_VERIFY, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Verify TOTP 6-digit code"),
-        ApiEndpointSpec("passport_totp_verify_without_login", "passport", "POST", Endpoints.PASSPORT_TOTP_VERIFY_WITHOUT_LOGIN, "passport_va", _FORM_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="Verify TOTP code during logged-out 2FA challenge"),
-        ApiEndpointSpec("passport_totp_status", "passport", "GET", Endpoints.PASSPORT_TOTP_STATUS, "passport_va", None, False, True, True, 2, dex_sources=("classes15.dex",), description="Check TOTP authenticator status"),
-        ApiEndpointSpec("passport_totp_update", "passport", "POST", Endpoints.PASSPORT_TOTP_UPDATE, "passport_va", _FORM_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Rotate TOTP authenticator secret"),
-        ApiEndpointSpec("passport_fido2_begin_registration", "passport", "POST", Endpoints.PASSPORT_FIDO2_BEGIN_REGISTRATION, "passport_va", _JSON_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Begin WebAuthn/FIDO2 passkey registration"),
-        ApiEndpointSpec("passport_fido2_finish_registration", "passport", "POST", Endpoints.PASSPORT_FIDO2_FINISH_REGISTRATION, "passport_va", _JSON_CT, False, True, True, 3, dex_sources=("classes15.dex",), description="Finish WebAuthn/FIDO2 passkey registration"),
-        ApiEndpointSpec("passport_fido2_begin_login", "passport", "POST", Endpoints.PASSPORT_FIDO2_BEGIN_LOGIN, "passport_va", _JSON_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="Begin WebAuthn/FIDO2 passkey discoverable login"),
-        ApiEndpointSpec("passport_fido2_finish_login", "passport", "POST", Endpoints.PASSPORT_FIDO2_FINISH_LOGIN, "passport_va", _JSON_CT, False, False, True, 3, dex_sources=("classes15.dex",), description="Finish WebAuthn/FIDO2 passkey discoverable login"),
+        ApiEndpointSpec("passport_totp_bind_verify", "passport", "POST", Endpoints.PASSPORT_TOTP_BIND_VERIFY, "passport_va", _FORM_CT, False, True, False, 3, dex_sources=("classes15.dex",), description="Confirm TOTP binding with 6-digit code"),
+        ApiEndpointSpec("passport_totp_verify", "passport", "POST", Endpoints.PASSPORT_TOTP_VERIFY, "passport_va", _FORM_CT, False, True, False, 3, dex_sources=("classes15.dex",), description="Verify TOTP 6-digit code"),
+        ApiEndpointSpec("passport_totp_verify_without_login", "passport", "POST", Endpoints.PASSPORT_TOTP_VERIFY_WITHOUT_LOGIN, "passport_va", _FORM_CT, False, False, False, 3, dex_sources=("classes15.dex",), description="Verify TOTP code during logged-out 2FA challenge"),
+        ApiEndpointSpec("passport_totp_status", "passport", "GET", Endpoints.PASSPORT_TOTP_STATUS, "passport_va", None, False, True, False, 2, dex_sources=("classes15.dex",), description="Check TOTP authenticator status"),
+        ApiEndpointSpec("passport_totp_update", "passport", "POST", Endpoints.PASSPORT_TOTP_UPDATE, "passport_va", _FORM_CT, False, True, False, 3, dex_sources=("classes15.dex",), description="Rotate TOTP authenticator secret"),
+        ApiEndpointSpec("passport_fido2_begin_registration", "passport", "POST", Endpoints.PASSPORT_FIDO2_BEGIN_REGISTRATION, "passport_va", _FORM_CT, False, True, False, 3, dex_sources=("classes15.dex",), description="Begin WebAuthn/FIDO2 passkey registration"),
+        ApiEndpointSpec("passport_fido2_finish_registration", "passport", "POST", Endpoints.PASSPORT_FIDO2_FINISH_REGISTRATION, "passport_va", _FORM_CT, False, True, False, 3, dex_sources=("classes15.dex",), description="Finish WebAuthn/FIDO2 passkey registration"),
+        ApiEndpointSpec("passport_fido2_begin_login", "passport", "POST", Endpoints.PASSPORT_FIDO2_BEGIN_LOGIN, "passport_va", _FORM_CT, False, False, False, 3, dex_sources=("classes15.dex",), description="Begin WebAuthn/FIDO2 passkey discoverable login"),
+        ApiEndpointSpec("passport_fido2_finish_login", "passport", "POST", Endpoints.PASSPORT_FIDO2_FINISH_LOGIN, "passport_va", _FORM_CT, False, False, False, 3, dex_sources=("classes15.dex",), description="Finish WebAuthn/FIDO2 passkey discoverable login"),
         ApiEndpointSpec("passport_web_verify_status", "passport", "GET", Endpoints.PASSPORT_WEB_VERIFY_STATUS, "web", None, False, False, False, 1, description="Poll BDTuring verification challenge completion status"),
         ApiEndpointSpec("passport_web_account_info", "passport", "GET", Endpoints.PASSPORT_WEB_ACCOUNT_INFO, "web", None, False, True, False, 1, description="Web fallback for account info verification"),
 
@@ -1332,6 +1336,11 @@ TOKEN_GUARD_CONFIG_PATHS: Final[frozenset[str]] = frozenset({
     "/passport/cancel/confirm",
     "/passport/shark/safe_verify",
     "/passport/shark/safe_verify/v2",
+    "/passport/shark/safe_verify/verification_manage",
+    "/passport/totp/register/v2",
+    "/passport/token/beat/v2",
+    "/passport/cloud_token/enable",
+    "/passport/email/bind_without_verify",
     "/passport/user/logout",
     "/passport/account/switch/v2",
     "/passport/reserved/aweme/check",
@@ -2055,6 +2064,8 @@ class ExtendedPublishVideoSpec:
     post_mode: str = "0"
     upload_dur_sec: float = 0.0
     selected_asr_lang: str = "en"
+    audio_bitrate: int = 0
+    is_hdr: bool = False
 
 
 class TikTokVideoUploadEngine:
@@ -2871,7 +2882,15 @@ class TikTokVideoUploadEngine:
         c2pa_default = json.dumps(
             {
                 "aigc_src": "",
-                "c2pa_extra_data": json.dumps({"aigc_percentage_type": int(spec.aigc_label_type)}, separators=(",", ":")),
+                "c2pa_extra_data": json.dumps(
+                    {
+                        "aigc_percentage_type": int(spec.aigc_label_type),
+                        "has_invisible_watermark": 2,
+                        "generate_server_task_id": [],
+                    },
+                    separators=(",", ":"),
+                ),
+                "dedup_err": "49, 0",
                 "dedup_src": "",
                 "is_capcut": False,
                 "is_tiktok": False,
@@ -2886,6 +2905,28 @@ class TikTokVideoUploadEngine:
         )
         c2pa_val = spec.c2pa_manifest if (spec.c2pa_manifest and spec.c2pa_manifest != "{}") else c2pa_default
         bitrate_kbps = max(1, int(spec.video_bitrate) // 1000) if int(spec.video_bitrate) > 10000 else max(1, int(spec.video_bitrate))
+        dur_6f = f"{dur_ms / 1000.0:.6f}"
+        total_bps = max(1, int(spec.video_bitrate))
+        aud_bps = int(spec.audio_bitrate) if int(spec.audio_bitrate) > 0 else min(128000, max(32000, total_bps // 6))
+        vid_bps = max(1, total_bps - aud_bps) if total_bps > aud_bps else total_bps
+        codec_low = str(spec.video_codec or "").lower()
+        is_h264 = "0" if ("hevc" in codec_low or "265" in codec_low) else "1"
+        risk_info = json.dumps(
+            {
+                "is_h264_codec": is_h264,
+                "video_bitrate": str(vid_bps),
+                "audio_bitrate": str(aud_bps),
+                "max_frame_height": str(int(spec.video_height)),
+                "audio_edit_list_count": "1",
+                "audio_duration": dur_6f,
+                "video_duration": dur_6f,
+                "video_edit_list_count": "1",
+                "max_frame_width": str(int(spec.video_width)),
+                "is_aac_audio": "1",
+                "is_hdr": "1" if spec.is_hdr else "0",
+            },
+            separators=(",", ":"),
+        )
         clean_caption = TikTokVideoUploadEngine._sanitize_unicode_text(spec.caption)
         markup_text, text_extra_spans = TikTokVideoUploadEngine.build_caption_markup_and_text_extra(clean_caption)
         shoot_pub_ms = int(
@@ -2899,6 +2940,8 @@ class TikTokVideoUploadEngine:
             "mixed_type": "0",
             "video_cnt": "1",
             "pic_cnt": "0",
+            "origin_video_cnt": "1",
+            "origin_pic_cnt": "0",
             "is_multi_content": "0",
             "content_type": "video",
             "now_media_type": "post",
@@ -2977,6 +3020,7 @@ class TikTokVideoUploadEngine:
             "mature_theme_type": "0",
             "studio_content_filter_type": "0",
             "enable_auto_caption": "1",
+            "enable_visual_search_entry": "1",
             "selected_asr_lang": str(spec.selected_asr_lang or "en"),
             "beautify_used": "2",
             "beautify_info": "",
@@ -2986,7 +3030,12 @@ class TikTokVideoUploadEngine:
             "camera": "0",
             "camera_compat_level": "0",
             "use_camera_type": "0",
-            "tab_name": "video_60" if dur_ms >= 60000 else "video_15",
+            "tab_name": "" if dur_ms >= 60000 else "video_15",
+            "is_streaks_post": "false",
+            "streaks_meta": '{"streaks_level":-1}',
+            "is_with_text_template": "0",
+            "private_account_allow_reshare_story_type": "0",
+            "video_detection_risk_info": risk_info,
             "retry_type": "0",
             "has_text": "0",
             "text_fonts": "",
