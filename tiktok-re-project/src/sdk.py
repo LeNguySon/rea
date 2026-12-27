@@ -3793,18 +3793,88 @@ class TikTokSDK:
             "hidden_lynx_roma_campaigns": [asdict(c) for c in VERIFIED_HIDDEN_CAMPAIGNS],
         }
 
+    @staticmethod
+    def _detect_avatar_image_format(raw_bytes: bytes, fallback_name: str) -> tuple[str, str]:
+        import mimetypes
+
+        if raw_bytes.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg", ".jpg"
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png", ".png"
+        if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+            return "image/webp", ".webp"
+        if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif", ".gif"
+        mime = mimetypes.guess_type(fallback_name)[0] or "image/jpeg"
+        ext = Path(fallback_name).suffix.lower() or ".jpg"
+        return mime, ext
+
+    @classmethod
+    def _prepare_avatar_upload_bytes(cls, av_file: Path) -> tuple[bytes, str, str]:
+        import io
+
+        raw_bytes = av_file.read_bytes()
+        mime_type, ext = cls._detect_avatar_image_format(raw_bytes, av_file.name)
+        if mime_type == "image/jpeg":
+            return raw_bytes, mime_type, ".jpg"
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                rgb = img.convert("RGB")
+                if max(rgb.size) > 1080:
+                    rgb.thumbnail((1080, 1080))
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=92)
+                return out.getvalue(), "image/jpeg", ".jpg"
+        except (ImportError, OSError, ValueError):
+            return raw_bytes, mime_type, ext
+
+    def _resolve_numeric_user_id(self, *, explicit_user_id: str | None = None) -> str:
+        from urllib.parse import unquote
+        from .cookie_bridge import decode_ucp_v1_token
+
+        def _is_numeric_uid(val: str) -> bool:
+            return len(val) >= 6 and val.isascii() and val.isdigit()
+
+        raw_explicit = str(explicit_user_id or "").strip()
+        if _is_numeric_uid(raw_explicit):
+            return raw_explicit
+        with self._cookie_lock:
+            cookies = {**(self.client.export_cookies() or {}), **self.cookie_jar.export_dict()}
+        multi_sids = unquote(str(cookies.get("multi_sids") or "").strip())
+        if multi_sids:
+            for item in multi_sids.split(","):
+                cand = item.split(":", 1)[0].strip()
+                if _is_numeric_uid(cand):
+                    return cand
+        for token in (
+            str(getattr(self, "_x_tt_token", "") or "").strip(),
+            str(cookies.get("sid_ucp_v1") or "").strip(),
+            str(cookies.get("ssid_ucp_v1") or "").strip(),
+        ):
+            if not token:
+                continue
+            uid = str(decode_ucp_v1_token(token).get("user_id") or "").strip()
+            if _is_numeric_uid(uid):
+                return uid
+        return ""
+
     def update_user_profile(
         self,
         *,
         nickname: str | None = None,
         signature: str | None = None,
         avatar_path: str | None = None,
+        user_id: str | None = None,
         dry_run: bool = False,
+        commit_delay_sec: float | None = None,
     ) -> dict[str, Any]:
         """Update mobile TikTok profile fields (avatar, nickname, bio) via native Android API."""
-        import mimetypes
+        import random
         import uuid as _uuid
 
+        rate_limit_codes = frozenset({100004, 2154, 102006, 3002265, 3002284})
         clean_nick = nickname.strip() if isinstance(nickname, str) and nickname.strip() else None
         clean_bio = signature if isinstance(signature, str) else None
         clean_avatar = avatar_path.strip() if isinstance(avatar_path, str) and avatar_path.strip() else None
@@ -3835,8 +3905,12 @@ class TikTokSDK:
                 "unique_id": "",
             }
 
+        numeric_uid = self._resolve_numeric_user_id(explicit_user_id=user_id)
+
         if dry_run:
-            commit_payload: dict[str, str] = {"page_from": "1"}
+            commit_payload: dict[str, str] = {"page_from": "0", "confirmed": "0"}
+            if numeric_uid:
+                commit_payload["uid"] = numeric_uid
             if clean_nick is not None:
                 commit_payload["nickname"] = clean_nick
             if clean_bio is not None:
@@ -3844,6 +3918,8 @@ class TikTokSDK:
                 commit_payload["signature_extra"] = "[]"
             if clean_avatar is not None:
                 commit_payload["avatar_uri"] = "dry_run_avatar_uri"
+                commit_payload["avatar_source"] = "1"
+                commit_payload["school_type"] = "0"
             self.prepare_catalog_request("commit_user", payload=commit_payload)
             return {
                 "success": True,
@@ -3888,17 +3964,21 @@ class TikTokSDK:
         uploaded_avatar_url = ""
         if clean_avatar:
             av_file = Path(clean_avatar)
-            raw_bytes = av_file.read_bytes()
-            mime_type = mimetypes.guess_type(av_file.name)[0] or "image/jpeg"
+            raw_bytes, mime_type, file_ext = self._prepare_avatar_upload_bytes(av_file)
             boundary = f"----TikTokBoundary{_uuid.uuid4().hex}"
-            safe_filename = f"head_{int(time.time())}{av_file.suffix or '.jpg'}"
+            safe_filename = f"head_{int(time.time())}{file_ext}"
             body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="source"\r\n\r\n'
+                f"0\r\n"
                 f"--{boundary}\r\n"
                 f'Content-Disposition: form-data; name="file"; filename="{safe_filename}"\r\n'
                 f"Content-Type: {mime_type}\r\n\r\n"
             ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            img_params = {"uid": numeric_uid} if numeric_uid else None
             img_req = self.prepare_catalog_request(
                 "upload_image",
+                params=img_params,
                 raw_body=body,
                 extra_headers={"content-type": f"multipart/form-data; boundary={boundary}"},
             )
@@ -3918,7 +3998,7 @@ class TikTokSDK:
                     "status_code": sc,
                     "message": msg,
                     "captcha_required": bool(img_ch.is_challenge or sc in (100005, 1105, 10000)),
-                    "rate_limited": sc in (100004, 2154, 102006),
+                    "rate_limited": sc in rate_limit_codes,
                     "nickname": "",
                     "bio": "",
                     "avatar_url": "",
@@ -3940,11 +4020,13 @@ class TikTokSDK:
                     "avatar_url": "",
                     "unique_id": "",
                 }
+            delay_s = float(commit_delay_sec) if commit_delay_sec is not None else random.uniform(1.2, 2.2)
+            if delay_s > 0.0:
+                time.sleep(delay_s)
 
-        commit_payload: dict[str, str] = {"page_from": "1"}
-        uid_val = str((self.client.export_cookies() or {}).get("uid_tt") or "").strip()
-        if uid_val:
-            commit_payload["uid"] = uid_val
+        commit_payload: dict[str, str] = {"page_from": "0", "confirmed": "0"}
+        if numeric_uid:
+            commit_payload["uid"] = numeric_uid
         if clean_nick is not None:
             commit_payload["nickname"] = clean_nick
         if clean_bio is not None:
@@ -3952,6 +4034,8 @@ class TikTokSDK:
             commit_payload["signature_extra"] = "[]"
         if avatar_uri:
             commit_payload["avatar_uri"] = avatar_uri
+            commit_payload["avatar_source"] = "1"
+            commit_payload["school_type"] = "0"
 
         commit_resp = self.call_catalog("commit_user", payload=commit_payload)
         commit_ch = self.challenge_suite.inspect_response(commit_resp)
@@ -3978,7 +4062,7 @@ class TikTokSDK:
             "status_code": sc,
             "message": str(c_json.get("status_msg") or ("ok" if sc == 0 else "commit_user failed")),
             "captcha_required": bool(commit_ch.is_challenge or sc in (100005, 1105, 10000)),
-            "rate_limited": sc in (100004, 2154, 102006),
+            "rate_limited": sc in rate_limit_codes,
             "nickname": str(user_obj.get("nickname") or (clean_nick or "")),
             "bio": str(user_obj.get("signature") if "signature" in user_obj else (clean_bio or "")),
             "avatar_url": final_av,
@@ -5024,6 +5108,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--nickname", default=None, help="New display nickname")
     p_prof.add_argument("--bio", default=None, help="New profile signature/bio")
     p_prof.add_argument("--avatar", default=None, help="Path to local avatar image file")
+    p_prof.add_argument("--user-id", default=None, help="Numeric TikTok user_id (uid)")
     p_prof.add_argument("--proxy-file", default=None, help="Path to DACL ephemeral file containing proxy URL")
     p_prof.add_argument("--seed", default=None, help="Per-account opaque seed for a deterministic hardware identity")
     p_prof.add_argument("--live", action="store_true", help="Execute over live TikTok mobile API instead of dry-run")
@@ -6661,6 +6746,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 nickname=args.nickname,
                 signature=args.bio,
                 avatar_path=args.avatar,
+                user_id=getattr(args, "user_id", None),
                 dry_run=not args.live,
             )
             out_payload.setdefault("device_id", str(sdk.device_id or ""))

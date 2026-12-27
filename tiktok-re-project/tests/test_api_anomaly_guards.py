@@ -509,6 +509,144 @@ class TestApiAnomalyGuards(unittest.TestCase):
         finally:
             sys.modules.pop("src._test_signer_cloud_guard", None)
 
+    def test_update_user_profile_uses_numeric_uid_apk_avatar_fields_normalizes_webp_and_flags_3002284(self) -> None:
+        import io
+        import tempfile
+        from pathlib import Path
+        from urllib.parse import parse_qs, urlparse
+        from unittest.mock import patch
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK, _build_cli_parser
+
+        parser = _build_cli_parser()
+        parsed_cli = parser.parse_args(["update-profile", "--user-id", "7722624110915994646", "--nickname", "Demo"])
+        self.assertEqual(parsed_cli.user_id, "7722624110915994646")
+
+        with tempfile.TemporaryDirectory() as td:
+            sdk = TikTokSDK.from_store(region="mx", db_path=str(Path(td) / "devices.sqlite"), auto_register=False)
+            hashed_uid_tt = "53077a25b1b30000111122223333444455556666777788889999aaaabbbbcccc"
+            sdk.client.import_cookies({"sessionid": "real_mob_sess_mx", "uid_tt": hashed_uid_tt})
+            calls: list[dict] = []
+
+            def _fake_exec(req: dict) -> ApiResponse:
+                calls.append(req)
+                if "/aweme/v1/upload/image/" in req["url"]:
+                    return ApiResponse(
+                        status_code=200,
+                        url=req["url"],
+                        headers={},
+                        body=b"{}",
+                        json_data={"status_code": 0, "data": {"uri": "tos-avt-0068/abc", "url_list": ["https://cdn.test/a.jpg"]}},
+                    )
+                return ApiResponse(
+                    status_code=200,
+                    url=req["url"],
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "status_code": 3002284,
+                        "status_msg": "No te apresures, estás editando demasiado rápido.",
+                    },
+                )
+
+            fake_webp_jpg = Path(td) / "disguised_webp.jpg"
+            try:
+                from PIL import Image
+
+                buf = io.BytesIO()
+                Image.new("RGB", (16, 16), color=(120, 80, 200)).save(buf, format="WEBP")
+                fake_webp_jpg.write_bytes(buf.getvalue())
+                pil_available = True
+            except ImportError:
+                fake_webp_jpg.write_bytes(b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 24)
+                pil_available = False
+
+            slept: list[float] = []
+            with patch.object(sdk.client, "execute", side_effect=_fake_exec), patch(
+                "src.sdk.time.sleep", side_effect=lambda s: slept.append(float(s))
+            ):
+                res = sdk.update_user_profile(
+                    avatar_path=str(fake_webp_jpg),
+                    user_id="7722624110915994646",
+                    dry_run=False,
+                    commit_delay_sec=1.5,
+                )
+
+        self.assertFalse(res["success"])
+        self.assertEqual(res["status_code"], 3002284)
+        self.assertTrue(res["rate_limited"], res)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(slept, [1.5])
+
+        up_req, commit_req = calls[0], calls[1]
+        up_qs = parse_qs(urlparse(up_req["url"]).query)
+        self.assertEqual(up_qs.get("uid"), ["7722624110915994646"])
+        up_body = up_req["body"]
+        self.assertIn(b'name="source"\r\n\r\n0\r\n', up_body)
+        if pil_available:
+            self.assertIn(b"Content-Type: image/jpeg\r\n\r\n\xff\xd8\xff", up_body)
+        else:
+            self.assertIn(b"Content-Type: image/webp\r\n\r\nRIFF", up_body)
+            self.assertNotIn(b"Content-Type: image/jpeg\r\n\r\nRIFF", up_body)
+
+        commit_qs = parse_qs(commit_req["body"].decode("utf-8"))
+        self.assertEqual(commit_qs.get("uid"), ["7722624110915994646"])
+        self.assertNotEqual(commit_qs.get("uid"), [hashed_uid_tt])
+        self.assertEqual(commit_qs.get("avatar_uri"), ["tos-avt-0068/abc"])
+        self.assertEqual(commit_qs.get("avatar_source"), ["1"])
+        self.assertEqual(commit_qs.get("school_type"), ["0"])
+        self.assertEqual(commit_qs.get("confirmed"), ["0"])
+        self.assertEqual(commit_qs.get("page_from"), ["0"])
+
+    def test_update_user_profile_never_sends_hashed_uid_tt_when_numeric_uid_missing(self) -> None:
+        import sys
+        import tempfile
+        from pathlib import Path
+        from urllib.parse import parse_qs
+        from unittest.mock import patch
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        with tempfile.TemporaryDirectory() as td:
+            sdk = TikTokSDK.from_store(region="us", db_path=str(Path(td) / "devices.sqlite"), auto_register=False)
+            hashed_uid_tt = "ae4348a2c1b27affe077fe28b657c6dc0ea0390ce7228d2a97c5acd6e52ffcec"
+            sdk.client.import_cookies({"sessionid": "real_mob_sess_us", "uid_tt": hashed_uid_tt})
+            calls: list[dict] = []
+
+            def _fake_exec(req: dict) -> ApiResponse:
+                calls.append(req)
+                return ApiResponse(
+                    status_code=200,
+                    url=req["url"],
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "status_msg": "ok", "user": {"nickname": "Clean"}},
+                )
+
+            with patch.object(sdk.client, "execute", side_effect=_fake_exec):
+                res = sdk.update_user_profile(nickname="Clean", dry_run=False, commit_delay_sec=0.0)
+                self.assertTrue(res["success"])
+            body_qs = parse_qs(calls[0]["body"].decode("utf-8"))
+            self.assertNotIn("uid", body_qs)
+
+            calls.clear()
+            sdk.cookie_jar.set_cookie("multi_sids", "7718088497927832615%3Areal_mob_sess_us")
+            with patch.object(sdk.client, "execute", side_effect=_fake_exec):
+                res2 = sdk.update_user_profile(
+                    nickname="FromMulti", user_id="١٢٣٤٥٦٧٨", dry_run=False, commit_delay_sec=0.0
+                )
+                self.assertTrue(res2["success"])
+            body_qs2 = parse_qs(calls[0]["body"].decode("utf-8"))
+            self.assertEqual(body_qs2.get("uid"), ["7718088497927832615"])
+
+            webp_raw = Path(td) / "raw_webp.jpg"
+            webp_raw.write_bytes(b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 24)
+            with patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+                out_bytes, out_mime, out_ext = TikTokSDK._prepare_avatar_upload_bytes(webp_raw)
+            self.assertEqual(out_mime, "image/webp")
+            self.assertEqual(out_ext, ".webp")
+            self.assertTrue(out_bytes.startswith(b"RIFF"))
+
 
 if __name__ == "__main__":
     unittest.main()
