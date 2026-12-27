@@ -1,0 +1,33 @@
+"""Fail-closed APK version registry verification for REaTictok."""
+
+from __future__ import annotations
+
+import unittest
+
+from src.apk_spec import (
+    DEFAULT_APP_VERSION,
+    get_apk_version_spec,
+    get_verified_apk_version_spec,
+    supported_verified_apk_versions,
+)
+
+
+class ApkSpecFailClosedTests(unittest.TestCase):
+    def test_verified_36_5_4_and_rejects_unverified_or_unknown(self) -> None:
+        self.assertEqual(supported_verified_apk_versions(), ("36.5.4",))
+        spec = get_verified_apk_version_spec(DEFAULT_APP_VERSION)
+        self.assertTrue(spec.verified)
+        self.assertEqual(spec.sdk_version_str, "v05.02.09-ov-android")
+
+        unverified = get_apk_version_spec("40.1.4")
+        self.assertFalse(unverified.verified)
+        with self.assertRaises(ValueError):
+            get_verified_apk_version_spec("40.1.4")
+        with self.assertRaises(ValueError):
+            get_verified_apk_version_spec("47.1.1")
+        with self.assertRaises(ValueError):
+            get_apk_version_spec("99.9.9")
+
+
+if __name__ == "__main__":
+    unittest.main()

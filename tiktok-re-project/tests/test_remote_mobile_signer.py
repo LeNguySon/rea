@@ -358,24 +358,17 @@ class RemoteMobileSignerTests(unittest.TestCase):
             lease_path.write_text("TUPCL1.old.sig", encoding="utf-8")
             _MockCloudHandler.expired_once_old_lease = "TUPCL1.old.sig"
 
-            orig_read = REMOTE_MOBILE_SIGNER._read_lease_token
-            swapped = False
-
-            def fake_read(*, force_reload: bool = False) -> str:
-                nonlocal swapped
-                if force_reload and not swapped:
-                    swapped = True
-                    lease_path.write_text("TUPCL1.fresh.sig", encoding="utf-8")
-                return orig_read(force_reload=force_reload)
-
             env = {
                 "TIKTOK_CLOUD_SIGN_URL": self.base_url,
                 "TIKTOK_CLOUD_LEASE_FILE": str(lease_path),
                 "TIKTOK_REMOTE_SIGN_ONLY": "1",
             }
-            with patch.dict(os.environ, env, clear=False), patch.object(
-                REMOTE_MOBILE_SIGNER, "_read_lease_token", side_effect=fake_read
-            ):
+            with patch.dict(os.environ, env, clear=False):
+                # SEC-08: 401 fails closed immediately with 0 automatic retries.
+                with self.assertRaises(PermissionError):
+                    sign_request("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", device_id="123")
+                # Next explicit request reads fresh lease directly from file.
+                lease_path.write_text("TUPCL1.fresh.sig", encoding="utf-8")
                 hdrs = sign_request("https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233", device_id="123")
                 self.assertEqual(hdrs["x-argus"], "cloud-argus")
             self.assertEqual(
@@ -430,8 +423,12 @@ class RemoteMobileSignerTests(unittest.TestCase):
         from src.remote_mobile_signer import resolve_cloud_sign_mode
         from src.sdk import TikTokSDK
 
-        with patch.dict(os.environ, {"TIKTOK_CLOUD_FAST_MODE": "auto"}, clear=False):
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_FAST_MODE": "native"}, clear=False):
             self.assertEqual(resolve_cloud_sign_mode("/aweme/v1/feed/", category="feed"), "native")
+            self.assertEqual(resolve_cloud_sign_mode("/upload/v1/tos-useast5-v-0068/slice", category="tos_chunk"), "native")
+
+        with patch.dict(os.environ, {"TIKTOK_CLOUD_FAST_MODE": "auto"}, clear=False):
+            self.assertEqual(resolve_cloud_sign_mode("/aweme/v1/feed/", category="feed"), "fast")
             self.assertEqual(resolve_cloud_sign_mode("/upload/v1/tos-useast5-v-0068/slice", category="tos_chunk"), "fast")
             self.assertEqual(resolve_cloud_sign_mode("/passport/user/login/", category="auth"), "native")
             self.assertEqual(resolve_cloud_sign_mode("/aweme/v1/create/aweme/", category="post"), "native")
@@ -1147,7 +1144,8 @@ class RemoteMobileSignerTests(unittest.TestCase):
             clear=False,
         ):
             self.assertEqual(resolve_cloud_sign_mode("/upload/v1/tos-useast5-v-0068/slice"), "fast")
-            self.assertEqual(resolve_cloud_sign_mode("/aweme/v1/feed/", category="feed"), "native")
+            self.assertEqual(resolve_cloud_sign_mode("/aweme/v1/feed/", category="feed"), "fast")
+            self.assertEqual(resolve_cloud_sign_mode("/passport/user/login/", category="auth"), "native")
             sign_request(
                 "https://tos-useast5.tiktokv.us/upload/v1/tos-useast5-v-0068/slice?uploadid=1",
                 device_id="7001",

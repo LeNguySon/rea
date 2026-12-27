@@ -28,11 +28,17 @@ _catalog_path = _spec_root / "data" / "oem_device_catalog.json"
 if not _catalog_path.is_file():
     raise RuntimeError(f"Fail-closed build violation: missing OEM catalog at {_catalog_path}")
 hotmail_sdk_src = os.environ.get("HOTMAIL_OTP_SDK_PATH", r"D:\otpHotmail\src")
+signing_sdk_src = os.environ.get("TIKTOK_SIGNING_SDK_PATH", r"D:\SDKtiktok\src")
 cli_pathex = ['.']
 if os.path.isdir(hotmail_sdk_src):
     cli_pathex.append(hotmail_sdk_src)
 elif importlib.util.find_spec("hotmail_otp_sdk") is None:
     raise RuntimeError(f"hotmail_otp_sdk not found at {hotmail_sdk_src!r} or in site-packages")
+if importlib.util.find_spec("tiktok_signing_sdk") is None:
+    if os.path.isdir(signing_sdk_src):
+        cli_pathex.append(signing_sdk_src)
+    else:
+        raise RuntimeError(f"tiktok_signing_sdk not found at {signing_sdk_src!r} or in site-packages")
 
 a = Analysis(
     ['cli_entry_cloud.py'],
@@ -67,6 +73,9 @@ a = Analysis(
         'src.transport_pipeline',
         'src.cookie_bridge',
         'src.oem_catalog',
+        'src.security_2fa_passkey',
+        'cryptography.hazmat.primitives.asymmetric.ec',
+        'cryptography.hazmat.primitives.hashes',
         'hotmail_otp_sdk',
         'hotmail_otp_sdk.otp_extractor',
         'hotmail_otp_sdk.reader',
@@ -75,6 +84,25 @@ a = Analysis(
         'hotmail_otp_sdk.models',
         'hotmail_otp_sdk.parser',
         'hotmail_otp_sdk.exceptions',
+        'tiktok_signing_sdk',
+        'tiktok_signing_sdk.actions',
+        'tiktok_signing_sdk.c_abi_bridge',
+        'tiktok_signing_sdk.client',
+        'tiktok_signing_sdk.config',
+        'tiktok_signing_sdk.constants',
+        'tiktok_signing_sdk.device_vault',
+        'tiktok_signing_sdk.errors',
+        'tiktok_signing_sdk.models',
+        'tiktok_signing_sdk.redaction',
+        'tiktok_signing_sdk.registry',
+        'tiktok_signing_sdk.routing',
+        'tiktok_signing_sdk.validation',
+        'tiktok_signing_sdk.transport',
+        'tiktok_signing_sdk.transport.base',
+        'tiktok_signing_sdk.transport.cloud',
+        'tiktok_signing_sdk.transport.cloud_errors',
+        'tiktok_signing_sdk.transport.local_unidbg',
+        'tiktok_signing_sdk.transport.pool',
         'html',
         'html.parser',
         'html.entities',
@@ -87,7 +115,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['PyQt5', 'PyQt6', 'numpy', 'pandas', 'scipy', 'matplotlib', 'IPython', 'tkinter', 'PIL', 'torch', 'cv2', 'src._local_crypto_fallback', 'src.crypto_utils', 'Crypto', 'Crypto.Cipher'],
+    excludes=['PyQt5', 'PyQt6', 'numpy', 'pandas', 'scipy', 'matplotlib', 'IPython', 'tkinter', 'PIL', 'torch', 'cv2', 'src._local_crypto_fallback', 'src.crypto_utils', 'Crypto', 'Crypto.Cipher', 'tiktok_signing_internal', 'mitm_toolkit'],
     noarchive=False,
     optimize=0,
 )

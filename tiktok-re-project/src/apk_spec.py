@@ -49,6 +49,7 @@ class ApkVersionSignatureSpec:
     apk_sig_hash_md5: str
     apk_signature_hex: str
     default_ms_settings: str
+    verified: bool = False
     package_name: str = DEFAULT_PACKAGE_NAME
     app_id: int = DEFAULT_APP_ID
     channel: str = DEFAULT_CHANNEL
@@ -76,6 +77,7 @@ APK_VERSION_SPECS: Final[dict[str, ApkVersionSignatureSpec]] = {
         apk_sig_hash_md5=OFFICIAL_TIKTOK_SIG_HASH,
         apk_signature_hex=CERT_MUSICAL_LY_907B_HEX,
         default_ms_settings=DEFAULT_MS_SETTINGS_ANDROID,
+        verified=True,
     ),
     "40.1.4": ApkVersionSignatureSpec(
         app_version="40.1.4",
@@ -89,6 +91,7 @@ APK_VERSION_SPECS: Final[dict[str, ApkVersionSignatureSpec]] = {
         apk_sig_hash_md5=OFFICIAL_TIKTOK_SIG_HASH,
         apk_signature_hex=CERT_MUSICAL_LY_907B_HEX,
         default_ms_settings=DEFAULT_MS_SETTINGS_ANDROID,
+        verified=False,
     ),
     "47.1.1": ApkVersionSignatureSpec(
         app_version="47.1.1",
@@ -102,31 +105,32 @@ APK_VERSION_SPECS: Final[dict[str, ApkVersionSignatureSpec]] = {
         apk_sig_hash_md5=OFFICIAL_TIKTOK_SIG_HASH,
         apk_signature_hex=CERT_MUSICAL_LY_907B_HEX,
         default_ms_settings=DEFAULT_MS_SETTINGS_ANDROID,
+        verified=False,
     ),
 }
 
 
-def get_apk_version_spec(app_version: str | None = None) -> ApkVersionSignatureSpec:
+def supported_verified_apk_versions() -> tuple[str, ...]:
+    """Return APK versions whose MetaSec metadata has been verified (ADR-0002)."""
+    return tuple(ver for ver, spec in APK_VERSION_SPECS.items() if spec.verified)
+
+
+def get_apk_version_spec(
+    app_version: str | None = None,
+    *,
+    require_verified: bool = False,
+) -> ApkVersionSignatureSpec:
     ver = str(app_version or "").strip() or DEFAULT_APP_VERSION
-    if ver in APK_VERSION_SPECS:
-        return APK_VERSION_SPECS[ver]
-    parts = [p for p in ver.split(".") if p.isdigit()]
-    if len(parts) == 3:
-        maj, min_p, pat = (int(parts[0]), int(parts[1]), int(parts[2]))
-        if 1 <= maj <= 99 and 0 <= min_p <= 99 and 0 <= pat <= 99:
-            vcode = 2000000000 + maj * 1_000_000 + min_p * 10_000 + pat * 100
-            short_vc = f"{maj:02d}{min_p:02d}{pat:02d}"
-            return ApkVersionSignatureSpec(
-                app_version=ver,
-                version_code=vcode,
-                manifest_version_code=vcode,
-                short_version_code=short_vc,
-                sdk_version_str="v05.02.09-ov-android",
-                sdk_version_code=84019488,
-                ri_report_sdk_ver="v05.02.09-ov-android",
-                ri_report_sdk_ver_code="84019488",
-                apk_sig_hash_md5=OFFICIAL_TIKTOK_SIG_HASH,
-                apk_signature_hex=CERT_MUSICAL_LY_907B_HEX,
-                default_ms_settings=DEFAULT_MS_SETTINGS_ANDROID,
-            )
-    raise ValueError(f"Unsupported app_version: {ver!r}")
+    spec = APK_VERSION_SPECS.get(ver)
+    if spec is None:
+        raise ValueError(f"Unsupported app_version: {ver!r}")
+    if require_verified and not spec.verified:
+        raise ValueError(
+            f"Unverified app_version {ver!r} (PENDING_RE); verified={supported_verified_apk_versions()}"
+        )
+    return spec
+
+
+def get_verified_apk_version_spec(app_version: str | None = None) -> ApkVersionSignatureSpec:
+    """Resolve only RE-verified APK metadata (fail-closed, zero silent fallback)."""
+    return get_apk_version_spec(app_version, require_verified=True)

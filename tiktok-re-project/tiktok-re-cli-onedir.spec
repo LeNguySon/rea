@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import importlib.util
 import os
 from pathlib import Path
 
@@ -9,9 +10,12 @@ if not _catalog_path.is_file():
     raise RuntimeError(f"Fail-closed build violation: missing OEM catalog at {_catalog_path}")
 
 hotmail_sdk_src = os.environ.get("HOTMAIL_OTP_SDK_PATH", r"D:\otpHotmail\src")
+signing_sdk_src = os.environ.get("TIKTOK_SIGNING_SDK_PATH", r"D:\SDKtiktok\src")
 cli_pathex = ['.']
 if os.path.isdir(hotmail_sdk_src):
     cli_pathex.append(hotmail_sdk_src)
+if importlib.util.find_spec("tiktok_signing_sdk") is None and os.path.isdir(signing_sdk_src):
+    cli_pathex.append(signing_sdk_src)
 
 a = Analysis(
     ['cli_entry.py'],
@@ -25,6 +29,8 @@ a = Analysis(
         'cryptography',
         'src.sdk',
         'src.legacy_cli_compat',
+        'src.remote_mobile_signer',
+        'src.remote_mobile_signer_env',
         'src.signer',
         'src.ttencrypt',
         'src.device_register',
@@ -41,6 +47,21 @@ a = Analysis(
         'hotmail_otp_sdk.models',
         'hotmail_otp_sdk.parser',
         'hotmail_otp_sdk.exceptions',
+        'tiktok_signing_sdk',
+        'tiktok_signing_sdk.client',
+        'tiktok_signing_sdk.config',
+        'tiktok_signing_sdk.constants',
+        'tiktok_signing_sdk.errors',
+        'tiktok_signing_sdk.models',
+        'tiktok_signing_sdk.redaction',
+        'tiktok_signing_sdk.registry',
+        'tiktok_signing_sdk.routing',
+        'tiktok_signing_sdk.validation',
+        'tiktok_signing_sdk.transport',
+        'tiktok_signing_sdk.transport.cloud',
+        'tiktok_signing_sdk.transport.cloud_errors',
+        'tiktok_signing_sdk.transport.local_unidbg',
+        'tiktok_signing_sdk.transport.pool',
         'html',
         'html.parser',
         'html.entities',
