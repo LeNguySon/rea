@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from tiktok_signing_sdk.config import SigningConfig, resolve_lease_from_file
 from tiktok_signing_sdk.constants import CONTRACT_VERSION, DEFAULT_APP_VERSION, MAX_RESPONSE_BYTES
 from tiktok_signing_sdk.errors import AuthError, ConfigError, SigningError
+from tiktok_signing_sdk.session_tracker import SessionTelemetryTracker
 from tiktok_signing_sdk.transport.cloud import CloudTransportAdapter
 
 from .remote_mobile_signer_env import (
@@ -62,6 +63,7 @@ class RemoteMobileSignerClient:
         self._lease_cache = _CachedLease()
         self._public_key_cache: dict[str, str] = {}
         self._adapters: dict[tuple[Any, ...], CloudTransportAdapter] = {}
+        self._session_tracker = SessionTelemetryTracker()
         self._ssl_ctx = ssl.create_default_context()
         self._ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 
@@ -185,7 +187,7 @@ class RemoteMobileSignerClient:
         clean_hdrs = sanitize_sign_headers(kw.get("headers"))
         if clean_hdrs:
             payload["headers"] = clean_hdrs
-        return payload
+        return self._session_tracker.apply(payload)
 
     def sign_http(self, *, timeout: float = 15.0, **kwargs: Any) -> dict[str, str]:
         try:

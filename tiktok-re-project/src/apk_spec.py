@@ -61,6 +61,8 @@ class ApkVersionSignatureSpec:
     bd_did_sdk_version: str = "3.10.3-tiktok.1"
     okhttp_version: str = "4.2.195.8-tiktok"
     cronet_version: str = "e0982297_2024-08-29"
+    quic_version: str = "20534473 2024-08-28"
+    bdturing_sdk_version: str = "2.3.8.i18n"
     tt_ok_version: str = "3.12.13.4-tiktok"
 
 
@@ -125,6 +127,8 @@ APK_VERSION_SPECS: Final[dict[str, ApkVersionSignatureSpec]] = {
         release_build="f0b4bac_20261223",
         okhttp_version="4.2.243.68-tiktok",
         cronet_version="61c46069_2026-11-11",
+        quic_version="11b0c8c6 2026-10-27",
+        bdturing_sdk_version="2.4.4.i18n",
         verified=True,
     ),
 }

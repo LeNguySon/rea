@@ -1942,7 +1942,7 @@ class TikTokSDK:
             "x-tt-store-region": (self._store_country or self.profile.region).lower(),
             "x-tt-store-region-src": "uid" if is_logged_in else "did",
             "x-tt-trace-id": generate_tiktok_trace_id(device_id=self.device_id, aid=self.client.aid),
-            "x-vc-bdturing-sdk-version": "2.3.8.i18n",
+            "x-vc-bdturing-sdk-version": get_apk_version_spec(getattr(self.profile, "app_version", None)).bdturing_sdk_version,
             **format_cronet_network_headers(rtt_ms=self.sensor.rtt_ms, access=self.profile.access or "wifi"),
         }
         if self._bd_client_key and self._bd_kmsv:

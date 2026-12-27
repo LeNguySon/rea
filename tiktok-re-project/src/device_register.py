@@ -786,6 +786,14 @@ class TikTokDeviceRegistrar:
     @staticmethod
     def _format_ua(profile: DeviceProfile) -> str:
         spec = get_apk_version_spec(getattr(profile, "app_version", "") or None)
+        if spec.app_version == "48.4.2":
+            cronet_sp = spec.cronet_version.replace("_", " ")
+            return (
+                f"{spec.package_name}/{spec.version_code} "
+                f"(Linux; U; Android {profile.os_version}; {profile.language}; "
+                f"{profile.device_model}; Build/{profile.rom}; "
+                f"Cronet/TTNetVersion:{cronet_sp} QuicVersion:{spec.quic_version})"
+            )
         return (
             f"{spec.package_name}/{spec.version_code} "
             f"(Linux; U; Android {profile.os_version}; {profile.language}; "

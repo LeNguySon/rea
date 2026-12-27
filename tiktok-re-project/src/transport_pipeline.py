@@ -640,6 +640,7 @@ class SocialInteractionEngagementEnricher:
 
     def enrich(self, ctx: MutablePacketContext) -> None:
         from .api_catalog import TOKEN_GUARD_CONFIG_PATHS, resolve_channel_id
+        from .apk_spec import get_apk_version_spec
 
         norm = ctx.normalized_path
         is_post_form = ctx.method.upper() == "POST" and ctx.json_body is None and ctx.form_body is not None
@@ -659,7 +660,17 @@ class SocialInteractionEngagementEnricher:
             if not norm.lower().startswith("/passport/"):
                 ctx.headers.setdefault("passport-sdk-version", "6030790")
                 ctx.headers.setdefault("x-metasec-event-source", "native")
-            ctx.headers.setdefault("x-vc-bdturing-sdk-version", "2.3.8.i18n")
+            ver_name = (
+                ctx.query_params.get("version_name")
+                or (ctx.form_body.get("version_name") if ctx.form_body else None)
+                or os.environ.get("TIKTOK_APK_VERSION", "").strip()
+                or None
+            )
+            try:
+                bdt_ver = get_apk_version_spec(ver_name).bdturing_sdk_version
+            except ValueError:
+                bdt_ver = get_apk_version_spec(None).bdturing_sdk_version
+            ctx.headers.setdefault("x-vc-bdturing-sdk-version", bdt_ver)
 
         # 2. Video Like / Digg (`FeedActionApi.java:46`, `VideoDiggVM.Nc1` / `yc1`)
         if norm == "/aweme/v1/commit/item/digg":
