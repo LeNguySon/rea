@@ -1,0 +1,246 @@
+package com.ide.tiktok.metasec;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.ide.tiktok.metasec.jni.SensorPhysicsProfile;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Maps `unidbg.env.v5` nested JSON telemetry sections (`properties`, `apk`, `display`,
+ * `hardware`, `storage`, `battery`, `thermal_zones`, `input_devices`, `cpu_policies`,
+ * `sensors`, `sensor_samples`, `network`) into DeviceProfileConfig without altering
+ * existing flat `device_profile.json` contracts.
+ */
+final class EnvV5ProfileMapper {
+    private static final Pattern SIZE_PATTERN = Pattern.compile("(\\d{3,4})\\s*x\\s*(\\d{3,4})");
+    private static final Pattern INT_PATTERN = Pattern.compile("(\\d+)");
+
+    private EnvV5ProfileMapper() {}
+
+    static boolean applyCore(DeviceProfileConfig cfg, JsonNode obj) {
+        boolean touchedVer = false;
+        JsonNode props = obj.get("properties");
+        if (props != null && props.isObject()) {
+            applyProperties(cfg, props);
+        }
+        JsonNode apk = obj.get("apk");
+        if (apk != null && apk.isObject()) {
+            String pkg = txt(apk, "package");
+            if (!pkg.isEmpty() && !pkg.contains("..")) {
+                cfg.packageName = pkg;
+            }
+            String vName = txt(apk, "version_name");
+            if (!vName.isEmpty()) {
+                cfg.appVersion = vName;
+                touchedVer = true;
+            }
+            long vc = apk.path("version_code").asLong(0L);
+            if (vc > 0L) {
+                cfg.versionCode = vc;
+                cfg.manifestVersionCode = (int) vc;
+            }
+        }
+        if (obj.has("cpu_cores") && obj.get("cpu_cores").asInt(0) > 0) {
+            cfg.cpuCores = Math.max(4, Math.min(16, obj.get("cpu_cores").asInt(8)));
+        }
+        if (obj.has("mem_total_kb") && obj.get("mem_total_kb").asLong(0L) > 0L) {
+            cfg.ramTotalKb = obj.get("mem_total_kb").asLong();
+        }
+        String kRel = txt(obj, "kernel_release");
+        if (!kRel.isEmpty()) {
+            cfg.kernelVersion = kRel;
+        }
+        String tz = txt(obj, "timezone");
+        if (!tz.isEmpty()) {
+            cfg.tzName = tz;
+        }
+        String loc = txt(obj, "locale");
+        if (!loc.isEmpty()) {
+            String[] parts = loc.split("[-_]");
+            if (parts.length >= 1 && !parts[0].isEmpty()) {
+                cfg.language = parts[0].toLowerCase(Locale.ROOT);
+            }
+            if (parts.length >= 2 && parts[1].length() == 2) {
+                cfg.simCountryIso = parts[1].toLowerCase(Locale.ROOT);
+            }
+        }
+        applyDisplayAndHw(cfg, obj);
+        return touchedVer;
+    }
+
+    static void applyTelemetry(DeviceProfileConfig cfg, JsonNode obj) {
+        JsonNode storage = obj.get("storage");
+        if (storage != null && storage.isObject()) {
+            long bs = Math.max(512L, storage.path("data_block_size").asLong(4096L));
+            long tot = storage.path("data_total_blocks").asLong(0L);
+            long av = storage.path("data_avail_blocks").asLong(0L);
+            if (tot > 0L) {
+                cfg.storageTotalBytes = bs * tot;
+            }
+            if (av > 0L) {
+                cfg.storageAvailBytes = bs * av;
+            }
+        }
+        JsonNode bat = obj.get("battery");
+        if (bat != null && bat.isObject()) {
+            if (bat.has("capacity")) cfg.batteryCapacity = Math.max(0, Math.min(100, bat.path("capacity").asInt(85)));
+            if (bat.has("status") && !txt(bat, "status").isEmpty()) cfg.batteryStatus = txt(bat, "status");
+            if (bat.has("temp_tenths_c")) cfg.batteryTempTenthsC = bat.path("temp_tenths_c").asInt(300);
+            if (bat.has("voltage_mv")) cfg.batteryVoltageMv = bat.path("voltage_mv").asInt(4100);
+            if (bat.has("current_ua")) cfg.batteryCurrentUa = bat.path("current_ua").asInt(-240000);
+            if (bat.has("usb_online")) cfg.batteryUsbOnline = bat.path("usb_online").asInt(0);
+            if (bat.has("ac_online")) cfg.batteryAcOnline = bat.path("ac_online").asInt(0);
+        }
+        applyLists(cfg, obj);
+    }
+
+    private static void applyProperties(DeviceProfileConfig cfg, JsonNode props) {
+        if (!txt(props, "ro.product.model").isEmpty()) cfg.model = txt(props, "ro.product.model");
+        if (!txt(props, "ro.product.brand").isEmpty()) cfg.brand = txt(props, "ro.product.brand");
+        if (!txt(props, "ro.product.device").isEmpty()) {
+            cfg.device = txt(props, "ro.product.device");
+            cfg.product = cfg.device;
+        }
+        if (!txt(props, "ro.product.manufacturer").isEmpty()) cfg.manufacturer = txt(props, "ro.product.manufacturer");
+        if (!txt(props, "ro.product.board").isEmpty()) cfg.board = txt(props, "ro.product.board");
+        else if (!txt(props, "ro.board.platform").isEmpty()) cfg.board = txt(props, "ro.board.platform");
+        if (!txt(props, "ro.hardware").isEmpty()) cfg.hardware = txt(props, "ro.hardware");
+        if (!txt(props, "ro.build.fingerprint").isEmpty()) cfg.fingerprint = txt(props, "ro.build.fingerprint");
+        if (!txt(props, "ro.build.version.release").isEmpty()) cfg.osRelease = txt(props, "ro.build.version.release");
+        int sdk = props.path("ro.build.version.sdk").asInt(0);
+        if (sdk > 0) cfg.sdkInt = Math.max(23, sdk);
+        if (!txt(props, "ro.build.tags").isEmpty()) cfg.buildTags = txt(props, "ro.build.tags");
+        if (!txt(props, "ro.build.type").isEmpty()) cfg.buildType = txt(props, "ro.build.type");
+        long bDate = props.path("ro.build.date.utc").asLong(0L);
+        if (bDate > 0L) cfg.buildDateUtc = bDate;
+        if (!txt(props, "ro.build.version.security_patch").isEmpty()) cfg.securityPatch = txt(props, "ro.build.version.security_patch");
+        if (!txt(props, "ro.soc.model").isEmpty()) cfg.cpuHardware = "Qualcomm Technologies, Inc " + txt(props, "ro.soc.model");
+        if (!txt(props, "gsm.operator.numeric").isEmpty()) cfg.simOperator = txt(props, "gsm.operator.numeric").split(",")[0].trim();
+    }
+
+    private static void applyDisplayAndHw(DeviceProfileConfig cfg, JsonNode obj) {
+        JsonNode disp = obj.get("display");
+        if (disp != null && disp.isObject()) {
+            Matcher sm = SIZE_PATTERN.matcher(txt(disp, "size"));
+            if (sm.find()) {
+                cfg.widthPixels = Integer.parseInt(sm.group(1));
+                cfg.heightPixels = Integer.parseInt(sm.group(2));
+            }
+            Matcher dm = INT_PATTERN.matcher(txt(disp, "density"));
+            if (dm.find()) {
+                int dpi = Math.max(120, Math.min(800, Integer.parseInt(dm.group(1))));
+                cfg.densityDpi = dpi;
+                cfg.density = dpi / 160.0f;
+                cfg.xdpi = dpi;
+                cfg.ydpi = dpi;
+            }
+        }
+        JsonNode hw = obj.get("hardware");
+        if (hw != null && hw.isObject()) {
+            if (!txt(hw, "gpu_vendor").isEmpty()) cfg.glVendor = txt(hw, "gpu_vendor");
+            if (!txt(hw, "gpu_renderer").isEmpty()) cfg.glRenderer = txt(hw, "gpu_renderer");
+            if (!txt(hw, "gpu_version").isEmpty()) cfg.glVersion = txt(hw, "gpu_version");
+        }
+        JsonNode net = obj.get("network");
+        if (net != null && net.isObject()) {
+            if ("cellular".equalsIgnoreCase(txt(net, "active_transport"))) cfg.networkType = 13;
+            JsonNode wifi = net.get("wifi");
+            if (wifi != null && wifi.isObject() && wifi.has("rssi")) {
+                cfg.wifiRssi = wifi.path("rssi").asInt(-55);
+            }
+        }
+    }
+
+    private static void applyLists(DeviceProfileConfig cfg, JsonNode obj) {
+        JsonNode sensorsNode = obj.get("sensors");
+        if (sensorsNode != null && sensorsNode.isArray() && !sensorsNode.isEmpty()) {
+            List<SensorPhysicsProfile.SensorDescriptor> descs = new ArrayList<>();
+            List<String> names = new ArrayList<>();
+            for (JsonNode s : sensorsNode) {
+                if (descs.size() >= 36 || !s.isObject()) continue;
+                String nm = txt(s, "name");
+                if (nm.isEmpty()) continue;
+                int handle = s.path("handle").asInt(descs.size() + 1);
+                int type = s.path("type").asInt(1);
+                String vendor = txt(s, "vendor").isEmpty() ? "AOSP" : txt(s, "vendor");
+                descs.add(new SensorPhysicsProfile.SensorDescriptor(
+                        handle, type, nm, vendor,
+                        (float) s.path("max_range").asDouble(78.4532),
+                        (float) s.path("resolution").asDouble(0.002393),
+                        (float) s.path("power_ma").asDouble(0.25),
+                        s.path("min_delay_us").asInt(2500),
+                        s.path("fifo_max").asInt(10000)));
+                names.add(nm);
+            }
+            if (!descs.isEmpty()) {
+                cfg.sensors = descs;
+                cfg.sensorInventory = names;
+            }
+        }
+        JsonNode samplesNode = obj.get("sensor_samples");
+        if (samplesNode != null && samplesNode.isArray()) {
+            List<SensorPhysicsProfile.SensorSample> samples = new ArrayList<>();
+            for (JsonNode s : samplesNode) {
+                if (samples.size() >= 128 || !s.isObject()) continue;
+                JsonNode valsNode = s.get("values");
+                if (valsNode == null || !valsNode.isArray() || valsNode.isEmpty()) continue;
+                float[] vals = new float[Math.min(valsNode.size(), 16)];
+                for (int i = 0; i < vals.length; i++) {
+                    vals[i] = (float) valsNode.get(i).asDouble(0.0);
+                }
+                samples.add(new SensorPhysicsProfile.SensorSample(
+                        s.path("sensor_type").asInt(1),
+                        s.path("timestamp_ns").asLong(0L),
+                        s.path("accuracy").asInt(3),
+                        vals));
+            }
+            cfg.sensorSamples = samples;
+        }
+        JsonNode thermNode = obj.get("thermal_zones");
+        if (thermNode != null && thermNode.isArray()) {
+            List<Map<String, Object>> zones = new ArrayList<>();
+            for (JsonNode z : thermNode) {
+                if (zones.size() >= 12 || !z.isObject()) continue;
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("type", txt(z, "type"));
+                entry.put("temp_mc", z.path("temp_mc").asInt(32000));
+                zones.add(entry);
+            }
+            cfg.thermalZones = zones;
+        }
+        JsonNode inNode = obj.get("input_devices");
+        if (inNode != null && inNode.isArray()) {
+            List<String> devs = new ArrayList<>();
+            for (JsonNode d : inNode) {
+                String v = d.asText("").trim();
+                if (!v.isEmpty() && devs.size() < 16) devs.add(v);
+            }
+            cfg.inputDevices = devs;
+        }
+        JsonNode polNode = obj.get("cpu_policies");
+        if (polNode != null && polNode.isArray()) {
+            List<Map<String, Object>> pols = new ArrayList<>();
+            for (JsonNode p : polNode) {
+                if (pols.size() >= 8 || !p.isObject()) continue;
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("policy", txt(p, "policy"));
+                entry.put("cpus", txt(p, "cpus"));
+                entry.put("min_khz", p.path("min_khz").asInt(300000));
+                entry.put("max_khz", p.path("max_khz").asInt(2800000));
+                entry.put("cur_khz", p.path("cur_khz").asInt(1200000));
+                pols.add(entry);
+            }
+            cfg.cpuPolicies = pols;
+        }
+    }
+
+    private static String txt(JsonNode n, String key) {
+        JsonNode v = n.get(key);
+        return (v == null || v.isNull()) ? "" : v.asText("").trim();
+    }
+}

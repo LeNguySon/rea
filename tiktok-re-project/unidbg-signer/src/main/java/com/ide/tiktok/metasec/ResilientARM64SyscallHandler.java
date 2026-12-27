@@ -280,7 +280,7 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
         long bSize = 4096L;
         long totalBytes = roPart ? 6_442_450_944L : p.effectiveStorageTotalBytes();
         long blocks = totalBytes / bSize;
-        long availBlocks = roPart ? 0L : (blocks * (42L + (Math.abs(p.effectivePid()) % 27L))) / 100L;
+        long availBlocks = roPart ? 0L : (p.effectiveStorageAvailBytes() / bSize);
         ByteBuffer bb = ByteBuffer.allocate(120).order(ByteOrder.LITTLE_ENDIAN);
         bb.putLong(0, roPart ? 0xE0F5E1E2L : 0xF2F52010L);
         bb.putLong(8, bSize);

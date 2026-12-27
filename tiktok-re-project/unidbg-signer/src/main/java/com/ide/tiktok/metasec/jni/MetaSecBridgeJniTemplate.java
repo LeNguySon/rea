@@ -10,8 +10,6 @@ import com.github.unidbg.linux.android.dvm.array.IntArray;
 import com.github.unidbg.linux.android.dvm.wrapper.DvmBoolean;
 import com.github.unidbg.linux.android.dvm.wrapper.DvmLong;
 import com.ide.tiktok.metasec.DeviceProfileConfig;
-import java.util.Locale;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * TikTok libmetasec_ov.so-specific JNI Bridge Template:
@@ -23,7 +21,6 @@ public final class MetaSecBridgeJniTemplate implements JniMockTemplate {
     private static final String NAME = "MetaSecBridgeJniTemplate";
     private static final int CB_GET_VERSION = 0x1000011;
     private static final int CB_GET_APK_PATH = 0x1000001;
-    private static final AtomicLong SENSOR_SEQ = new AtomicLong(0L);
 
     @Override
     public String name() {
@@ -40,32 +37,12 @@ public final class MetaSecBridgeJniTemplate implements JniMockTemplate {
         return prof.effectiveLocaleTag();
     }
 
-    private static double sensorPhase(DeviceProfileConfig p) {
-        long seq = SENSOR_SEQ.incrementAndGet();
-        long nano = System.nanoTime();
-        long pid = p != null ? p.effectivePid() : 1024L;
-        return ((nano & 0xFFFFL) * 0.001) + (seq * 0.73) + (pid * 0.11);
-    }
-
     private static String effectiveAccelJson(DeviceProfileConfig p) {
-        int seed = Math.abs(p != null ? p.effectivePid() : 1024);
-        double phase = sensorPhase(p);
-        double tremorX = 0.009 * Math.sin(phase) + 0.004 * Math.cos(phase * 1.47);
-        double tremorY = 0.011 * Math.cos(phase * 0.91) + 0.004 * Math.sin(phase * 1.63);
-        double tremorZ = 0.008 * Math.sin(phase * 1.29);
-        double ax = ((seed % 11) - 5) * 0.01 + tremorX;
-        double ay = (((seed / 11) % 13) - 6) * 0.02 + tremorY;
-        double az = 9.75 + ((seed % 7) * 0.01) + tremorZ;
-        return String.format(Locale.US, "[%.3f,%.3f,%.3f]", ax, ay, az);
+        return SensorPhysicsProfile.forProfile(p).accelJson();
     }
 
     private static float[] effectiveDynamicOrientation(DeviceProfileConfig p) {
-        float[] base = p != null ? p.effectiveSensorOrientation() : new float[] { 0.0f, 0.0f, 0.0f };
-        double phase = sensorPhase(p);
-        float dPitch = (float) (0.14 * Math.sin(phase) + 0.05 * Math.cos(phase * 1.37));
-        float dRoll = (float) (0.11 * Math.cos(phase * 0.89));
-        float dAz = (float) (0.09 * Math.sin(phase * 1.19));
-        return new float[] { base[0] + dPitch, base[1] + dRoll, base[2] + dAz };
+        return SensorPhysicsProfile.forProfile(p).orientationDegrees();
     }
 
     private static String effectiveDhcpDnsJson(DeviceProfileConfig p) {

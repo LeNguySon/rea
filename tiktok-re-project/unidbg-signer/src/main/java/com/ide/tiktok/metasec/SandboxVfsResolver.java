@@ -214,6 +214,12 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             this.pathHitCounts.merge("/sys/devices/system/cpu/cpufreq/cpuinfo_max_freq", 1L, Long::sum);
             return FileResult.success(new ByteArrayFileIO(oflags, norm, freqBytes));
         }
+        byte[] telemetryContent = resolveTelemetrySysfs(norm, this.profile);
+        if (telemetryContent != null) {
+            this.interceptedReadCount.incrementAndGet();
+            this.pathHitCounts.merge(norm, 1L, Long::sum);
+            return FileResult.success(new ByteArrayFileIO(oflags, norm, telemetryContent));
+        }
         byte[] content = switch (norm) {
             case "/proc/cpuinfo" -> buildProcCpuInfo(this.profile);
             case "/proc/self/maps", "/proc/self/task/maps" ->
@@ -229,6 +235,10 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             case "/proc/self/mountinfo" -> buildProcSelfMountInfo();
             case "/proc/mounts" -> buildProcMounts();
             case "/proc/net/unix" -> buildProcNetUnix(this.profile);
+            case "/proc/uptime" -> String.format(Locale.ROOT, "%.2f %.2f\n",
+                    this.profile.effectiveBootUptimeMs() / 1000.0,
+                    (this.profile.effectiveBootUptimeMs() / 1000.0) * 2.1).getBytes(StandardCharsets.UTF_8);
+            case "/proc/bus/input/devices" -> buildProcInputDevices(this.profile);
             case "/sys/devices/system/cpu/possible", "/sys/devices/system/cpu/online" -> buildCpuRange(this.profile);
             case "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq" ->
                     resolveMaxCpuFreqKhz(this.profile).getBytes(StandardCharsets.UTF_8);
@@ -617,6 +627,74 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                 + "ro.secure=1\n"
                 + "# end build properties\n";
         return sb.getBytes(StandardCharsets.UTF_8);
+    }
+
+    public static byte[] buildProcInputDevices(DeviceProfileConfig p) {
+        java.util.List<String> devs = (p.inputDevices != null && !p.inputDevices.isEmpty())
+                ? p.inputDevices
+                : java.util.List.of("goodix_ts", "gpio-keys", "pmic_pwrkey");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < devs.size(); i++) {
+            sb.append("I: Bus=0019 Vendor=0001 Product=0001 Version=0100\n");
+            sb.append("N: Name=\"").append(devs.get(i)).append("\"\n");
+            sb.append("H: Handlers=event").append(i).append("\n\n");
+        }
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    public static byte[] resolveTelemetrySysfs(String norm, DeviceProfileConfig p) {
+        if (norm == null || p == null) {
+            return null;
+        }
+        String out = switch (norm) {
+            case "/sys/class/power_supply/battery/capacity" -> p.effectiveBatteryLevel() + "\n";
+            case "/sys/class/power_supply/battery/status" -> (p.batteryStatus == null || p.batteryStatus.isEmpty() ? "Discharging" : p.batteryStatus) + "\n";
+            case "/sys/class/power_supply/battery/temp" -> p.effectiveBatteryTemperatureDeciC() + "\n";
+            case "/sys/class/power_supply/battery/voltage_now" -> (p.effectiveBatteryVoltageMv() * 1000L) + "\n";
+            case "/sys/class/power_supply/battery/current_now" -> p.effectiveBatteryCurrentUa() + "\n";
+            case "/sys/class/power_supply/usb/online" -> p.batteryUsbOnline + "\n";
+            case "/sys/class/power_supply/ac/online" -> p.batteryAcOnline + "\n";
+            default -> null;
+        };
+        if (out != null) {
+            return out.getBytes(StandardCharsets.UTF_8);
+        }
+        if (norm.startsWith("/sys/class/thermal/thermal_zone")) {
+            Matcher m = Pattern.compile("^/sys/class/thermal/thermal_zone(\\d+)/(type|temp)$").matcher(norm);
+            if (m.matches()) {
+                int idx = Integer.parseInt(m.group(1));
+                String leaf = m.group(2);
+                if (p.thermalZones != null && idx < p.thermalZones.size()) {
+                    Map<String, Object> z = p.thermalZones.get(idx);
+                    if ("type".equals(leaf)) {
+                        return (String.valueOf(z.getOrDefault("type", "cpu-0-0")) + "\n").getBytes(StandardCharsets.UTF_8);
+                    }
+                    return (String.valueOf(z.getOrDefault("temp_mc", p.effectiveThermalMilliC())) + "\n").getBytes(StandardCharsets.UTF_8);
+                }
+                if (idx == 0) {
+                    return ("type".equals(leaf) ? "soc-thermal\n" : (p.effectiveThermalMilliC() + "\n")).getBytes(StandardCharsets.UTF_8);
+                }
+            }
+        }
+        if (norm.startsWith("/sys/devices/system/cpu/cpufreq/policy") && p.cpuPolicies != null && !p.cpuPolicies.isEmpty()) {
+            Matcher m = Pattern.compile("^/sys/devices/system/cpu/cpufreq/(policy\\d+)/(related_cpus|cpuinfo_min_freq|cpuinfo_max_freq|scaling_cur_freq)$").matcher(norm);
+            if (m.matches()) {
+                String polName = m.group(1);
+                String leaf = m.group(2);
+                for (Map<String, Object> pol : p.cpuPolicies) {
+                    if (polName.equals(String.valueOf(pol.get("policy")))) {
+                        Object val = switch (leaf) {
+                            case "related_cpus" -> pol.getOrDefault("cpus", "0 1");
+                            case "cpuinfo_min_freq" -> pol.getOrDefault("min_khz", 300000);
+                            case "cpuinfo_max_freq" -> pol.getOrDefault("max_khz", 2800000);
+                            default -> pol.getOrDefault("cur_khz", 1200000);
+                        };
+                        return (val + "\n").getBytes(StandardCharsets.UTF_8);
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     public static byte[] buildProcSelfStatus(DeviceProfileConfig p) {

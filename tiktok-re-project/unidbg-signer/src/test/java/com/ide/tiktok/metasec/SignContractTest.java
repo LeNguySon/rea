@@ -126,6 +126,46 @@ public final class SignContractTest {
         }
         assertTrue(caughtDup, "duplicate JSON key throws DuplicateJsonKeyException");
 
-        System.out.println("SignContractTest: ALL 14 ASSERTIONS PASSED");
+        // 6. env.v5 anti-bot & 6-sensor physics consistency (48.4.2)
+        DeviceProfileConfig defaultCfg = new DeviceProfileConfig();
+        var defaultSensors = com.ide.tiktok.metasec.jni.SensorPhysicsProfile.buildSensors(defaultCfg);
+        var defaultTypes = defaultSensors.stream().map(s -> s.type()).collect(java.util.stream.Collectors.toSet());
+        assertTrue(defaultTypes.containsAll(List.of(1, 2, 4, 9, 10, 11)), "default sensor inventory covers 6 MetaSec sensor types");
+
+        String envSampleJson = """
+                {
+                  "schema": "unidbg.env.v5",
+                  "apk": {"package": "com.zhiliaoapp.musically", "version_name": "48.4.2", "version_code": 2024804020},
+                  "properties": {"ro.product.model": "23049PCD8G", "ro.product.brand": "POCO", "ro.build.version.release": "13", "ro.build.version.sdk": "33"},
+                  "battery": {"capacity": 98, "status": "Full", "temp_tenths_c": 290, "voltage_mv": 4400, "current_ua": -240000},
+                  "thermal_zones": [{"type": "cpu-0-0", "temp_mc": 41200}],
+                  "input_devices": ["goodix_ts", "gpio-keys"],
+                  "sensors": [
+                    {"handle": 11, "name": "bmi26x Accelerometer Non-wakeup", "vendor": "BOSCH", "type": 1, "max_range": 78.45, "resolution": 0.002, "power_ma": 0.17, "min_delay_us": 2500, "fifo_max": 10000},
+                    {"handle": 21, "name": "qmc630x Magnetometer Non-wakeup", "vendor": "QST", "type": 2, "max_range": 4912.0, "resolution": 0.15, "power_ma": 1.1, "min_delay_us": 10000, "fifo_max": 10000},
+                    {"handle": 41, "name": "bmi26x Gyroscope Non-wakeup", "vendor": "BOSCH", "type": 4, "max_range": 34.9, "resolution": 0.001, "power_ma": 0.55, "min_delay_us": 2500, "fifo_max": 10000},
+                    {"handle": 91, "name": "gravity Non-wakeup", "vendor": "QTI", "type": 9, "max_range": 19.6, "resolution": 0.002, "power_ma": 0.72, "min_delay_us": 5000, "fifo_max": 10000},
+                    {"handle": 101, "name": "linear_acceleration", "vendor": "QTI", "type": 10, "max_range": 78.45, "resolution": 0.002, "power_ma": 0.72, "min_delay_us": 5000, "fifo_max": 10000},
+                    {"handle": 111, "name": "rotation vector Non-wakeup", "vendor": "xiaomi", "type": 11, "max_range": 1.0, "resolution": 0.0001, "power_ma": 1.82, "min_delay_us": 5000, "fifo_max": 10000}
+                  ],
+                  "sensor_samples": [
+                    {"sensor_type": 1, "timestamp_ns": 1000000000, "accuracy": 3, "values": [-0.01, 0.42, 9.78]},
+                    {"sensor_type": 2, "timestamp_ns": 1000000000, "accuracy": 3, "values": [-38.75, -18.11, 23.55]},
+                    {"sensor_type": 9, "timestamp_ns": 1000000000, "accuracy": 3, "values": [0.45, 0.15, 9.80]}
+                  ]
+                }
+                """;
+        DeviceProfileConfig envCfg = DeviceProfileConfig.fromJson(SignServer.parseStrictJsonObject(envSampleJson.getBytes(StandardCharsets.UTF_8)));
+        assertEquals("48.4.2", envCfg.appVersion, "env.v5 apk.version_name applied");
+        assertEquals("23049PCD8G", envCfg.model, "env.v5 ro.product.model applied");
+        assertEquals(98, envCfg.effectiveBatteryLevel(), "env.v5 battery.capacity applied");
+        assertEquals(41200, envCfg.effectiveThermalMilliC(), "env.v5 thermal_zones[0] applied");
+        var phys = com.ide.tiktok.metasec.jni.SensorPhysicsProfile.forProfile(envCfg);
+        String accJson = phys.accelJson();
+        assertTrue(accJson.startsWith("[") && accJson.contains("9.7"), "accelJson replays recorded gravity-consistent axis");
+        assertEquals("98\n", new String(SandboxVfsResolver.resolveTelemetrySysfs("/sys/class/power_supply/battery/capacity", envCfg), StandardCharsets.UTF_8), "VFS battery capacity");
+        assertEquals("41200\n", new String(SandboxVfsResolver.resolveTelemetrySysfs("/sys/class/thermal/thermal_zone0/temp", envCfg), StandardCharsets.UTF_8), "VFS thermal temp");
+
+        System.out.println("SignContractTest: ALL ASSERTIONS PASSED");
     }
 }

@@ -97,6 +97,20 @@ public final class DeviceProfileConfig {
     public String glVersion = "";
     public float refreshRate = 0.0f;
     public java.util.List<String> sensorInventory = new java.util.ArrayList<>();
+    public java.util.List<com.ide.tiktok.metasec.jni.SensorPhysicsProfile.SensorDescriptor> sensors = new java.util.ArrayList<>();
+    public java.util.List<com.ide.tiktok.metasec.jni.SensorPhysicsProfile.SensorSample> sensorSamples = new java.util.ArrayList<>();
+    public int batteryCapacity = -1;
+    public int batteryTempTenthsC = -1;
+    public int batteryVoltageMv = -1;
+    public int batteryCurrentUa = 0;
+    public String batteryStatus = "Discharging";
+    public int batteryUsbOnline = 0;
+    public int batteryAcOnline = 0;
+    public long storageAvailBytes = 0L;
+    public int wifiRssi = 0;
+    public java.util.List<Map<String, Object>> thermalZones = new java.util.ArrayList<>();
+    public java.util.List<String> inputDevices = new java.util.ArrayList<>();
+    public java.util.List<Map<String, Object>> cpuPolicies = new java.util.ArrayList<>();
 
     public DeviceProfileConfig copy() {
         return fromMap(this.toJsonObject());
@@ -161,6 +175,9 @@ public final class DeviceProfileConfig {
         String prevModel = this.model;
         String prevBrand = this.brand;
         boolean incomingAppVer = obj.has("appVersion") || obj.has("version_name");
+        if (EnvV5ProfileMapper.applyCore(this, obj)) {
+            incomingAppVer = true;
+        }
         this.appVersion = str(obj, "appVersion", "version_name", this.appVersion);
         ApkVersionSignatureSpec.Spec apkSpec = ApkVersionSignatureSpec.forVersion(this.appVersion);
         if (obj.has("versionCode") || obj.has("version_code")) {
@@ -409,6 +426,7 @@ public final class DeviceProfileConfig {
             }
         }
         harmonizeVendorDefaultsIfChanged(obj, prevBrand, prevModel);
+        EnvV5ProfileMapper.applyTelemetry(this, obj);
     }
 
     private void harmonizeVendorDefaultsIfChanged(JsonNode obj, String prevBrand, String prevModel) {
@@ -598,15 +616,15 @@ public final class DeviceProfileConfig {
     }
 
     public int effectiveBatteryLevel() {
-        return 62 + (int) (stableSeed("bat") % 34L);
+        return this.batteryCapacity >= 0 ? this.batteryCapacity : (62 + (int) (stableSeed("bat") % 34L));
     }
 
     public int effectiveBatteryTemperatureDeciC() {
-        return 295 + (int) (stableSeed("bat_temp") % 65L);
+        return this.batteryTempTenthsC > 0 ? this.batteryTempTenthsC : (295 + (int) (stableSeed("bat_temp") % 65L));
     }
 
     public int effectiveBatteryVoltageMv() {
-        return 3880 + (int) (stableSeed("bat_volt") % 420L);
+        return this.batteryVoltageMv > 0 ? this.batteryVoltageMv : (3880 + (int) (stableSeed("bat_volt") % 420L));
     }
 
     public int effectiveBatteryChargeUah() {
@@ -614,7 +632,7 @@ public final class DeviceProfileConfig {
     }
 
     public int effectiveBatteryCurrentUa() {
-        return -(180_000 + (int) (stableSeed("bat_curr") % 240_000L));
+        return this.batteryCurrentUa != 0 ? this.batteryCurrentUa : -(180_000 + (int) (stableSeed("bat_curr") % 240_000L));
     }
 
     public String effectiveWifiBssid() {
@@ -645,6 +663,15 @@ public final class DeviceProfileConfig {
 
     public long effectiveStorageTotalBytes() {
         return this.storageTotalBytes >= 32_000_000_000L ? this.storageTotalBytes : 256_000_000_000L;
+    }
+
+    public long effectiveStorageAvailBytes() {
+        long tot = effectiveStorageTotalBytes();
+        if (this.storageAvailBytes > 0L && this.storageAvailBytes <= tot) {
+            return this.storageAvailBytes;
+        }
+        int pct = 42 + (Math.abs(effectivePid()) % 27);
+        return (tot * pct) / 100L;
     }
 
     public float effectiveRefreshRate() {
@@ -689,6 +716,9 @@ public final class DeviceProfileConfig {
                 "LSM6DSO Accelerometer",
                 "LSM6DSO Gyroscope",
                 "AK09918C Magnetometer",
+                "QTI Gravity Sensor",
+                "QTI Linear Acceleration",
+                "QTI Rotation Vector",
                 "TCS3701 Ambient Light");
     }
 
@@ -774,7 +804,7 @@ public final class DeviceProfileConfig {
     }
 
     public int effectiveWifiRssi() {
-        return -68 + (int) (stableSeed("rssi") % 23L);
+        return this.wifiRssi != 0 ? this.wifiRssi : (-68 + (int) (stableSeed("rssi") % 23L));
     }
 
     public String effectiveWifiSsid() {
@@ -805,6 +835,12 @@ public final class DeviceProfileConfig {
     }
 
     public int effectiveThermalMilliC() {
+        if (this.thermalZones != null && !this.thermalZones.isEmpty()) {
+            Object raw = this.thermalZones.get(0).get("temp_mc");
+            if (raw instanceof Number n && n.intValue() > 0) {
+                return n.intValue();
+            }
+        }
         return 31_200 + (int) (stableSeed("therm") % 7_800L);
     }
 
@@ -994,6 +1030,38 @@ public final class DeviceProfileConfig {
         m.put("glVersion", this.glVersion);
         m.put("refreshRate", this.refreshRate);
         m.put("sensorInventory", this.sensorInventory == null ? java.util.List.of() : new java.util.ArrayList<>(this.sensorInventory));
+        if (this.sensors != null && !this.sensors.isEmpty()) {
+            java.util.List<Map<String, Object>> sl = new java.util.ArrayList<>();
+            for (var sd : this.sensors) sl.add(sd.toMap());
+            m.put("sensors", sl);
+        }
+        if (this.sensorSamples != null && !this.sensorSamples.isEmpty()) {
+            java.util.List<Map<String, Object>> ssl = new java.util.ArrayList<>();
+            for (var ss : this.sensorSamples) ssl.add(ss.toMap());
+            m.put("sensor_samples", ssl);
+        }
+        if (this.batteryCapacity >= 0 || this.batteryTempTenthsC > 0 || this.batteryVoltageMv > 0) {
+            Map<String, Object> bat = new LinkedHashMap<>();
+            bat.put("capacity", effectiveBatteryLevel());
+            bat.put("status", this.batteryStatus);
+            bat.put("temp_tenths_c", effectiveBatteryTemperatureDeciC());
+            bat.put("voltage_mv", effectiveBatteryVoltageMv());
+            bat.put("current_ua", effectiveBatteryCurrentUa());
+            bat.put("usb_online", this.batteryUsbOnline);
+            bat.put("ac_online", this.batteryAcOnline);
+            m.put("battery", bat);
+        }
+        if (this.storageAvailBytes > 0L) {
+            long bs = 4096L;
+            Map<String, Object> st = new LinkedHashMap<>();
+            st.put("data_block_size", bs);
+            st.put("data_total_blocks", effectiveStorageTotalBytes() / bs);
+            st.put("data_avail_blocks", this.storageAvailBytes / bs);
+            m.put("storage", st);
+        }
+        if (this.thermalZones != null && !this.thermalZones.isEmpty()) m.put("thermal_zones", new java.util.ArrayList<>(this.thermalZones));
+        if (this.inputDevices != null && !this.inputDevices.isEmpty()) m.put("input_devices", new java.util.ArrayList<>(this.inputDevices));
+        if (this.cpuPolicies != null && !this.cpuPolicies.isEmpty()) m.put("cpu_policies", new java.util.ArrayList<>(this.cpuPolicies));
         return m;
     }
 }
