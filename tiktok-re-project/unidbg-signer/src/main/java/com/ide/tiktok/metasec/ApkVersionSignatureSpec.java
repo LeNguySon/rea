@@ -63,6 +63,9 @@ public final class ApkVersionSignatureSpec {
         }
 
         public String appRegisterSdkVer() {
+            if ("48.4.2".equals(this.appVersion)) {
+                return "v05.03.05-alpha.2";
+            }
             if ("40.1.4".equals(this.appVersion)) {
                 return "v05.02.00-alpha.5";
             }
@@ -143,10 +146,33 @@ public final class ApkVersionSignatureSpec {
             false
     );
 
+    private static final Spec V48_4_2 = new Spec(
+            "48.4.2",
+            2024804020L,
+            2024804020,
+            "v05.03.05-ov-android",
+            84084000,
+            DEFAULT_APK_SIG_MD5,
+            DeviceProfileConfig.CERT_MUSICAL_LY_907B_HEX,
+            DEFAULT_METASEC_LICENSE,
+            DEFAULT_MS_SETTINGS_ANDROID,
+            0x1e8828L,
+            0x204500L,
+            0x204f48L,
+            0x2040e0L,
+            64,
+            0x20d2c0L,
+            8,
+            0x20e980L,
+            64,
+            true
+    );
+
     private static final Map<String, Spec> SPECS = Map.of(
             "36.5.4", V36_5_4,
             "40.1.4", V40_1_4,
-            "47.1.1", V47_1_1
+            "47.1.1", V47_1_1,
+            "48.4.2", V48_4_2
     );
 
     private static final List<String> VERIFIED_VERSIONS = SPECS.values().stream()

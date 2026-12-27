@@ -110,6 +110,23 @@ APK_VERSION_SPECS: Final[dict[str, ApkVersionSignatureSpec]] = {
         default_ms_settings=DEFAULT_MS_SETTINGS_ANDROID,
         verified=False,
     ),
+    "48.4.2": ApkVersionSignatureSpec(
+        app_version="48.4.2",
+        version_code=2024804020,
+        manifest_version_code=2024804020,
+        short_version_code="480402",
+        sdk_version_str="v05.03.05-ov-android",
+        sdk_version_code=84084000,
+        ri_report_sdk_ver="v05.03.05-alpha.2",
+        ri_report_sdk_ver_code="84084000",
+        apk_sig_hash_md5=OFFICIAL_TIKTOK_SIG_HASH,
+        apk_signature_hex=CERT_MUSICAL_LY_907B_HEX,
+        default_ms_settings=DEFAULT_MS_SETTINGS_ANDROID,
+        release_build="f0b4bac_20261223",
+        okhttp_version="4.2.243.68-tiktok",
+        cronet_version="61c46069_2026-11-11",
+        verified=True,
+    ),
 }
 
 

@@ -50,9 +50,19 @@ public final class SignContractTest {
         assertTrue(v40.verified(), "v40 verified");
         assertTrue(v40.hasVerifiedTlsOffsets(), "v40 verified TLS offsets");
 
-        assertEquals(List.of("36.5.4", "40.1.4"), ApkVersionSignatureSpec.supportedVerifiedVersions(), "verified list");
+        ApkVersionSignatureSpec.Spec v48 = ApkVersionSignatureSpec.forVersion("48.4.2");
+        assertEquals("48.4.2", v48.appVersion(), "v48 appVersion");
+        assertEquals("v05.03.05-ov-android", v48.sdkVersionStr(), "v48 sdkVersionStr");
+        assertEquals(84084000, v48.sdkVersionCode(), "v48 sdkVersionCode");
+        assertEquals("v05.03.05-alpha.2", v48.appRegisterSdkVer(), "v48 appRegisterSdkVer");
+        assertEquals("native/48.4.2/libmetasec_ov.so", v48.soResourcePath("libmetasec_ov.so"), "v48 metasec path");
+        assertTrue(v48.verified(), "v48 verified");
+        assertTrue(v48.hasVerifiedTlsOffsets(), "v48 verified TLS offsets");
+
+        assertEquals(List.of("36.5.4", "40.1.4", "48.4.2"), ApkVersionSignatureSpec.supportedVerifiedVersions(), "verified list");
         assertTrue(ApkVersionSignatureSpec.isVerifiedVersion("36.5.4"), "isVerified 36.5.4");
         assertTrue(ApkVersionSignatureSpec.isVerifiedVersion("40.1.4"), "isVerified 40.1.4");
+        assertTrue(ApkVersionSignatureSpec.isVerifiedVersion("48.4.2"), "isVerified 48.4.2");
         assertTrue(!ApkVersionSignatureSpec.isVerifiedVersion("47.1.1"), "isVerified 47.1.1 false");
 
         // 2. ADR-0002 fail-closed: unverified / unknown versions never silently fall back
@@ -94,6 +104,11 @@ public final class SignContractTest {
                 "{\"apk_version\":\"40.1.4\",\"device_profile\":{\"appVersion\":\"40.1.4\"}}"
                         .getBytes(StandardCharsets.UTF_8));
         assertEquals("40.1.4", SignServer.resolveAndValidateApkVersion(ok40Req), "matching 40.1.4 accepted");
+
+        JsonNode ok48Req = SignServer.parseStrictJsonObject(
+                "{\"apk_version\":\"48.4.2\",\"device_profile\":{\"appVersion\":\"48.4.2\"}}"
+                        .getBytes(StandardCharsets.UTF_8));
+        assertEquals("48.4.2", SignServer.resolveAndValidateApkVersion(ok48Req), "matching 48.4.2 accepted");
 
         JsonNode unsupReq = SignServer.parseStrictJsonObject(
                 "{\"apk_version\":\"47.1.1\",\"device_profile\":{\"appVersion\":\"47.1.1\"}}"
