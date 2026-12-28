@@ -249,6 +249,7 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             case "/sys/devices/soc0/serial_number" -> String.format(Locale.ROOT, "%010d\n", this.profile.effectiveInode("soc0", 1_000_000_000L)).getBytes(StandardCharsets.UTF_8);
             case "/proc/stat" -> buildProcStat(this.profile);
             case "/sys/class/thermal/thermal_zone0/temp" -> (this.profile.effectiveThermalMilliC() + "\n").getBytes(StandardCharsets.UTF_8);
+            case "/sys/fs/selinux/enforce" -> ("permissive".equalsIgnoreCase(this.profile.selinuxMode) ? "0\n" : "1\n").getBytes(StandardCharsets.UTF_8);
             case "/proc/sys/kernel/random/boot_id" ->
                     (UUID.nameUUIDFromBytes(("boot:" + this.profile.androidId + ":" + this.profile.board).getBytes(StandardCharsets.UTF_8)) + "\n")
                             .getBytes(StandardCharsets.UTF_8);

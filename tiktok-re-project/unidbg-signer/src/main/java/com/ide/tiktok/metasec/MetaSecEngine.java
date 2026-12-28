@@ -435,6 +435,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         try {
             Map<String, Object> map = new LinkedHashMap<>(p.toJsonObject());
             map.remove("signSeq");
+            map.remove("coldStartSec");
             map.remove("requestTimestampMs");
             map.remove("uptimeSec");
             byte[] jsonBytes = JSON_MAPPER.writeValueAsBytes(map);
@@ -642,33 +643,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     this.syscallHandler.setProfile(merged);
                 }
                 if (this.getSessionHandle() == 0L || !targetKey.equals(this.boundSessionIdentityKey)) {
-                    this.recordCurrentSessionProgress();
-                    this.memoryGuard.cleanupAfterRequest();
-                    if (this.syscallHandler != null) {
-                        this.syscallHandler.resetSessionState();
-                    }
-                    long[] savedPrev = this.sessionProgressByIdentity.get(targetKey);
-                    if (savedPrev != null) {
-                        merged.signSeq = Math.max(merged.signSeq, savedPrev[0] + 1L);
-                        if (merged.coldStartSec <= 0L && savedPrev[1] > 0L) {
-                            merged.coldStartSec = savedPrev[1];
-                        }
-                    }
-                    if (this.getSessionHandle() != 0L) {
-                        if (this.restorePreBootstrapArenaAndTls() <= 0L) {
-                            this.ready = false;
-                            throw new IllegalStateException("CoW arena restore failed during profile switch");
-                        }
-                    }
-                    this.sessionHandleRef.set(0L);
-                    this.sdkInitialized = false;
-                    this.boundSessionIdentityKey = "";
-                    this.deviceId = merged.deviceId;
-                    this.installId = merged.installId;
-                    this.activeSessionScopeKey = "session";
-                    deleteQuietly(this.workDir.resolve("android_files").resolve("session"));
-                    this.restorePrefStoreFromGolden(merged);
-                    this.bootstrapSdk(merged.appId, merged.deviceId, merged.installId);
+                    this.switchProfileCoWSession(merged, targetKey);
                 } else {
                     this.sessionCacheHits.incrementAndGet();
                     this.ensureIds(merged.deviceId, merged.installId);
@@ -914,6 +889,17 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         }
     }
 
+    private static String deriveDeviceRtkHex(DeviceProfileConfig p, String effDid) throws Exception {
+        String aid = (p != null && p.androidId != null) ? p.androidId : "";
+        byte[] digest = MessageDigest.getInstance("SHA-256")
+                .digest((aid + "|" + effDid).getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : digest) {
+            sb.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xFF));
+        }
+        return sb.substring(0, 50);
+    }
+
     private void seed4842DefStore(String did) {
         if (this.module == null || this.emulator == null) {
             return;
@@ -929,7 +915,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             long kRdk = this.allocNativeStdString("rdk2_ms", blocks);
             long vRdk = this.allocNativeStdString(effDid, blocks);
             long kRtk = this.allocNativeStdString("rtk2_ms", blocks);
-            long vRtk = this.allocNativeStdString("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829", blocks);
+            long vRtk = this.allocNativeStdString(deriveDeviceRtkHex(this.activeProfile, effDid), blocks);
             long kRsk = this.allocNativeStdString("rsk2_ms", blocks);
             long kDyn = this.allocNativeStdString("dyn_seed", blocks);
             long vDyn = this.allocNativeStdString("MDGjG5TWqHYC" + "A".repeat(120), blocks);
@@ -1021,23 +1007,41 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         return this.boundSessionIdentityKey;
     }
 
+    private void switchProfileCoWSession(DeviceProfileConfig target, String targetKey) {
+        this.recordCurrentSessionProgress();
+        this.memoryGuard.cleanupAfterRequest();
+        if (this.syscallHandler != null) {
+            this.syscallHandler.resetSessionState();
+        }
+        long[] savedPrev = this.sessionProgressByIdentity.get(targetKey);
+        if (savedPrev != null) {
+            target.signSeq = Math.max(target.signSeq, savedPrev[0] + 1L);
+            if (target.coldStartSec <= 0L && savedPrev[1] > 0L) {
+                target.coldStartSec = savedPrev[1];
+            }
+        }
+        if (this.getSessionHandle() != 0L && this.restorePreBootstrapArenaAndTls() <= 0L) {
+            this.ready = false;
+            throw new IllegalStateException("CoW arena restore failed during profile switch");
+        }
+        this.sessionHandleRef.set(0L);
+        this.sdkInitialized = false;
+        this.boundSessionIdentityKey = "";
+        this.deviceId = target.deviceId;
+        this.installId = target.installId;
+        this.activeSessionScopeKey = "session";
+        deleteQuietly(this.workDir.resolve("android_files").resolve("session"));
+        this.restorePrefStoreFromGolden(target);
+        this.bootstrapSdk(target.appId, target.deviceId, target.installId);
+    }
+
     private void ensureDirectExecutionBound() {
         if (this.bootstrappingSdk) {
             return;
         }
         String activeKey = computeSessionIdentityKey(this.activeProfile);
         if (this.getSessionHandle() == 0L || !activeKey.equals(this.boundSessionIdentityKey)) {
-            if (this.getSessionHandle() != 0L && this.restorePreBootstrapArenaAndTls() <= 0L) {
-                this.ready = false;
-                throw new IllegalStateException("CoW arena restore failed before execution");
-            }
-            this.sessionHandleRef.set(0L);
-            this.sdkInitialized = false;
-            this.boundSessionIdentityKey = "";
-            this.deviceId = this.activeProfile.deviceId;
-            this.installId = this.activeProfile.installId;
-            this.restorePrefStoreFromGolden(this.activeProfile);
-            this.bootstrapSdk(this.activeProfile.appId, this.activeProfile.deviceId, this.activeProfile.installId);
+            this.switchProfileCoWSession(this.activeProfile, activeKey);
         }
     }
 

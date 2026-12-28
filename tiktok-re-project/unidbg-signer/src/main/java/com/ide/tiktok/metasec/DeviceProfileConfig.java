@@ -95,6 +95,7 @@ public final class DeviceProfileConfig {
     public String glVendor = "";
     public String glRenderer = "";
     public String glVersion = "";
+    public String selinuxMode = "Enforcing";
     public float refreshRate = 0.0f;
     public java.util.List<String> sensorInventory = new java.util.ArrayList<>();
     public java.util.List<com.ide.tiktok.metasec.jni.SensorPhysicsProfile.SensorDescriptor> sensors = new java.util.ArrayList<>();
@@ -402,6 +403,7 @@ public final class DeviceProfileConfig {
         this.glVendor = str(obj, "glVendor", "gl_vendor", this.glVendor);
         this.glRenderer = str(obj, "glRenderer", "gl_renderer", this.glRenderer);
         this.glVersion = str(obj, "glVersion", "gl_version", this.glVersion);
+        this.selinuxMode = str(obj, "selinux", "selinuxMode", this.selinuxMode);
         if (obj.has("refreshRate") || obj.has("refresh_rate")) {
             String rk = obj.has("refreshRate") ? "refreshRate" : "refresh_rate";
             double rawRr = obj.get(rk).asDouble(0.0);
@@ -1028,6 +1030,7 @@ public final class DeviceProfileConfig {
         m.put("glVendor", this.glVendor);
         m.put("glRenderer", this.glRenderer);
         m.put("glVersion", this.glVersion);
+        m.put("selinux", this.selinuxMode);
         m.put("refreshRate", this.refreshRate);
         m.put("sensorInventory", this.sensorInventory == null ? java.util.List.of() : new java.util.ArrayList<>(this.sensorInventory));
         if (this.sensors != null && !this.sensors.isEmpty()) {

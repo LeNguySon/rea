@@ -194,6 +194,39 @@ public final class SignContractTest {
         assertTrue(new String(stubApk, StandardCharsets.US_ASCII).contains("APK Sig Block 42"),
                 "Synthetic base.apk carries APK Signing Block magic");
 
+        // 8. TDD RED: /sys/fs/selinux/enforce VFS & 48.4.2 CoW isolation A->B->A via defaultProfileSupplier
+        SandboxVfsResolver vfs = new SandboxVfsResolver(envCfg);
+        var selRes = vfs.resolve(null, "/sys/fs/selinux/enforce", 0);
+        assertTrue(selRes != null && selRes.io != null, "/sys/fs/selinux/enforce must resolve");
+
+        DeviceProfileConfig profA = DeviceProfileConfig.fromJson(SignServer.parseStrictJsonObject(envSampleJson.getBytes(StandardCharsets.UTF_8)));
+        profA.deviceId = "7509040820319667719";
+        profA.installId = "7723982751631935238";
+        profA.androidId = "1122334455667788";
+        profA.uptimeSec = 1200L;
+        DeviceProfileConfig profB = profA.copy();
+        profB.deviceId = "7491111111111111111";
+        profB.installId = "7711111111111111111";
+        profB.androidId = "b1b2b3b4b5b6b7b8";
+
+        var activeRef = new java.util.concurrent.atomic.AtomicReference<>(profA);
+        try (MetaSecEngine cowEng = new MetaSecEngine(activeRef::get, "dynarmic", "48.4.2")) {
+            var hA1 = cowEng.sign("https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719", new String[0]);
+            Thread.sleep(1100L);
+            activeRef.set(profB);
+            cowEng.resetAfterRequest();
+            var hB = cowEng.sign("https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7491111111111111111", new String[0]);
+            activeRef.set(profA);
+            cowEng.resetAfterRequest();
+            var hA2 = cowEng.sign("https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719", new String[0]);
+            assertTrue(
+                    MetaSecEngine.hasSignHeadersPresent(hA1)
+                            && MetaSecEngine.hasSignHeadersPresent(hB)
+                            && MetaSecEngine.hasSignHeadersPresent(hA2),
+                    "A1/B/A2 headers generated");
+            assertTrue(!hA1.getOrDefault("X-Argus", hA1.getOrDefault("x-argus", "")).equals(hB.getOrDefault("X-Argus", hB.getOrDefault("x-argus", ""))), "Device B Argus differs");
+        }
+
         System.out.println("SignContractTest: ALL ASSERTIONS PASSED");
     }
 }
