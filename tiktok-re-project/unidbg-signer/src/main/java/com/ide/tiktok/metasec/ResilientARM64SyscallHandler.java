@@ -71,6 +71,7 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
     private final AtomicLong unameInterceptCount = new AtomicLong(0);
     private final AtomicLong minMonotonicNs = new AtomicLong(0L);
     private final AtomicLong wallClockSeq = new AtomicLong(0L);
+    private final AtomicLong cputimeSeqNs = new AtomicLong(0L);
     private final AtomicBoolean tracemeCalled = new AtomicBoolean(false);
     private final Map<Integer, String> threadNames = new ConcurrentHashMap<>();
     private volatile long requestJitterUs = 0L;
@@ -94,6 +95,15 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
 
     public void randomizeRequestEntropy() {
         this.requestJitterUs = Math.floorMod(SECURE_RANDOM.nextInt(), 500_000);
+    }
+
+    public void resetSessionState() {
+        this.tracemeCalled.set(false);
+        this.threadNames.clear();
+        this.cputimeSeqNs.set(0L);
+        this.wallClockSeq.set(0L);
+        this.minMonotonicNs.set(0L);
+        this.randomizeRequestEntropy();
     }
 
     public long currentMonotonicNanos() {
@@ -153,8 +163,9 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
                 return writeTimeSpecNs(backend, tp, monoNs / 1_000_000_000L, monoNs % 1_000_000_000L);
             }
             if (clkId == 2 || clkId == 3) {
+                long jitterNs = 80_000L + SECURE_RANDOM.nextInt(90_000);
                 long cpuNs = p.effectiveThreadTimeBaseMs() * 1_000_000L
-                        + (wallClockSeq.incrementAndGet() * 125_000L);
+                        + cputimeSeqNs.addAndGet(jitterNs);
                 return writeTimeSpecNs(backend, tp, cpuNs / 1_000_000_000L, cpuNs % 1_000_000_000L);
             }
             if (clkId == 0 || clkId == 5) {
@@ -184,10 +195,11 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
         long ms = p.requestTimestampMs > 0L
                 ? (p.requestTimestampMs < 10_000_000_000L ? p.requestTimestampMs * 1000L : p.requestTimestampMs)
                 : System.currentTimeMillis();
-        long sec = ms / 1000L;
-        long baseUs = Math.max(0L, ms % 1000L) * 1_000L;
-        long seqOffset = (wallClockSeq.incrementAndGet() * 17L) + this.requestJitterUs;
-        long remUs = (baseUs + seqOffset) % 1_000_000L;
+        long baseUs = (ms * 1_000L) + this.requestJitterUs;
+        long deltaUs = 11L + SECURE_RANDOM.nextInt(29);
+        long totalUs = baseUs + wallClockSeq.addAndGet(deltaUs);
+        long sec = totalUs / 1_000_000L;
+        long remUs = totalUs % 1_000_000L;
         return new long[] { sec, remUs };
     }
 

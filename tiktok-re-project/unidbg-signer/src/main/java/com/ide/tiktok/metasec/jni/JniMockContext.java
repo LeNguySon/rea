@@ -26,6 +26,8 @@ public final class JniMockContext {
     private final Map<String, String> prefStore;
     private final AtomicLong sessionHandle;
     private final AtomicLong threadTimeCalls = new AtomicLong(0L);
+    private final AtomicLong threadNameSeq = new AtomicLong(0L);
+    private final AtomicLong threadStackSeq = new AtomicLong(0L);
     private final AtomicLong maxBootMs = new AtomicLong(0L);
     private final AtomicLong minElapsedNanos = new AtomicLong(0L);
     private final Map<Object, Long> artMethodPtrs = Collections.synchronizedMap(new IdentityHashMap<>());
@@ -120,6 +122,14 @@ public final class JniMockContext {
         DeviceProfileConfig p = this.profile();
         long base = p != null ? p.effectiveThreadTimeBaseMs() : 18L;
         return base + calls * 2L;
+    }
+
+    public long nextThreadNameSeq() {
+        return this.threadNameSeq.incrementAndGet();
+    }
+
+    public long nextThreadStackSeq() {
+        return this.threadStackSeq.incrementAndGet();
     }
 
     public long elapsedRealtimeMillis() {

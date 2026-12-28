@@ -110,6 +110,10 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
     }
 
     public static byte[] buildKeyAttestationExtension() {
+        return buildKeyAttestationExtension(null);
+    }
+
+    public static byte[] buildKeyAttestationExtension(DeviceProfileConfig p) {
         byte[] challenge = "tiktok-keymint-challenge".getBytes(StandardCharsets.UTF_8);
         byte[] bootKey = new byte[32];
         Arrays.fill(bootKey, (byte) 0xA5);
@@ -118,7 +122,12 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                 derTlv(0x01, new byte[] { (byte) 0xFF }),
                 derTlv(0x0A, new byte[] { 0x00 })));
         byte[] rotTagged = concat(new byte[] { (byte) 0xBF, (byte) 0x85, 0x40, (byte) rot.length }, rot);
-        byte[] hwList = derTlv(0x30, rotTagged);
+        int patchInt = parseSecurityPatchInt(p != null ? p.securityPatch : "");
+        byte[] patchIntBytes = BigInteger.valueOf(patchInt).toByteArray();
+        byte[] patchDer = derTlv(0x02, patchIntBytes);
+        byte[] patchTagged = concat(
+                new byte[] { (byte) 0xBF, (byte) 0x85, 0x42, (byte) patchDer.length }, patchDer);
+        byte[] hwList = derTlv(0x30, concat(rotTagged, patchTagged));
         byte[] kd = derTlv(0x30, concat(
                 derTlv(0x02, new byte[] { 0x00, (byte) 0xC8 }),
                 derTlv(0x0A, new byte[] { 0x01 }),
@@ -132,6 +141,20 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         return derTlv(0x30, concat(
                 derTlv(0x06, new byte[] { 0x2B, 0x06, 0x01, 0x04, 0x01, (byte) 0xD6, 0x79, 0x02, 0x01, 0x11 }),
                 derTlv(0x04, kd)));
+    }
+
+    private static int parseSecurityPatchInt(String patch) {
+        if (patch == null || patch.isBlank()) {
+            return 202609;
+        }
+        String digits = patch.replaceAll("[^0-9]", "");
+        if (digits.length() >= 6) {
+            try {
+                return Integer.parseInt(digits.substring(0, 6));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return 202609;
     }
 
     private static KeyPair getOrCreateIntermediateCaKeyPair() {
@@ -202,7 +225,7 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                     derTlv(0x06, new byte[] { 0x55, 0x1D, 0x0F }),
                     derTlv(0x01, new byte[] { (byte) 0xFF }),
                     derTlv(0x04, derTlv(0x03, new byte[] { 0x07, (byte) 0x80 }))));
-            byte[] attExt = buildKeyAttestationExtension();
+            byte[] attExt = buildKeyAttestationExtension(p);
             byte[] extensions = derTlv(0xA3, derTlv(0x30, concat(kuExt, attExt)));
             byte[] tbs = derTlv(0x30, concat(
                     version, serial, ECDSA_SHA256_ALG_DER, issuer, validity, subject, kp.getPublic().getEncoded(), extensions));

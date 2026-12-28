@@ -124,7 +124,8 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
         r.onObjectMethod(NAME, "java/lang/Thread->getStackTrace()[Ljava/lang/StackTraceElement;", (vm, obj, s, a) -> {
             DeviceProfileConfig p = ctx.profile();
             DvmClass ste = vm.resolveClass("java/lang/StackTraceElement", new DvmClass[0]);
-            if ((p.effectivePid() & 1) != 0) {
+            long callSeq = ctx.nextThreadStackSeq();
+            if (((p.effectivePid() + callSeq) & 1L) != 0L) {
                 return JniDispatchResult.handled(new ArrayObject(new DvmObject<?>[]{
                         ste.newObject("dalvik.system.VMStack#getThreadStackTrace"),
                         ste.newObject("java.lang.Thread#getStackTrace"),
@@ -138,8 +139,11 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
                     ste.newObject("ms.bd.o.k#a")
             }));
         });
-        r.onObjectMethod(NAME, "java/lang/Thread->getName()Ljava/lang/String;",
-                (vm, obj, s, a) -> JniDispatchResult.handled(new StringObject((VM) vm, "main")));
+        r.onObjectMethod(NAME, "java/lang/Thread->getName()Ljava/lang/String;", (vm, obj, s, a) -> {
+            long seq = ctx.nextThreadNameSeq();
+            String tName = (seq & 1L) == 0L ? "main" : "AsyncTask #" + (1 + (seq % 4));
+            return JniDispatchResult.handled(new StringObject((VM) vm, tName));
+        });
         r.onObjectMethod(NAME, "java/lang/StackTraceElement->getClassName()Ljava/lang/String;", (vm, obj, s, a) -> {
             String raw = String.valueOf(obj == null ? "" : obj.getValue());
             int hash = raw.indexOf('#');
@@ -161,7 +165,7 @@ public final class BuildAndRuntimeJniTemplate implements JniMockTemplate {
         r.onStaticLongMethod(NAME, "java/lang/System->currentTimeMillis()J",
                 (vm, c, s, a) -> JniDispatchResult.handled(ctx.currentTimeMillis()));
         r.onStaticLongMethod(NAME, "java/lang/System->nanoTime()J",
-                (vm, c, s, a) -> JniDispatchResult.handled(System.nanoTime()));
+                (vm, c, s, a) -> JniDispatchResult.handled(ctx.elapsedRealtimeNanos()));
         r.onStaticLongMethod(NAME, "android/os/SystemClock->currentThreadTimeMillis()J",
                 (vm, c, s, a) -> JniDispatchResult.handled(ctx.currentThreadTimeMillis()));
         r.onStaticObjectMethod(NAME, "android/os/SystemProperties->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", (vm, c, s, a) -> {

@@ -166,8 +166,33 @@ public final class SignContractTest {
                 "accelJson produces gravity-consistent axis: " + accJson);
         var attHelper = com.ide.tiktok.metasec.jni.SystemServicesJniTemplate.buildKeyAttestationExtension();
         assertTrue(attHelper != null && attHelper.length > 32, "KeyAttestation OID extension encoded");
+        float[] qNorth = com.ide.tiktok.metasec.jni.SensorPhysicsProfile.computeQuaternionFrom(
+                new float[] { 0.0f, 0.0f, 9.8f }, new float[] { 0.0f, 25.0f, -40.0f });
+        assertTrue(Math.abs(qNorth[3] - 1.0f) < 1e-4 && Math.abs(qNorth[2]) < 1e-4,
+                "AOSP H=MxA flat North quaternion must be identity [0,0,0,1]");
         assertEquals("98\n", new String(SandboxVfsResolver.resolveTelemetrySysfs("/sys/class/power_supply/battery/capacity", envCfg), StandardCharsets.UTF_8), "VFS battery capacity");
         assertEquals("41200\n", new String(SandboxVfsResolver.resolveTelemetrySysfs("/sys/class/thermal/thermal_zone0/temp", envCfg), StandardCharsets.UTF_8), "VFS thermal temp");
+
+        // 7. Scorecard v2.2 anti-emulation hardening checks (S1, S4, KeyMint tag 706, base.apk)
+        envCfg.securityPatch = "2026-09-05";
+        byte[] patchedExt = com.ide.tiktok.metasec.jni.SystemServicesJniTemplate.buildKeyAttestationExtension(envCfg);
+        boolean hasTag706 = false;
+        for (int i = 0; i < patchedExt.length - 3; i++) {
+            if ((patchedExt[i] & 0xFF) == 0xBF && (patchedExt[i + 1] & 0xFF) == 0x85
+                    && (patchedExt[i + 2] & 0xFF) == 0x42) {
+                hasTag706 = true;
+                break;
+            }
+        }
+        assertTrue(hasTag706, "KeyMint extension includes tag 706 (osPatchLevel)");
+        byte[] auxv = SandboxVfsResolver.buildProcSelfAuxv();
+        assertEquals(13 * 16, auxv.length, "/proc/self/auxv contains 13 entries");
+        String procStatus = new String(SandboxVfsResolver.buildProcSelfStatus(envCfg), StandardCharsets.UTF_8);
+        assertTrue(procStatus.contains("CapEff:") && procStatus.contains("NoNewPrivs:") && procStatus.contains("VmRSS:"),
+                "/proc/self/status contains required security/memory fields");
+        byte[] stubApk = AndroidApkStubBuilder.buildMinimalApk(envCfg);
+        assertTrue(new String(stubApk, StandardCharsets.US_ASCII).contains("APK Sig Block 42"),
+                "Synthetic base.apk carries APK Signing Block magic");
 
         System.out.println("SignContractTest: ALL ASSERTIONS PASSED");
     }

@@ -111,6 +111,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     private byte[] emutlsCtrlSnapshot;
     private final Map<String, String> prefStore = new LinkedHashMap<>();
     private final Map<String, String> goldenPrefStore = new LinkedHashMap<>();
+    private final Map<String, long[]> sessionProgressByIdentity = new java.util.concurrent.ConcurrentHashMap<>();
     private final Supplier<DeviceProfileConfig> defaultProfileSupplier;
     private final SandboxVfsResolver vfsResolver;
     private final ResilientARM64SyscallHandler syscallHandler;
@@ -553,10 +554,44 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         this.seedPrefStoreFromProfile(p);
     }
 
+    private long readNativeSignSeq() {
+        if (this.module == null || !this.soSpec.hasVerifiedTlsOffsets()
+                || !this.rwWindow.contains(this.soSpec.bssSignSeqOff(), 8)) {
+            return Math.max(1L, this.activeProfile != null ? this.activeProfile.signSeq : 1L);
+        }
+        try {
+            byte[] raw = this.emulator.getBackend().mem_read(this.module.base + this.soSpec.bssSignSeqOff(), 8);
+            long seq = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).getLong();
+            return Math.max(1L, seq);
+        } catch (Throwable ignored) {
+            return Math.max(1L, this.activeProfile != null ? this.activeProfile.signSeq : 1L);
+        }
+    }
+
+    private void recordCurrentSessionProgress() {
+        String key = this.boundSessionIdentityKey;
+        if (key == null || key.isEmpty()) {
+            return;
+        }
+        long seq = this.readNativeSignSeq();
+        long[] prev = this.sessionProgressByIdentity.get(key);
+        long coldSec = (prev != null && prev[1] > 0L)
+                ? prev[1]
+                : (this.activeProfile != null
+                        ? this.activeProfile.effectiveInitTsSec(System.currentTimeMillis())
+                        : (System.currentTimeMillis() / 1000L));
+        long maxSeq = prev != null ? Math.max(prev[0], seq) : seq;
+        this.sessionProgressByIdentity.put(key, new long[] { maxSeq, coldSec });
+    }
+
     public Map<String, Object> restoreCoWSnapshot() {
         this.lockUnicorn();
         try {
             synchronized (this) {
+                this.recordCurrentSessionProgress();
+                if (this.syscallHandler != null) {
+                    this.syscallHandler.resetSessionState();
+                }
                 long elapsedUs = this.restorePreBootstrapArenaAndTls();
                 this.memoryGuard.cleanupAfterRequest();
                 this.syncBaseProfileFromSupplier();
@@ -607,7 +642,18 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     this.syscallHandler.setProfile(merged);
                 }
                 if (this.getSessionHandle() == 0L || !targetKey.equals(this.boundSessionIdentityKey)) {
+                    this.recordCurrentSessionProgress();
                     this.memoryGuard.cleanupAfterRequest();
+                    if (this.syscallHandler != null) {
+                        this.syscallHandler.resetSessionState();
+                    }
+                    long[] savedPrev = this.sessionProgressByIdentity.get(targetKey);
+                    if (savedPrev != null) {
+                        merged.signSeq = Math.max(merged.signSeq, savedPrev[0] + 1L);
+                        if (merged.coldStartSec <= 0L && savedPrev[1] > 0L) {
+                            merged.coldStartSec = savedPrev[1];
+                        }
+                    }
                     if (this.getSessionHandle() != 0L) {
                         if (this.restorePreBootstrapArenaAndTls() <= 0L) {
                             this.ready = false;
@@ -685,8 +731,10 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             String ns = p.appId + regionNs;
             if (!secTok.isEmpty()) {
                 this.prefStore.put(ns + "sdi", secTok);
+                this.prefStore.put(ns + "sdi_v2", secTok);
             } else {
                 this.prefStore.remove(ns + "sdi");
+                this.prefStore.remove(ns + "sdi_v2");
             }
             this.prefStore.put(ns + "ecneuq", Long.toString(effSeq));
             this.prefStore.put(ns + "semithc", tsHex);
@@ -1011,6 +1059,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                             this.getSessionHandle(),
                             url,
                             new ArrayObject((DvmObject<?>[]) this.wrapStrings(headers)));
+                    this.recordCurrentSessionProgress();
                     return MetaSecEngine.parseHeaderArray(result);
                 } finally {
                     this.memoryGuard.cleanupAfterRequest();

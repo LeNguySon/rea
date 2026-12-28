@@ -277,9 +277,13 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                     new DirectoryFileIO.DirectoryEntry(false, "2")));
         }
         if (cleanProc.matches("^/proc/(?:self|\\d+)/task$")) {
-            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
-                    oflags, cleanProc,
-                    new DirectoryFileIO.DirectoryEntry(false, String.valueOf(this.profile.effectivePid()))));
+            int pid = this.profile.effectivePid();
+            int threads = Math.max(1, this.profile.effectiveThreadCount());
+            DirectoryFileIO.DirectoryEntry[] taskDirs = new DirectoryFileIO.DirectoryEntry[threads];
+            for (int i = 0; i < threads; i++) {
+                taskDirs[i] = new DirectoryFileIO.DirectoryEntry(false, String.valueOf(pid + i));
+            }
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(oflags, cleanProc, taskDirs));
         }
         if ("/".equals(cleanProc)) {
             return FileResult.success((AndroidFileIO) new DirectoryFileIO(
@@ -549,12 +553,19 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
     }
 
     public static byte[] buildProcSelfAuxv() {
-        ByteBuffer buf = ByteBuffer.allocate(8 * 16).order(ByteOrder.LITTLE_ENDIAN);
-        buf.putLong(6L).putLong(4096L);
-        buf.putLong(16L).putLong(0x119fffL);
-        buf.putLong(26L).putLong(0x18fL);
-        buf.putLong(17L).putLong(100L);
-        buf.putLong(23L).putLong(0L);
+        ByteBuffer buf = ByteBuffer.allocate(13 * 16).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putLong(3L).putLong(0x0000_0055_0000_0040L); // AT_PHDR
+        buf.putLong(6L).putLong(4096L); // AT_PAGESZ
+        buf.putLong(7L).putLong(0x0000_0075_4000_0000L); // AT_BASE
+        buf.putLong(9L).putLong(0x0000_0055_0001_0000L); // AT_ENTRY
+        buf.putLong(15L).putLong(0x0000_007f_e4b0_0100L); // AT_PLATFORM
+        buf.putLong(16L).putLong(0x119fffL); // AT_HWCAP
+        buf.putLong(26L).putLong(0x18fL); // AT_HWCAP2
+        buf.putLong(17L).putLong(100L); // AT_CLKTCK
+        buf.putLong(23L).putLong(0L); // AT_SECURE
+        buf.putLong(25L).putLong(0x0000_007f_e4b0_0200L); // AT_RANDOM
+        buf.putLong(31L).putLong(0x0000_007f_e4b0_0300L); // AT_EXECFN
+        buf.putLong(33L).putLong(0x0000_007f_9800_0000L); // AT_SYSINFO_EHDR (vDSO)
         buf.putLong(0L).putLong(0L);
         return buf.array();
     }
@@ -732,8 +743,13 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                 + "Uid:\t" + uid + "\t" + uid + "\t" + uid + "\t" + uid + "\n"
                 + "Gid:\t" + uid + "\t" + uid + "\t" + uid + "\t" + uid + "\n"
                 + "FDSize:\t512\n"
+                + "Groups:\t3003 9997 20123 50123\n"
+                + "VmSize:\t3481200 kB\n"
+                + "VmRSS:\t284500 kB\n"
                 + "Threads:\t" + threads + "\n"
-                + "Seccomp:\t2\n";
+                + "CapEff:\t0000000000000000\n"
+                + "Seccomp:\t2\n"
+                + "NoNewPrivs:\t1\n";
         return status.getBytes(StandardCharsets.UTF_8);
     }
 

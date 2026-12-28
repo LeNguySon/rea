@@ -420,7 +420,7 @@ public final class NpthDlVirtualModule extends VirtualModule<VM> implements Hook
         Memory mem = emu.getMemory();
         UnidbgPointer region = mem.mmap(
                 ELF_MAP_SIZE,
-                UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE | UnicornConst.UC_PROT_EXEC);
+                UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
         if (region == null) {
             return;
         }
@@ -458,6 +458,11 @@ public final class NpthDlVirtualModule extends VirtualModule<VM> implements Hook
 
         byte[] elf = buildMinimalLinkerElf64(base, symTargets, dataValues, this.virtualSymbols);
         region.write(0, elf, 0, elf.length);
+        mem.mprotect(base, ELF_RX_SIZE, UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC);
+        mem.mprotect(
+                base + ELF_RX_SIZE,
+                ELF_MAP_SIZE - ELF_RX_SIZE,
+                UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
         this.linkerBase = base;
         this.linkerSize = ELF_MAP_SIZE;
         this.linkerElfImage = elf;

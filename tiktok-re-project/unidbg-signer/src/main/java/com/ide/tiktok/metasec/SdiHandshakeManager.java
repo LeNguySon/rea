@@ -795,7 +795,7 @@ public final class SdiHandshakeManager implements AutoCloseable {
         private String findRawSdiPref() {
             for (Map.Entry<String, String> e : prefStore.entrySet()) {
                 String k = e.getKey();
-                if (k != null && k.endsWith("-sdi") && isValidSecToken(e.getValue())) {
+                if (k != null && (k.endsWith("-sdi") || k.endsWith("-sdi_v2")) && isValidSecToken(e.getValue())) {
                     return e.getValue().trim();
                 }
             }
