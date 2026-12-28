@@ -226,6 +226,7 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                     buildProcSelfMaps(emulator, this.profile, this.loadedModuleBase, this.loadedModuleSize, this.npthDlModule);
             case "/system/build.prop", "/vendor/build.prop" -> buildSystemBuildProp(this.profile);
             case "/proc/self/status" -> buildProcSelfStatus(this.profile);
+            case "/proc/self/cgroup" -> ("0::/uid_" + this.profile.effectiveUid() + "/pid_" + this.profile.effectivePid() + "\n").getBytes(StandardCharsets.UTF_8);
             case "/proc/self/cmdline" -> (this.profile.packageName + "\0").getBytes(StandardCharsets.UTF_8);
             case "/proc/self/wchan" -> "0\n".getBytes(StandardCharsets.UTF_8);
             case "/proc/version" -> buildProcVersion(this.profile);
@@ -309,6 +310,24 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             return FileResult.success((AndroidFileIO) new DirectoryFileIO(
                     oflags, cleanProc,
                     new DirectoryFileIO.DirectoryEntry(false, "Android")));
+        }
+        if ("/sys/class/power_supply".equals(cleanProc)) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "battery"),
+                    new DirectoryFileIO.DirectoryEntry(false, "usb"),
+                    new DirectoryFileIO.DirectoryEntry(false, "ac")));
+        }
+        if ("/sys/class/thermal".equals(cleanProc)) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "thermal_zone0")));
+        }
+        if ("/sys/devices/system/cpu/cpufreq".equals(cleanProc)) {
+            return FileResult.success((AndroidFileIO) new DirectoryFileIO(
+                    oflags, cleanProc,
+                    new DirectoryFileIO.DirectoryEntry(false, "policy0"),
+                    new DirectoryFileIO.DirectoryEntry(false, "policy4")));
         }
         return null;
     }

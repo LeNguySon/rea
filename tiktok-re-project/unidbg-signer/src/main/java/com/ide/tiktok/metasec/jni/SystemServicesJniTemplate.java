@@ -24,6 +24,7 @@ import java.security.spec.ECGenParameterSpec;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -108,9 +109,74 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         }
     }
 
+    public static byte[] buildKeyAttestationExtension() {
+        byte[] challenge = "tiktok-keymint-challenge".getBytes(StandardCharsets.UTF_8);
+        byte[] bootKey = new byte[32];
+        Arrays.fill(bootKey, (byte) 0xA5);
+        byte[] rot = derTlv(0x30, concat(
+                derTlv(0x04, bootKey),
+                derTlv(0x01, new byte[] { (byte) 0xFF }),
+                derTlv(0x0A, new byte[] { 0x00 })));
+        byte[] rotTagged = concat(new byte[] { (byte) 0xBF, (byte) 0x85, 0x40, (byte) rot.length }, rot);
+        byte[] hwList = derTlv(0x30, rotTagged);
+        byte[] kd = derTlv(0x30, concat(
+                derTlv(0x02, new byte[] { 0x00, (byte) 0xC8 }),
+                derTlv(0x0A, new byte[] { 0x01 }),
+                derTlv(0x02, new byte[] { 0x00, (byte) 0xC8 }),
+                derTlv(0x0A, new byte[] { 0x01 }),
+                derTlv(0x04, challenge),
+                derTlv(0x04, new byte[0]),
+                derTlv(0x30, new byte[0]),
+                hwList));
+        // OID 1.3.6.1.4.1.11129.2.1.17 -> 06 0A 2B 06 01 04 01 D6 79 02 01 11
+        return derTlv(0x30, concat(
+                derTlv(0x06, new byte[] { 0x2B, 0x06, 0x01, 0x04, 0x01, (byte) 0xD6, 0x79, 0x02, 0x01, 0x11 }),
+                derTlv(0x04, kd)));
+    }
+
+    private static KeyPair getOrCreateIntermediateCaKeyPair() {
+        try {
+            byte[] seed = MessageDigest.getInstance("SHA-256")
+                    .digest("android-keybox-intermediate-ca-v1".getBytes(StandardCharsets.UTF_8));
+            KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+            kpg.initialize(new ECGenParameterSpec("secp256r1"), new DeterministicSecureRandom(seed));
+            return kpg.generateKeyPair();
+        } catch (Exception e) {
+            throw new IllegalStateException("CA key generation failed", e);
+        }
+    }
+
+    public static byte[] buildIntermediateCaDer(DeviceProfileConfig p) {
+        try {
+            KeyPair caKp = getOrCreateIntermediateCaKeyPair();
+            String caCn = "Android Keybox TEE CA";
+            byte[] version = derTlv(0xA0, derTlv(0x02, new byte[] { 0x02 }));
+            byte[] serial = derTlv(0x02, new byte[] { 0x11, 0x22, 0x33, 0x44 });
+            byte[] cnOid = derTlv(0x06, new byte[] { 0x55, 0x04, 0x03 });
+            byte[] name = derTlv(0x30, derTlv(0x31, derTlv(0x30, concat(cnOid, derTlv(0x0C, caCn.getBytes(StandardCharsets.UTF_8))))));
+            String nb = "200101000000Z";
+            String na = "390101000000Z";
+            byte[] validity = derTlv(0x30, concat(derTlv(0x17, nb.getBytes(StandardCharsets.US_ASCII)), derTlv(0x17, na.getBytes(StandardCharsets.US_ASCII))));
+            byte[] bcExt = derTlv(0x30, concat(
+                    derTlv(0x06, new byte[] { 0x55, 0x1D, 0x13 }),
+                    derTlv(0x01, new byte[] { (byte) 0xFF }),
+                    derTlv(0x04, derTlv(0x30, derTlv(0x01, new byte[] { (byte) 0xFF })))));
+            byte[] extensions = derTlv(0xA3, derTlv(0x30, bcExt));
+            byte[] tbs = derTlv(0x30, concat(version, serial, ECDSA_SHA256_ALG_DER, name, validity, name, caKp.getPublic().getEncoded(), extensions));
+            Signature sig = Signature.getInstance("SHA256withECDSA");
+            sig.initSign(caKp.getPrivate());
+            sig.update(tbs);
+            return derTlv(0x30, concat(tbs, ECDSA_SHA256_ALG_DER, derTlv(0x03, concat(new byte[] { 0x00 }, sig.sign()))));
+        } catch (Exception e) {
+            throw new IllegalStateException("CA certificate encoding failed", e);
+        }
+    }
+
     public static byte[] buildX509CertificateDer(DeviceProfileConfig p, KeyPair kp) {
         try {
             String cn = "Android Keystore Key";
+            String caCn = "Android Keybox TEE CA";
+            KeyPair caKp = getOrCreateIntermediateCaKeyPair();
             byte[] serialHash = MessageDigest.getInstance("SHA-256")
                     .digest((deviceEcCacheKey(p) + ":x509").getBytes(StandardCharsets.UTF_8));
             byte[] serialRaw = new byte[8];
@@ -127,7 +193,8 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
             byte[] version = derTlv(0xA0, derTlv(0x02, new byte[] { 0x02 }));
             byte[] serial = derTlv(0x02, new BigInteger(1, serialRaw).toByteArray());
             byte[] cnOid = derTlv(0x06, new byte[] { 0x55, 0x04, 0x03 });
-            byte[] name = derTlv(0x30, derTlv(0x31, derTlv(0x30, concat(cnOid, derTlv(0x0C, cn.getBytes(StandardCharsets.UTF_8))))));
+            byte[] issuer = derTlv(0x30, derTlv(0x31, derTlv(0x30, concat(cnOid, derTlv(0x0C, caCn.getBytes(StandardCharsets.UTF_8))))));
+            byte[] subject = derTlv(0x30, derTlv(0x31, derTlv(0x30, concat(cnOid, derTlv(0x0C, cn.getBytes(StandardCharsets.UTF_8))))));
             byte[] validity = derTlv(0x30, concat(
                     derTlv(0x17, notBefore.getBytes(StandardCharsets.US_ASCII)),
                     derTlv(0x17, notAfter.getBytes(StandardCharsets.US_ASCII))));
@@ -135,11 +202,12 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                     derTlv(0x06, new byte[] { 0x55, 0x1D, 0x0F }),
                     derTlv(0x01, new byte[] { (byte) 0xFF }),
                     derTlv(0x04, derTlv(0x03, new byte[] { 0x07, (byte) 0x80 }))));
-            byte[] extensions = derTlv(0xA3, derTlv(0x30, kuExt));
+            byte[] attExt = buildKeyAttestationExtension();
+            byte[] extensions = derTlv(0xA3, derTlv(0x30, concat(kuExt, attExt)));
             byte[] tbs = derTlv(0x30, concat(
-                    version, serial, ECDSA_SHA256_ALG_DER, name, validity, name, kp.getPublic().getEncoded(), extensions));
+                    version, serial, ECDSA_SHA256_ALG_DER, issuer, validity, subject, kp.getPublic().getEncoded(), extensions));
             Signature sig = Signature.getInstance("SHA256withECDSA");
-            sig.initSign(kp.getPrivate());
+            sig.initSign(caKp.getPrivate());
             sig.update(tbs);
             byte[] sigBytes = sig.sign();
             byte[] bitStringSig = concat(new byte[] { 0x00 }, sigBytes);
@@ -649,9 +717,10 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         r.onObjectMethod(NAME, "java/security/KeyStore->getCertificateChain(Ljava/lang/String;)[Ljava/security/cert/Certificate;", (vm, o, s, a) -> {
             DeviceProfileConfig p = ctx.profile();
             KeyPair kp = getOrCreateEcKeyPairForDevice(p);
-            byte[] certDer = buildX509CertificateDer(p, kp);
-            DvmObject<?> cObj = vm.resolveClass("java/security/cert/X509Certificate").newObject(certDer);
-            return JniDispatchResult.handled(new ArrayObject(cObj));
+            byte[] leafDer = buildX509CertificateDer(p, kp);
+            byte[] caDer = buildIntermediateCaDer(p);
+            DvmClass x509Cls = vm.resolveClass("java/security/cert/X509Certificate");
+            return JniDispatchResult.handled(new ArrayObject(x509Cls.newObject(leafDer), x509Cls.newObject(caDer)));
         });
         r.onStaticObjectMethod(NAME, "java/security/KeyPairGenerator->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyPairGenerator;",
                 (vm, c, s, a) -> JniDispatchResult.handled(vm.resolveClass("java/security/KeyPairGenerator").newObject("kpg")));

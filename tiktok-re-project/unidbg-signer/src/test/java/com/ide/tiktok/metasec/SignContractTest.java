@@ -162,7 +162,10 @@ public final class SignContractTest {
         assertEquals(41200, envCfg.effectiveThermalMilliC(), "env.v5 thermal_zones[0] applied");
         var phys = com.ide.tiktok.metasec.jni.SensorPhysicsProfile.forProfile(envCfg);
         String accJson = phys.accelJson();
-        assertTrue(accJson.startsWith("[") && accJson.contains("9.7"), "accelJson replays recorded gravity-consistent axis");
+        assertTrue(accJson.startsWith("[") && (accJson.contains("9.7") || accJson.contains("9.8")),
+                "accelJson produces gravity-consistent axis: " + accJson);
+        var attHelper = com.ide.tiktok.metasec.jni.SystemServicesJniTemplate.buildKeyAttestationExtension();
+        assertTrue(attHelper != null && attHelper.length > 32, "KeyAttestation OID extension encoded");
         assertEquals("98\n", new String(SandboxVfsResolver.resolveTelemetrySysfs("/sys/class/power_supply/battery/capacity", envCfg), StandardCharsets.UTF_8), "VFS battery capacity");
         assertEquals("41200\n", new String(SandboxVfsResolver.resolveTelemetrySysfs("/sys/class/thermal/thermal_zone0/temp", envCfg), StandardCharsets.UTF_8), "VFS thermal temp");
 

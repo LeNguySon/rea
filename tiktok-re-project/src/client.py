@@ -57,7 +57,7 @@ class TikTokClient:
         iid: str = "",
         aid: int = 1233,
         user_agent: str = "",
-        impersonate: str = "chrome_146",
+        impersonate: str = "chrome107",
         impersonate_os: str = "android",
         proxy: str | None = None,
         timeout: float = 15.0,
@@ -87,9 +87,19 @@ class TikTokClient:
         self.transport: TikTokTransportAdapter = self._init_transport()
 
     def _init_transport(self) -> TikTokTransportAdapter:
+        cffi_target = self.impersonate if "_" not in self.impersonate else "chrome107"
+        cronet = CurlCffiCronetTransport(
+            proxy_url=self.proxy,
+            impersonate=cffi_target,
+            quic_engine=self.quic_engine,
+        )
+        if "_" not in self.impersonate and cronet.has_native_curl_cffi:
+            self.session = cronet._cffi_session
+            return cronet
         if primp is not None:
+            primp_target = "chrome_146" if "_" not in self.impersonate else self.impersonate
             self.session = primp.Client(
-                impersonate=self.impersonate,
+                impersonate=primp_target,
                 impersonate_os=self.impersonate_os,
                 proxy=self.proxy,
                 timeout=self.timeout,
@@ -101,11 +111,10 @@ class TikTokClient:
                 self.session,
                 quic_engine=self.quic_engine,
                 proxy_url=self.proxy,
-                impersonate=self.impersonate,
+                impersonate=primp_target,
                 impersonate_os=self.impersonate_os,
                 timeout=self.timeout,
             )
-        cronet = CurlCffiCronetTransport(proxy_url=self.proxy, quic_engine=self.quic_engine)
         if cronet.has_native_curl_cffi:
             self.session = cronet._cffi_session
             return cronet

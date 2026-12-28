@@ -2194,9 +2194,9 @@ class TikTokTransportAdapter(ABC):
 
 def resolve_boringssl_impersonate_target(profile: Any = None) -> tuple[str, str]:
     """Resolve the optimal in-process BoringSSL impersonation target `(impersonate, impersonate_os)`
-    aligned with Android Cronet `libsscronet.so` (`chrome_146`, `android`)."""
+    aligned with Android Cronet `libsscronet.so` (`chrome107`, `android` -> JA4 `t13d1516h2_8daaf6152771_e5627efa2ab1`)."""
     _ = profile
-    return ("chrome_146", "android")
+    return ("chrome107", "android")
 
 
 class PrimpBoringSSLTransport(TikTokTransportAdapter):
@@ -2459,9 +2459,9 @@ def format_transport_error_detail(
 
 
 class CurlCffiCronetTransport(TikTokTransportAdapter):
-    """Secondary In-Process BoringSSL (`libcurl-impersonate`) Transport Adapter with explicit
-    Android Cronet HTTP/2 frame parameters (`SETTINGS`, `WINDOW_UPDATE=15663105`, `masp` pseudo-headers)
-    and automatic fallback to `PrimpBoringSSLTransport` when `curl_cffi` is not installed."""
+    """Primary In-Process BoringSSL (`libcurl-impersonate`, `chrome107`) Transport Adapter matching
+    Android Cronet `libsscronet.so` (`JA4=t13d1516h2_8daaf6152771_e5627efa2ab1`, HTTP/2 `masp`,
+    and optional HTTP/3 `v3`), with automatic fallback to `PrimpBoringSSLTransport`."""
 
     AKAMAI_HTTP2_SETTINGS: Final[str] = "1:65536;2:0;3:1000;4:6291456;6:262144"
     AKAMAI_HTTP2_WINDOW_UPDATE: Final[int] = 15_663_105
@@ -2477,6 +2477,7 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
         return CurlCffiCronetTransport(
             proxy_url=self.proxy_url,
             impersonate=self.impersonate,
+            http_version=self.http_version,
             enable_radio_jitter=False,
             quic_engine=self.quic_engine,
             fallback_transport=fb,
@@ -2487,12 +2488,15 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
         *,
         proxy_url: str | None = None,
         impersonate: str = "chrome107",
+        http_version: str | None = None,
         enable_radio_jitter: bool = False,
         quic_engine: TikTokQuicCronetEngine | None = None,
         fallback_transport: TikTokTransportAdapter | None = None,
     ) -> None:
         self.proxy_url = normalize_proxy_url_for_remote_dns(proxy_url)
         self.impersonate = impersonate
+        self.impersonate_os = "android"
+        self.http_version = http_version
         self.enable_radio_jitter = enable_radio_jitter
         self.radio = BionicRadioStateMachine()
         self.quic_engine = quic_engine or TikTokQuicCronetEngine()
@@ -2502,14 +2506,19 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
             from curl_cffi import requests as cffi_requests  # type: ignore[import-not-found]
 
             proxies = {"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else None
-            self._cffi_session = cffi_requests.Session(
+            sess = cffi_requests.Session(
                 impersonate=self.impersonate,
                 proxies=proxies,
                 default_headers=False,
             )
-            self._cffi_session.headers = {}
+            sess.headers = {}
+            sess.impersonate = self.impersonate
+            sess.impersonate_os = "android"
+            self._cffi_session = sess
+            self.session: Any = sess
         except Exception:
             self._cffi_session = None
+            self.session = fallback_transport.session if fallback_transport is not None and hasattr(fallback_transport, "session") else None
 
     @property
     def has_native_curl_cffi(self) -> bool:
@@ -2518,6 +2527,9 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
     def wire_fingerprint_spec(self) -> dict[str, Any]:
         return {
             "engine": "curl_cffi_boringssl" if self.has_native_curl_cffi else "primp_boringssl_fallback",
+            "impersonate": self.impersonate,
+            "impersonate_os": self.impersonate_os,
+            "http_version": self.http_version or "h2",
             "akamai_h2": f"{self.AKAMAI_HTTP2_SETTINGS}|{self.AKAMAI_HTTP2_WINDOW_UPDATE}|0|m,a,s,p",
             "http2_settings": self.AKAMAI_HTTP2_SETTINGS,
             "http2_window_update": self.AKAMAI_HTTP2_WINDOW_UPDATE,
@@ -2538,14 +2550,17 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
                 time.sleep(self.radio.next_delay_sec())
             host = urllib.parse.urlparse(url).hostname or ""
             self.quic_engine.get_or_create_connection(host, proxy_url=self.proxy_url)
-            resp = self._cffi_session.request(
-                method.upper(),
-                url,
-                headers=headers,
-                data=body if body else None,
-                timeout=timeout,
-                allow_redirects=False,
-            )
+            req_kw: dict[str, Any] = {
+                "headers": headers,
+                "data": body if body else None,
+                "timeout": timeout,
+                "allow_redirects": False,
+            }
+            if str(self.http_version or "").lower() == "v3":
+                from curl_cffi import CurlHttpVersion  # type: ignore[import-not-found]
+
+                req_kw["http_version"] = CurlHttpVersion.V3
+            resp = self._cffi_session.request(method.upper(), url, **req_kw)
             self.quic_engine.store_session_ticket(host)
             parsed_json: dict[str, Any] | list[Any] | None = None
             try:

@@ -361,7 +361,7 @@ class TikTokParityTests(unittest.TestCase):
 
     def test_primp_android_impersonation_configured(self) -> None:
         client = TikTokClient(device_id="71234567890")
-        self.assertEqual(client.session.impersonate, "chrome_146")
+        self.assertEqual(client.session.impersonate, "chrome107")
         self.assertEqual(client.session.impersonate_os, "android")
 
     def test_lookup_all_endpoints_and_common_params(self) -> None:
@@ -569,11 +569,13 @@ class TikTokParityTests(unittest.TestCase):
         )
 
         sdk = TikTokSDK()
-        self.assertIsInstance(sdk.transport, PrimpBoringSSLTransport)
+        self.assertIsInstance(sdk.transport, (CurlCffiCronetTransport, PrimpBoringSSLTransport))
+        if sdk.curl_cffi_transport.has_native_curl_cffi:
+            self.assertIsInstance(sdk.transport, CurlCffiCronetTransport)
         self.assertIs(sdk.client.transport, sdk.transport)
         self.assertIs(sdk.client.quic_engine, sdk.quic_engine)
         self.assertIsInstance(sdk.curl_cffi_transport, CurlCffiCronetTransport)
-        self.assertEqual(resolve_boringssl_impersonate_target(sdk.profile), ("chrome_146", "android"))
+        self.assertEqual(resolve_boringssl_impersonate_target(sdk.profile), ("chrome107", "android"))
 
         spec = sdk.curl_cffi_transport.wire_fingerprint_spec()
         self.assertEqual(spec["akamai_h2"], CRONET_AKAMAI_H2_FINGERPRINT)
