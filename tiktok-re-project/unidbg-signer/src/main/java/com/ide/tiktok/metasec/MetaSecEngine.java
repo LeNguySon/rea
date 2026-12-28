@@ -822,7 +822,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         this.ensureIds(did, iid);
         long handle = this.getSessionHandle();
         try {
-            this.callNative(OP_HANDLER_N2, 0, handle, "cold_start", this.appContext);
+            this.callNative(OP_SET_SESSION_ID, 0, handle, "0", this.appContext);
         } catch (Throwable ignored) {
         }
         try {
@@ -850,6 +850,68 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         } catch (Throwable ignored) {
         }
         this.seedPrefStoreFromProfile(this.activeProfile);
+        if ("48.4.2".equals(spec.appVersion())) {
+            this.seed4842DefStore(did);
+        }
+        try {
+            this.callNative(OP_HANDLER_N2, 0, handle, "cold_start", this.appContext);
+        } catch (Throwable ignored) {
+        }
+        if ("48.4.2".equals(spec.appVersion()) && this.module != null) {
+            try {
+                this.module.callFunction(this.emulator, 0x13cad4L, this.module.base + 0x204758L);
+                this.module.callFunction(this.emulator, 0x867d4L, this.module.base + 0x204c10L, 8, 0x41f);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void seed4842DefStore(String did) {
+        if (this.module == null || this.emulator == null) {
+            return;
+        }
+        java.util.List<com.github.unidbg.memory.MemoryBlock> blocks = new java.util.ArrayList<>();
+        try {
+            long store = this.module.callFunction(this.emulator, 0x120234L).longValue();
+            if (store == 0L) {
+                return;
+            }
+            String effDid = (did != null && !did.isEmpty()) ? did
+                    : (this.activeProfile != null && this.activeProfile.deviceId != null ? this.activeProfile.deviceId : "7509040820319667719");
+            long kRdk = this.allocNativeStdString("rdk2_ms", blocks);
+            long vRdk = this.allocNativeStdString(effDid, blocks);
+            long kRtk = this.allocNativeStdString("rtk2_ms", blocks);
+            long vRtk = this.allocNativeStdString("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829", blocks);
+            long kRsk = this.allocNativeStdString("rsk2_ms", blocks);
+            long kDyn = this.allocNativeStdString("dyn_seed", blocks);
+            long vDyn = this.allocNativeStdString("MDGjG5TWqHYC" + "A".repeat(120), blocks);
+            long kTsp = this.allocNativeStdString("integrity_responsetsp", blocks);
+            this.module.callFunction(this.emulator, 0x11fba4L, store, kRdk, vRdk);
+            this.module.callFunction(this.emulator, 0x11fba4L, store, kRtk, vRtk);
+            this.module.callFunction(this.emulator, 0x11fca0L, store, kRsk, 2);
+            this.module.callFunction(this.emulator, 0x11fba4L, store, kDyn, vDyn);
+            this.module.callFunction(this.emulator, 0x11fca0L, store, kTsp, (int) (System.currentTimeMillis() / 1000L));
+            this.module.callFunction(this.emulator, 0x11fef8L, store);
+        } catch (Throwable ignored) {
+        } finally {
+            for (com.github.unidbg.memory.MemoryBlock mb : blocks) {
+                try {
+                    mb.free();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private long allocNativeStdString(String s, java.util.List<com.github.unidbg.memory.MemoryBlock> blocks) {
+        byte[] b = (s + "\0").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        com.github.unidbg.memory.MemoryBlock cs = this.emulator.getMemory().malloc(b.length, false);
+        cs.getPointer().write(0, b, 0, b.length);
+        com.github.unidbg.memory.MemoryBlock st = this.emulator.getMemory().malloc(24, false);
+        blocks.add(cs);
+        blocks.add(st);
+        this.module.callFunction(this.emulator, 0x15a864L, st.getPointer(), cs.getPointer());
+        return st.getPointer().peer;
     }
 
     public void ensureIds(String did, String iid) {

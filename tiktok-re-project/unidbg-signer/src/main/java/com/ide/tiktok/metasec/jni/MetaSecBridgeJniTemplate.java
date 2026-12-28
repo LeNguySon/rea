@@ -76,9 +76,7 @@ public final class MetaSecBridgeJniTemplate implements JniMockTemplate {
             return JniDispatchResult.handled(DvmBoolean.valueOf(vm, false));
         }
         if (opcode == 0x1000040) {
-            DeviceProfileConfig p = ctx.profile();
-            long ts = p != null ? p.effectiveFirstInstallTimeMs() : 0L;
-            return JniDispatchResult.handled(DvmLong.valueOf(vm, ts));
+            return JniDispatchResult.handled(DvmLong.valueOf(vm, 0L));
         }
         if (opcode == 0x1000033 || opcode == 0x100001e || opcode == 0x1000032 || opcode == 0x20002 || opcode == 0x10007) {
             return JniDispatchResult.handled(null);

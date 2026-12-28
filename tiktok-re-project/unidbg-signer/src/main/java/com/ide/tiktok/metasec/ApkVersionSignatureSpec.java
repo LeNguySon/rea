@@ -155,7 +155,7 @@ public final class ApkVersionSignatureSpec {
             DEFAULT_APK_SIG_MD5,
             DeviceProfileConfig.CERT_MUSICAL_LY_907B_HEX,
             DEFAULT_METASEC_LICENSE,
-            DEFAULT_MS_SETTINGS_ANDROID,
+            "{\"1\":{\"msmodel_captcha\":{\"model_run\":true,\"data_report\":true,\"switch_key\":true,\"touch\":true,\"touch_count\":100,\"text_edit\":true,\"text_edit_count\":20,\"motion\":true,\"motion_count\":30,\"app_status\":true,\"app_status_count\":50,\"wifi_status\":true,\"micphone_status\":true,\"camera_status\":true,\"fly_mode\":true,\"phone_volume_size\":true},\"765a581a\":{\"22076487\":true,\"ce689527\":true,\"da6935f4\":true,\"bafea7ed\":true,\"db292af3\":true}}}",
             0x1e8828L,
             0x204500L,
             0x204f48L,
