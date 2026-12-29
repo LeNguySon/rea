@@ -6584,8 +6584,12 @@ _REWARD_INCOME_PERIODS: Final[tuple[tuple[str, str], ...]] = (
 
 def is_allowed_pipo_host(hostname: str) -> bool:
     """Return True only for authentic TikTok PIPO cashier/callback domains (`*.pipopay.com` / `*.pipopayment.com`)."""
+    import re
+
     host = (hostname or "").strip().rstrip(".").lower()
-    if not host:
+    if not host or "\\" in host or ".." in host or not re.fullmatch(r"[a-z0-9.-]+", host):
+        return False
+    if host.startswith((".", "-")) or host.endswith("-"):
         return False
     return (
         host == "pipopay.com"
@@ -6593,6 +6597,30 @@ def is_allowed_pipo_host(hostname: str) -> bool:
         or host == "pipopayment.com"
         or host.endswith(".pipopayment.com")
     )
+
+
+def _parse_allowed_pipo_url(raw_url: str):
+    import urllib.parse
+
+    if not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned or "\\" in cleaned or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+        or not is_allowed_pipo_host(parsed.hostname or "")
+    ):
+        return None
+    return parsed
 
 
 def decode_jwt_claims_unverified(token: str) -> dict[str, Any]:
@@ -6621,8 +6649,8 @@ def build_paypal_bind_url(raw_binding_url: str, *, language: str = "en", aid: st
 
     if not isinstance(raw_binding_url, str) or not raw_binding_url.strip():
         return ""
-    parsed = urllib.parse.urlparse(raw_binding_url.strip())
-    if parsed.scheme.lower() != "https" or not is_allowed_pipo_host(parsed.hostname or ""):
+    parsed = _parse_allowed_pipo_url(raw_binding_url)
+    if parsed is None or not parsed.hostname:
         return ""
     params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
     defaults = {
@@ -6642,7 +6670,7 @@ def build_paypal_bind_url(raw_binding_url: str, *, language: str = "en", aid: st
             flat_items.append((k, v))
     return urllib.parse.urlunparse((
         parsed.scheme,
-        parsed.netloc,
+        parsed.hostname,
         parsed.path,
         parsed.params,
         urllib.parse.urlencode(flat_items),
@@ -6784,6 +6812,83 @@ def classify_kyc_status(
     return out
 
 
+def extract_stored_payout_instruments(pipo_pi_info: dict[str, Any] | None) -> list[dict[str, Any]]:
+    raw_pipo = _unwrap_pipo_data_dict(pipo_pi_info)
+    if str(raw_pipo.get("result_code") or "").lower() == "error":
+        return []
+    avail_raw = raw_pipo.get("avaliable_stored_payment_method_details")
+    if avail_raw is None:
+        avail_raw = raw_pipo.get("available_stored_payment_method_details")
+    unavail_raw = raw_pipo.get("unavaliable_stored_payment_method_details")
+    if unavail_raw is None:
+        unavail_raw = raw_pipo.get("unavailable_stored_payment_method_details")
+
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _push(raw_list: Any, *, available_bucket: bool) -> None:
+        if not isinstance(raw_list, list):
+            return
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            vo = entry.get("payment_method_vo") if isinstance(entry.get("payment_method_vo"), dict) else {}
+            method = str(entry.get("payment_method") or vo.get("payment_method") or "").strip().upper()
+            inst_id = str(
+                entry.get("instrument_id")
+                or entry.get("payment_method_token")
+                or entry.get("pi_id")
+                or entry.get("id")
+                or ""
+            ).strip()
+            masked = mask_paypal_identity(
+                entry.get("masked_identity")
+                or entry.get("account_name")
+                or entry.get("pi_display_name")
+                or entry.get("display_name")
+                or vo.get("masked_identity")
+                or ""
+            )
+            ent_st = _safe_int_val(entry.get("status"))
+            if not available_bucket or ent_st in PI_KICKED_STATUSES:
+                status_str = "KICKED"
+            elif ent_st == 5:
+                status_str = "VALIDATING"
+            elif ent_st == 1:
+                status_str = "BOUND"
+            else:
+                status_str = "UNKNOWN"
+            dedupe_key = (inst_id, method, masked)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            items.append(
+                {
+                    "instrument_id": inst_id,
+                    "payment_method": method,
+                    "is_paypal": "PAYPAL" in method,
+                    "masked_identity": masked,
+                    "status_code": ent_st if ent_st is not None else 0,
+                    "status": status_str,
+                    "is_available": available_bucket and status_str == "BOUND",
+                    "is_primary": bool(
+                        entry.get("is_default")
+                        or entry.get("is_primary")
+                        or vo.get("is_default")
+                        or vo.get("is_primary")
+                    ),
+                    "currency": _extract_currency_code(vo.get("payment_currency") or entry.get("payment_currency")),
+                    "min_withdraw_amount": _safe_float_val(
+                        vo.get("min_withdraw_amount") or entry.get("min_withdraw_amount")
+                    ),
+                }
+            )
+
+    _push(unavail_raw, available_bucket=False)
+    _push(avail_raw, available_bucket=True)
+    return items
+
+
 def classify_paypal_status(
     onboarding_data: dict[str, Any] | None = None,
     pipo_pi_info: dict[str, Any] | None = None,
@@ -6901,6 +7006,22 @@ def classify_paypal_status(
 
     currency = cashier_currency or str(ob.get("currency") or "").strip().upper()
     can_bind = can_bind_cashier or bool(isinstance(my_wallet_obj, dict) and my_wallet_obj.get("can_user_ppl"))
+    stored_instruments = extract_stored_payout_instruments(pipo)
+    if not stored_instruments and identity and status in ("BOUND", "KICKED", "VALIDATING"):
+        stored_instruments = [
+            {
+                "instrument_id": "",
+                "payment_method": "PAYPALWALLET",
+                "is_paypal": True,
+                "masked_identity": identity,
+                "status_code": 1 if status == "BOUND" else (5 if status == "VALIDATING" else 6),
+                "status": status,
+                "is_available": status == "BOUND",
+                "is_primary": status == "BOUND",
+                "currency": currency,
+                "min_withdraw_amount": min_pay,
+            }
+        ]
 
     result: dict[str, Any] = {
         "paypal_status": status,
@@ -6908,6 +7029,7 @@ def classify_paypal_status(
         "paypal_identity": identity,
         "can_bind_paypal": can_bind,
         "is_kicked_reason": kicked_reason,
+        "stored_instruments": stored_instruments,
     }
     if min_pay is not None:
         result["minimum_pay"] = min_pay
@@ -7027,6 +7149,7 @@ class PayoutWalletAuditReport:
     balance_currency: str = ""
     state_kyc: str = ""
     tax_info: str = ""
+    stored_instruments: list[dict[str, Any]] = field(default_factory=list)
     raw_onboarding: dict[str, Any] = field(default_factory=dict)
     raw_mywallet_v1: dict[str, Any] = field(default_factory=dict)
     raw_mywallet_v2: dict[str, Any] = field(default_factory=dict)
@@ -7080,9 +7203,9 @@ class TikTokPayoutWalletAndPipoSuite:
         while strictly stripping all TikTok `Cookie` headers."""
         import urllib.parse
 
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme.lower() != "https" or not is_allowed_pipo_host(parsed.hostname or ""):
-            return {"error": f"Blocked disallowed PIPO host: {parsed.netloc}"}
+        parsed = _parse_allowed_pipo_url(url)
+        if parsed is None:
+            return {"error": "Blocked disallowed PIPO URL"}
 
         req_headers: dict[str, str] = {
             "User-Agent": DEFAULT_WEB_UA,
@@ -7121,8 +7244,8 @@ class TikTokPayoutWalletAndPipoSuite:
         (`/user/v1/get_session_by_token` -> `/pipo_fe/api/cashier_next/proxy/payout/v1/cashier/get_pi_basic_info`)."""
         import urllib.parse
 
-        parsed = urllib.parse.urlparse((raw_binding_url or "").strip())
-        if parsed.scheme.lower() != "https" or not is_allowed_pipo_host(parsed.hostname or ""):
+        parsed = _parse_allowed_pipo_url(raw_binding_url)
+        if parsed is None or not parsed.hostname:
             return {}
         qs = urllib.parse.parse_qs(parsed.query)
         fp_token = (qs.get("fp_token") or [""])[0]
@@ -7134,7 +7257,7 @@ class TikTokPayoutWalletAndPipoSuite:
         if not (fp_token and fp_scene_tn and merchant_id and merchant_user_id):
             return {}
 
-        origin = f"https://{parsed.netloc}"
+        origin = f"https://{parsed.hostname}"
         sess_res = self.post_pipo_without_cookies(
             f"{origin}/user/v1/get_session_by_token",
             headers={"Content-Type": "application/json", "Origin": origin, "Referer": f"{origin}/"},
@@ -7191,18 +7314,42 @@ class TikTokPayoutWalletAndPipoSuite:
             ts=ts,
         )
 
+    def _call_payout_endpoint(
+        self,
+        mobile_spec: str,
+        web_spec: str,
+        *,
+        params: dict[str, Any],
+        use_mobile_webcast: bool,
+        allow_web_fallback: bool,
+    ) -> dict[str, Any]:
+        if use_mobile_webcast:
+            m_resp = self.sdk.call_catalog(mobile_spec, params=params)
+            m_data = m_resp.json_data if isinstance(m_resp.json_data, dict) else {}
+            if m_resp.status_code == 200 and m_data and m_data.get("status_code") in (None, 0):
+                return m_data
+            if not allow_web_fallback:
+                return m_data
+        w_resp = self.sdk.call_catalog(web_spec, params={**params, "aid": "1988"})
+        return w_resp.json_data if isinstance(w_resp.json_data, dict) else {}
+
     def get_paypal_bind_url(
         self,
         *,
         business_line: str = DEFAULT_PAYOUT_BUSINESS_LINE,
         language: str = "en",
+        use_mobile_webcast: bool = False,
+        allow_web_fallback: bool = True,
     ) -> str:
         """Fetch a fresh PIPO PayPal bind URL parameterized with `aid=1988` to prevent error `c100100`."""
-        resp = self.sdk.call_catalog(
+        data = self._call_payout_endpoint(
+            "mobile_payout_bind_url_v1",
             "webcast_payout_bind_url_v1",
-            params={"user_type": "c", "business_line": business_line, "aid": "1988"},
+            params={"user_type": "c", "business_line": business_line},
+            use_mobile_webcast=use_mobile_webcast,
+            allow_web_fallback=allow_web_fallback,
         )
-        raw_url = str(_unwrap_pipo_data_dict(resp.json_data or {}).get("binding_url") or "")
+        raw_url = str(_unwrap_pipo_data_dict(data).get("binding_url") or "")
         return build_paypal_bind_url(raw_url, language=language, aid="1988")
 
     def fetch_kyc_status(self, *, region: str = "") -> dict[str, Any]:
@@ -7233,28 +7380,39 @@ class TikTokPayoutWalletAndPipoSuite:
         *,
         include_pipo_details: bool = True,
         business_line: str = DEFAULT_PAYOUT_BUSINESS_LINE,
+        use_mobile_webcast: bool = False,
+        allow_web_fallback: bool = True,
     ) -> PayoutWalletAuditReport:
         """Collect unified PayPal status (`BOUND`/`UNBOUND`/`KICKED`), KYC, tax info, balance, and min withdrawal."""
-        ob_resp = self.sdk.call_catalog(
+        ob_data = self._call_payout_endpoint(
+            "mobile_payout_onboarding_v2",
             "webcast_payout_onboarding_v2",
-            params={"business_line": business_line, "aid": "1988"},
+            params={"business_line": business_line},
+            use_mobile_webcast=use_mobile_webcast,
+            allow_web_fallback=allow_web_fallback,
         )
-        ob_data = ob_resp.json_data if isinstance(ob_resp.json_data, dict) else {}
-        w1_resp = self.sdk.call_catalog("webcast_mywallet_v1")
-        w1_data = w1_resp.json_data if isinstance(w1_resp.json_data, dict) else {}
-        w2_resp = self.sdk.call_catalog("webcast_mywallet_v2")
-        w2_data = w2_resp.json_data if isinstance(w2_resp.json_data, dict) else {}
-        comp_resp = self.sdk.call_catalog("webcast_compliance_kyc_detail")
-        comp_data = comp_resp.json_data if isinstance(comp_resp.json_data, dict) else {}
+        w1_data: dict[str, Any] = {}
+        w2_data: dict[str, Any] = {}
+        comp_data: dict[str, Any] = {}
+        if not use_mobile_webcast or allow_web_fallback:
+            w1_resp = self.sdk.call_catalog("webcast_mywallet_v1")
+            w1_data = w1_resp.json_data if isinstance(w1_resp.json_data, dict) else {}
+            w2_resp = self.sdk.call_catalog("webcast_mywallet_v2")
+            w2_data = w2_resp.json_data if isinstance(w2_resp.json_data, dict) else {}
+            comp_resp = self.sdk.call_catalog("webcast_compliance_kyc_detail")
+            comp_data = comp_resp.json_data if isinstance(comp_resp.json_data, dict) else {}
 
         raw_bind_url = ""
         pipo_info: dict[str, Any] = {}
         if include_pipo_details:
-            b_resp = self.sdk.call_catalog(
+            b_data = self._call_payout_endpoint(
+                "mobile_payout_bind_url_v1",
                 "webcast_payout_bind_url_v1",
-                params={"user_type": "c", "business_line": business_line, "aid": "1988"},
+                params={"user_type": "c", "business_line": business_line},
+                use_mobile_webcast=use_mobile_webcast,
+                allow_web_fallback=allow_web_fallback,
             )
-            raw_bind_url = str(_unwrap_pipo_data_dict(b_resp.json_data or {}).get("binding_url") or "")
+            raw_bind_url = str(_unwrap_pipo_data_dict(b_data).get("binding_url") or "")
             if raw_bind_url:
                 pipo_info = self.fetch_pipo_stored_pi_info(raw_bind_url)
 
@@ -7278,6 +7436,7 @@ class TikTokPayoutWalletAndPipoSuite:
             balance_currency=bal_curr,
             state_kyc=str(classified.get("state_kyc") or ""),
             tax_info=str(classified.get("tax_info") or ""),
+            stored_instruments=list(classified.get("stored_instruments") or []),
             raw_onboarding=ob_data,
             raw_mywallet_v1=w1_data,
             raw_mywallet_v2=w2_data,

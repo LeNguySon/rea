@@ -286,6 +286,9 @@ def classify_creator_errors(errors: list[str], *, any_available: bool) -> dict[s
             "http 503",
             "http 504",
             "http 500",
+            "service unavailable",
+            "bad gateway",
+            "gateway timeout",
             "timeout",
             "timed out",
             "connection",
@@ -552,13 +555,30 @@ def _fetch_mobile_wallet_status(
         tot_data if not tot_err and isinstance(tot_data, dict) else {},
         asset_data if not asset_err and isinstance(asset_data, dict) else {},
     )
+    ob_identity = ""
+    ob_tax = ""
+    if pp_status == "UNKNOWN" or kyc_st == "UNKNOWN":
+        ob_json, ob_err = _safe_catalog_dict(sdk, "mobile_payout_onboarding_v2")
+        if not ob_err and isinstance(ob_json, dict) and ob_json:
+            from .feature_suites import classify_paypal_status
+
+            cl = classify_paypal_status(onboarding_data=ob_json)
+            if pp_status == "UNKNOWN" and cl.get("paypal_status") not in ("", "UNKNOWN"):
+                pp_status = str(cl["paypal_status"])
+                pp_vi = str(cl.get("paypal_status_vi") or pp_vi)
+            ob_identity = str(cl.get("paypal_identity") or "")
+            ob_tax = str(cl.get("tax_info") or "")
+            if kyc_st == "UNKNOWN" and cl.get("state_kyc"):
+                kyc_st = str(cl["state_kyc"])
     report = PayoutWalletAuditReport(
         paypal_status=pp_status,
         paypal_status_vi=pp_vi,
+        paypal_identity=ob_identity,
         currency=eff_curr,
         balance=balance_val,
         balance_currency=eff_curr,
         state_kyc=kyc_st,
+        tax_info=ob_tax,
         raw_mywallet_v1=tot_data if isinstance(tot_data, dict) else {},
         raw_mywallet_v2=asset_data if isinstance(asset_data, dict) else {},
     )
@@ -3232,6 +3252,223 @@ def fetch_creator_campaigns_cli(sdk: TikTokSDK, *, live: bool = False) -> dict[s
     }
     out.update(classify_creator_errors(errors, any_available=any_live))
     return out
+
+
+_PAYOUT_PORTAL_ACTIONS: Final[frozenset[str]] = frozenset({"add", "remove", "manage"})
+_PAYOUT_FALLBACK_URL: Final[str] = "https://www.tiktok.com/tiktokstudio/monetization?lang=en"
+
+
+def _normalize_payout_business_line(raw: str) -> str:
+    norm = str(raw or "").strip().upper()
+    if norm in ("CREATOR_FUND", "SUBSCRIPTION", "LIVE_GIFT"):
+        return norm
+    return "CREATOR_FUND"
+
+
+def fetch_payout_wallet_cli(
+    sdk: TikTokSDK,
+    *,
+    business_line: str = "CREATOR_FUND",
+    include_pipo_details: bool = True,
+    account_id: str = "",
+) -> dict[str, Any]:
+    eff_bl = _normalize_payout_business_line(business_line)
+    eff_acc = str(account_id or getattr(sdk, "device_id", "") or "")
+    mobile_only = _is_mobile_only_mode()
+    errors: list[str] = []
+
+    ob_spec = "mobile_payout_onboarding_v2" if mobile_only else "webcast_payout_onboarding_v2"
+    ob_params = {"business_line": eff_bl} if mobile_only else {"business_line": eff_bl, "aid": "1988"}
+    ob_json, ob_step, ob_err = _safe_catalog_json(sdk, ob_spec, params=ob_params)
+    if ob_err:
+        errors.append(ob_err)
+
+    w1_json: dict[str, Any] = {}
+    w2_json: dict[str, Any] = {}
+    comp_json: dict[str, Any] = {}
+    w1_ok = False
+    w2_ok = False
+    mob_bal: float | None = None
+    mob_bal_curr = ""
+    if not mobile_only:
+        w1_raw, w1_step, _ = _safe_catalog_json(sdk, "webcast_mywallet_v1")
+        if w1_step["ok"]:
+            w1_json = w1_raw
+            w1_ok = True
+        w2_raw, w2_step, _ = _safe_catalog_json(sdk, "webcast_mywallet_v2")
+        if w2_step["ok"]:
+            w2_json = w2_raw
+            w2_ok = True
+        comp_raw, comp_step, _ = _safe_catalog_json(sdk, "webcast_compliance_kyc_detail")
+        if comp_step["ok"]:
+            comp_json = comp_raw
+    else:
+        tb_raw, tb_step, _ = _safe_catalog_json(sdk, "mobile_wallet_total_balance")
+        if tb_step["ok"]:
+            tb_data = tb_raw.get("data") if isinstance(tb_raw.get("data"), dict) else tb_raw
+            raw_amt = tb_data.get("total_balance") if isinstance(tb_data, dict) else None
+            try:
+                if raw_amt is not None and str(raw_amt).strip() != "":
+                    mob_bal = float(str(raw_amt).strip())
+                    w2_ok = True
+            except (TypeError, ValueError):
+                pass
+            if isinstance(tb_data, dict):
+                mob_bal_curr = str(tb_data.get("currency") or "").strip().upper()
+
+    raw_bind_url = ""
+    pipo_info: dict[str, Any] = {}
+    bind_ok = False
+    if include_pipo_details:
+        b_spec = "mobile_payout_bind_url_v1" if mobile_only else "webcast_payout_bind_url_v1"
+        b_params = (
+            {"user_type": "c", "business_line": eff_bl}
+            if mobile_only
+            else {"user_type": "c", "business_line": eff_bl, "aid": "1988"}
+        )
+        b_json, b_step, b_err = _safe_catalog_json(sdk, b_spec, params=b_params)
+        if b_step["ok"]:
+            bind_ok = True
+            from .feature_suites import _unwrap_pipo_data_dict
+
+            raw_bind_url = str(_unwrap_pipo_data_dict(b_json).get("binding_url") or "")
+            if raw_bind_url:
+                try:
+                    suite = getattr(sdk, "payout_wallet_suite", None)
+                    if suite is not None:
+                        pipo_info = suite.fetch_pipo_stored_pi_info(raw_bind_url)
+                except Exception as exc:
+                    errors.append(redact_proxy_url(str(exc)))
+        elif b_err and not ob_step["ok"]:
+            errors.append(b_err)
+
+    from .feature_suites import build_paypal_bind_url, classify_paypal_status, wallet_balance
+
+    any_available = bool(ob_step["ok"] or w1_ok or w2_ok or bind_ok or pipo_info)
+    classified = classify_paypal_status(
+        onboarding_data=ob_json if ob_step["ok"] else None,
+        pipo_pi_info=pipo_info if pipo_info else None,
+        mywallet_data=w1_json if w1_ok else None,
+        compliance_detail=comp_json if comp_json else None,
+    )
+    bal, bal_curr = wallet_balance(w2_json)
+    if bal is None and mob_bal is not None:
+        bal = mob_bal
+    if not bal_curr and mob_bal_curr:
+        bal_curr = mob_bal_curr
+    safe_bind_url = build_paypal_bind_url(raw_bind_url)
+    out: dict[str, Any] = {
+        "ok": any_available,
+        "account_id": eff_acc,
+        "business_line": eff_bl,
+        "paypal_status": str(classified.get("paypal_status") or "UNKNOWN"),
+        "paypal_status_vi": str(classified.get("paypal_status_vi") or "Chưa rõ"),
+        "paypal_identity": str(classified.get("paypal_identity") or ""),
+        "can_bind_paypal": bool(classified.get("can_bind_paypal", False)),
+        "has_bind_url": bool(safe_bind_url),
+        "is_kicked_reason": str(classified.get("is_kicked_reason") or ""),
+        "stored_instruments": list(classified.get("stored_instruments") or []),
+        "minimum_pay": classified.get("minimum_pay"),
+        "currency": str(classified.get("currency") or bal_curr or "USD"),
+        "balance": bal,
+        "balance_currency": bal_curr or str(classified.get("currency") or ""),
+        "kyc_status": str(classified.get("state_kyc") or ""),
+        "tax_info": str(classified.get("tax_info") or ""),
+        "message": "" if any_available else (errors[0] if errors else "Không kiểm tra được trạng thái thanh toán PayPal."),
+    }
+    out.update(classify_creator_errors(errors, any_available=any_available))
+    return out
+
+
+def fetch_payout_bind_url_cli(
+    sdk: TikTokSDK,
+    *,
+    action: str = "add",
+    business_line: str = "CREATOR_FUND",
+    language: str = "en",
+    account_id: str = "",
+) -> dict[str, Any]:
+    import urllib.parse
+
+    norm_action = str(action or "add").strip().lower()
+    if norm_action not in _PAYOUT_PORTAL_ACTIONS:
+        return {
+            "ok": False,
+            "action": norm_action,
+            "business_line": _normalize_payout_business_line(business_line),
+            "target_url": "",
+            "used_bind_url": False,
+            "host": "",
+            "message": f"Thao tác PayPal không hợp lệ: {norm_action}",
+        }
+
+    eff_bl = _normalize_payout_business_line(business_line)
+    eff_acc = str(account_id or getattr(sdk, "device_id", "") or "")
+    mobile_only = _is_mobile_only_mode()
+    errors: list[str] = []
+
+    b_spec = "mobile_payout_bind_url_v1" if mobile_only else "webcast_payout_bind_url_v1"
+    b_params = (
+        {"user_type": "c", "business_line": eff_bl}
+        if mobile_only
+        else {"user_type": "c", "business_line": eff_bl, "aid": "1988"}
+    )
+    b_json, b_step, b_err = _safe_catalog_json(sdk, b_spec, params=b_params)
+    b_http = _safe_int(b_step.get("http_status"))
+    if b_err:
+        if b_http >= 500 and f"http {b_http}" not in b_err.lower():
+            errors.append(f"HTTP {b_http}: {b_err}")
+        else:
+            errors.append(b_err)
+
+    from .feature_suites import _unwrap_pipo_data_dict, build_paypal_bind_url
+
+    raw_url = str(_unwrap_pipo_data_dict(b_json).get("binding_url") or "") if b_step["ok"] else ""
+    built_url = build_paypal_bind_url(raw_url, language=language or "en", aid="1988")
+    err_meta = classify_creator_errors(errors, any_available=bool(built_url))
+    if built_url:
+        host = urllib.parse.urlparse(built_url).hostname or ""
+        return {
+            "ok": True,
+            "account_id": eff_acc,
+            "action": norm_action,
+            "business_line": eff_bl,
+            "target_url": built_url,
+            "used_bind_url": True,
+            "host": host,
+            "message": "",
+            **err_meta,
+        }
+
+    if (
+        err_meta.get("session_expired")
+        or err_meta.get("rate_limited")
+        or err_meta.get("captcha_required")
+        or err_meta.get("transient_error")
+    ):
+        return {
+            "ok": False,
+            "account_id": eff_acc,
+            "action": norm_action,
+            "business_line": eff_bl,
+            "target_url": "",
+            "used_bind_url": False,
+            "host": "",
+            "message": errors[0] if errors else "Không kết nối được cổng thanh toán PayPal — vui lòng thử lại.",
+            **err_meta,
+        }
+
+    return {
+        "ok": True,
+        "account_id": eff_acc,
+        "action": norm_action,
+        "business_line": eff_bl,
+        "target_url": _PAYOUT_FALLBACK_URL,
+        "used_bind_url": False,
+        "host": "www.tiktok.com",
+        "message": "Kênh chưa mở liên kết cổng thanh toán trực tiếp — mở trang kiếm tiền TikTok.",
+        **err_meta,
+    }
 
 
 def json_dumps_pretty(payload: Any) -> str:

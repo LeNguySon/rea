@@ -2517,6 +2517,222 @@ def test_rewards_hardening_guards_fail_closed_on_waf_status4_can_quit_false_and_
     assert diag_res["session_expired"] is True
 
 
+def test_payout_wallet_status_cli_parses_pipo_instruments_kicked_and_strips_jwt() -> None:
+    import base64
+    from src.creator_cli_ops import fetch_payout_bind_url_cli, fetch_payout_wallet_cli
+
+    hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').rstrip(b"=").decode()
+    body = base64.urlsafe_b64encode(b'{"mainact":"M1988","subact":"U7788"}').rstrip(b"=").decode()
+    secret_jwt = f"{hdr}.{body}.sig_secret_jwt_token"
+    raw_bind = (
+        f"https://eu.pipopay.com/pipo_fe/payout/next/init"
+        f"?country_code=US&fp_scene_tn=scene_abc&fp_token={secret_jwt}"
+    )
+
+    pipo_posts: list[dict[str, object]] = []
+
+    class _PayoutClient(_FakeClient):
+        def execute(self, req: dict[str, object]):
+            pipo_posts.append(dict(req))
+            url = str(req.get("url") or "")
+            if "get_session_by_token" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={"result_code": "success", "fp_session_id": "FP_SESS_SECRET_999"},
+                    error="",
+                )
+            return SimpleNamespace(
+                status_code=200,
+                json_data={
+                    "response": {
+                        "result_code": "success",
+                        "data": {
+                            "avaliable_stored_payment_method_details": [
+                                {
+                                    "payment_method": "PAYPALWALLET",
+                                    "instrument_id": "pi_pp_001",
+                                    "status": 1,
+                                    "is_default": True,
+                                    "masked_identity": "creator.live@gmail.com",
+                                }
+                            ],
+                            "unavaliable_stored_payment_method_details": [
+                                {
+                                    "payment_method": "PAYPALWALLET",
+                                    "instrument_id": "pi_pp_old",
+                                    "status": 6,
+                                    "masked_identity": "old***@yahoo.com",
+                                }
+                            ],
+                            "available_cashier_payment_methods": [
+                                {
+                                    "payment_method": "PAYPALWALLET",
+                                    "payment_method_vo": {
+                                        "min_withdraw_amount": "10",
+                                        "payment_currency": "USD",
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                },
+                error="",
+            )
+
+    from src.feature_suites import TikTokPayoutWalletAndPipoSuite
+
+    class _PayoutSdk(_FakeSdk):
+        def __init__(self) -> None:
+            super().__init__()
+            self.client = _PayoutClient()
+            self.payout_wallet_suite = TikTokPayoutWalletAndPipoSuite(self)
+
+        def call_catalog(self, name: str, **_kw):
+            if name in ("mobile_payout_onboarding_v2", "webcast_payout_onboarding_v2"):
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "status_code": 0,
+                        "data": {
+                            "pi_bind_status": 1,
+                            "default_pi_status": 0,
+                            "masked_instrument_identity": "cr***@gmail.com",
+                            "kyc_status": 4,
+                            "user_tax_status": 1,
+                            "tax_type": "W9",
+                        },
+                    },
+                    headers={},
+                    error="",
+                )
+            if name in ("mobile_payout_bind_url_v1", "webcast_payout_bind_url_v1"):
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={"status_code": 0, "data": {"binding_url": raw_bind}},
+                    headers={},
+                    error="",
+                )
+            if name == "webcast_mywallet_v2":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={"status_code": 0, "data": {"live_earnings_info": {"balance": "42.50", "currency": "USD"}}},
+                    headers={},
+                    error="",
+                )
+            return SimpleNamespace(status_code=200, json_data={"status_code": 0, "data": {}}, headers={}, error="")
+
+    sdk = _PayoutSdk()
+    with patch("src.creator_cli_ops._is_mobile_only_mode", return_value=True):
+        st = fetch_payout_wallet_cli(sdk, account_id="acc_12")  # type: ignore[arg-type]
+
+    assert st["ok"] is True
+    assert st["paypal_status"] == "KICKED"
+    assert len(st["stored_instruments"]) == 2
+    assert any(it["instrument_id"] == "pi_pp_001" and it["masked_identity"] == "cr***@gmail.com" and it["is_primary"] for it in st["stored_instruments"])
+    assert any(it["instrument_id"] == "pi_pp_old" and it["status"] == "KICKED" for it in st["stored_instruments"])
+    assert st["minimum_pay"] == 10.0
+    assert st["currency"] == "USD"
+    assert st["kyc_status"] == "Yes"
+    assert "W9" in st["tax_info"]
+    serialized = json.dumps(st)
+    assert secret_jwt not in serialized
+    assert "FP_SESS_SECRET_999" not in serialized
+    assert "creator.live@gmail.com" not in serialized
+    for post in pipo_posts:
+        hdrs = {k.lower(): v for k, v in dict(post.get("headers") or {}).items()}
+        assert hdrs.get("cookie", "") == ""
+
+    with patch("src.creator_cli_ops._is_mobile_only_mode", return_value=True):
+        bu = fetch_payout_bind_url_cli(sdk, action="remove", account_id="acc_12")  # type: ignore[arg-type]
+    assert bu["ok"] is True
+    assert bu["action"] == "remove"
+    assert bu["used_bind_url"] is True
+    assert bu["host"] == "eu.pipopay.com"
+    assert "aid=1988" in bu["target_url"]
+    assert "page_enter_from=payout_onboarding" in bu["target_url"]
+
+    bad_act = fetch_payout_bind_url_cli(sdk, action="steal_wallet")  # type: ignore[arg-type]
+    assert bad_act["ok"] is False
+
+
+def test_legacy_cli_creator_payout_subcommands_dispatch_cleanly() -> None:
+    import io
+    from contextlib import redirect_stdout
+    from src.legacy_cli_compat import dispatch_legacy_cli_command
+
+    parser = _build_parser()
+    sdk = _FakeSdk()
+
+    buf = io.StringIO()
+    args = parser.parse_args(["tiktok-creator", "payout", "--action", "status", "--json"])
+    with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk), patch(
+        "src.creator_cli_ops.fetch_payout_wallet_cli",
+        return_value={"ok": True, "paypal_status": "UNBOUND", "stored_instruments": []},
+    ), redirect_stdout(buf):
+        rc = dispatch_legacy_cli_command(args)
+    assert rc == 0
+    assert json.loads(buf.getvalue())["paypal_status"] == "UNBOUND"
+
+    buf2 = io.StringIO()
+    args2 = parser.parse_args(["tiktok-creator", "payout", "--action", "bind-url", "--portal-action", "add", "--json"])
+    with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk), patch(
+        "src.creator_cli_ops.fetch_payout_bind_url_cli",
+        return_value={"ok": True, "action": "add", "used_bind_url": True, "host": "eu.pipopay.com", "target_url": "https://eu.pipopay.com/pipo_fe/payout/next/init?aid=1988"},
+    ), redirect_stdout(buf2):
+        rc2 = dispatch_legacy_cli_command(args2)
+    assert rc2 == 0
+    assert json.loads(buf2.getvalue())["used_bind_url"] is True
+
+
+def test_payout_security_ssrf_mobile_only_and_instrument_classification_guards() -> None:
+    from src.api_catalog import get_api_spec
+    from src.creator_cli_ops import fetch_payout_bind_url_cli
+    from src.feature_suites import (
+        build_paypal_bind_url,
+        extract_stored_payout_instruments,
+        is_allowed_pipo_host,
+    )
+
+    for bad in (
+        "https://evil.com\\.pipopay.com/pipo_fe/payout/next/init",
+        "https://eu.pipopay.com:8443/pipo_fe/payout/next/init",
+        "https://user:pass@eu.pipopay.com/pipo_fe/payout/next/init",
+        "http://eu.pipopay.com/pipo_fe/payout/next/init",
+    ):
+        assert build_paypal_bind_url(bad) == "", f"must reject {bad}"
+    assert is_allowed_pipo_host("evil.com\\.pipopay.com") is False
+
+    insts = extract_stored_payout_instruments(
+        {
+            "available_stored_payment_method_details": [
+                {"instrument_id": "dup_1", "payment_method": "PAYPALWALLET", "status": 1, "masked_identity": "a***@g.com"},
+                {"instrument_id": "unk_1", "payment_method": "", "status": 1, "masked_identity": "card-1"},
+            ],
+            "unavailable_stored_payment_method_details": [
+                {"instrument_id": "dup_1", "payment_method": "PAYPALWALLET", "status": 6, "masked_identity": "a***@g.com"},
+            ],
+        }
+    )
+    by_id = {it["instrument_id"]: it for it in insts}
+    assert by_id["dup_1"]["status"] == "KICKED"
+    assert by_id["unk_1"]["payment_method"] == ""
+    assert by_id["unk_1"]["is_paypal"] is False
+
+    seen_specs: list[str] = []
+
+    class _TransientSdk(_FakeSdk):
+        def call_catalog(self, name: str, **_kw):
+            seen_specs.append(name)
+            return SimpleNamespace(status_code=503, json_data={}, headers={}, error="503 Service Unavailable")
+
+    with patch("src.creator_cli_ops._is_mobile_only_mode", return_value=True):
+        res = fetch_payout_bind_url_cli(_TransientSdk(), action="add", account_id="99")  # type: ignore[arg-type]
+    assert res["ok"] is False
+    assert res["transient_error"] is True
+    for sp in seen_specs:
+        assert get_api_spec(sp).host_type != "webcast_web"
+
+
 
 
 

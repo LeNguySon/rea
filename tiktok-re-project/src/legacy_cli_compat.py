@@ -1387,6 +1387,16 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     _add_creator_net_args(p_cvrest)
     p_cvrest.add_argument("--json", action="store_true")
 
+    p_cpay = sub_cr.add_parser("payout", help="Check PayPal payout instruments or fetch PIPO bind/manage URL")
+    p_cpay.add_argument("--action", choices=["status", "bind-url"], default="status")
+    p_cpay.add_argument("--portal-action", choices=["add", "remove", "manage"], default="add")
+    p_cpay.add_argument("--business-line", type=str, default="CREATOR_FUND")
+    p_cpay.add_argument("--language", type=str, default="en")
+    p_cpay.add_argument("--skip-pipo", action="store_true")
+    p_cpay.add_argument("--account-id", type=str, default="")
+    _add_creator_net_args(p_cpay)
+    p_cpay.add_argument("--json", action="store_true")
+
     # 16. Developer CLI extensions (`tiktok-register`, `tiktok-2fa`, `tiktok-exec`, `tiktok-vm`, `cookie-jar`, `session-tickets`, `config`, `console`, `synthesize`)
     reg_p = sub.add_parser("tiktok-register", help="Execute live/mock device registration handshake (Legacy CLI)")
     reg_p.add_argument("--profile-id", type=str, default="prof-dev-01")
@@ -2493,6 +2503,35 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             _attach_rotated_mobile_session_fields(enroll_out, sdk)
             print(json_dumps_pretty(enroll_out))
             return 0 if enroll_out.get("ok") else 1
+        if subact == "payout":
+            from .creator_cli_ops import (
+                fetch_payout_bind_url_cli,
+                fetch_payout_wallet_cli,
+                json_dumps_pretty,
+            )
+            from .sdk import _attach_rotated_mobile_session_fields
+
+            payout_action = str(getattr(args, "action", "status") or "status").strip().lower()
+            bl = str(getattr(args, "business_line", "CREATOR_FUND") or "CREATOR_FUND")
+            acc = getattr(args, "account_id", "") or sdk.device_id
+            if payout_action == "bind-url":
+                pay_out = fetch_payout_bind_url_cli(
+                    sdk,
+                    action=str(getattr(args, "portal_action", "add") or "add"),
+                    business_line=bl,
+                    language=str(getattr(args, "language", "en") or "en"),
+                    account_id=acc,
+                )
+            else:
+                pay_out = fetch_payout_wallet_cli(
+                    sdk,
+                    business_line=bl,
+                    include_pipo_details=not bool(getattr(args, "skip_pipo", False)),
+                    account_id=acc,
+                )
+            _attach_rotated_mobile_session_fields(pay_out, sdk)
+            print(json_dumps_pretty(pay_out))
+            return 0 if pay_out.get("ok") else 1
         if subact == "reapply":
             from .creator_cli_ops import enroll_creator_program_cli, json_dumps_pretty
             from .sdk import _attach_rotated_mobile_session_fields
