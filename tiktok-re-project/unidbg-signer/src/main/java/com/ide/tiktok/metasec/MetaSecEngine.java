@@ -1186,6 +1186,86 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         return res != null ? res.longValue() : 0L;
     }
 
+    public Map<String, Object> probeArm64VirtualCounterSemantics() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        this.lockUnicorn();
+        try {
+            synchronized (this) {
+                if (this.emulator == null) {
+                    out.put("status", "NOT_TRIGGERED");
+                    return out;
+                }
+                Memory mem = this.emulator.getMemory();
+                com.github.unidbg.arm.backend.Backend bk = this.emulator.getBackend();
+                boolean isDynarmic = bk instanceof com.github.unidbg.arm.backend.DynarmicBackend;
+                com.github.unidbg.pointer.UnidbgPointer scratch = mem.mmap(
+                        4096,
+                        unicorn.UnicornConst.UC_PROT_READ | unicorn.UnicornConst.UC_PROT_WRITE);
+                if (scratch == null) {
+                    out.put("status", "NOT_TRIGGERED");
+                    return out;
+                }
+                try {
+                    byte[] code = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                            .putInt(0xD53BE000) // mrs x0, cntfrq_el0
+                            .putInt(0xD65F03C0) // ret
+                            .putInt(0xD53BE040) // mrs x0, cntvct_el0
+                            .putInt(0xD65F03C0) // ret
+                            .array();
+                    bk.mem_write(scratch.peer, code);
+                    mem.mprotect(scratch.peer, 4096, unicorn.UnicornConst.UC_PROT_READ | unicorn.UnicornConst.UC_PROT_EXEC);
+                    long cntfrq = invokeJniEfunc(scratch.peer);
+                    if (isDynarmic) {
+                        // Dynarmic implements CNTFRQ_EL0 (600 MHz) natively, but its C++ InterpreterFallback
+                        // unconditionally aborts the process on MRS CNTVCT_EL0; report this gap without crashing.
+                        out.put("status", "FAIL");
+                        out.put("backend", "dynarmic");
+                        out.put("cntfrq_hz", cntfrq);
+                        out.put("samples", List.of());
+                        out.put("non_zero", false);
+                        out.put("error", "dynarmic InterpreterFallback aborts on MRS CNTVCT_EL0");
+                        return out;
+                    }
+                    List<Long> samples = new ArrayList<>(5);
+                    for (int i = 0; i < 5; i++) {
+                        long tick = invokeJniEfunc(scratch.peer + 8L);
+                        samples.add(tick);
+                        if (i < 4) {
+                            try {
+                                Thread.sleep(1L);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    }
+                    boolean mono = true;
+                    for (int i = 1; i < samples.size(); i++) {
+                        if (samples.get(i) < samples.get(i - 1)) {
+                            mono = false;
+                            break;
+                        }
+                    }
+                    boolean nonZero = cntfrq > 0L && samples.get(samples.size() - 1) > 0L;
+                    boolean advances = samples.get(samples.size() - 1) > samples.get(0);
+                    out.put("status", (nonZero && mono && advances) ? "PASS" : "FAIL");
+                    out.put("backend", "unicorn2");
+                    out.put("cntfrq_hz", cntfrq);
+                    out.put("samples", samples);
+                    out.put("non_zero", nonZero);
+                    return out;
+                } catch (Throwable err) {
+                    out.put("status", "FAIL");
+                    out.put("error", String.valueOf(err.getMessage()));
+                    return out;
+                } finally {
+                    mem.munmap(scratch.peer, 4096);
+                }
+            }
+        } finally {
+            this.unlockUnicorn();
+        }
+    }
+
     private static long parseKhronosHeader(Map<String, String> headers) {
         if (headers == null) {
             return System.currentTimeMillis() / 1000L;

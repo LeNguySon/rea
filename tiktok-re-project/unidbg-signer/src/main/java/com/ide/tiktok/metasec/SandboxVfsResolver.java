@@ -228,6 +228,7 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             case "/proc/self/status" -> buildProcSelfStatus(this.profile);
             case "/proc/self/cgroup" -> ("0::/uid_" + this.profile.effectiveUid() + "/pid_" + this.profile.effectivePid() + "\n").getBytes(StandardCharsets.UTF_8);
             case "/proc/self/cmdline" -> (this.profile.packageName + "\0").getBytes(StandardCharsets.UTF_8);
+            case "/proc/cmdline" -> buildProcCmdline(this.profile);
             case "/proc/self/wchan" -> "0\n".getBytes(StandardCharsets.UTF_8);
             case "/proc/version" -> buildProcVersion(this.profile);
             case "/proc/meminfo" -> buildProcMeminfo(this.profile);
@@ -752,6 +753,18 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                 + "Seccomp:\t2\n"
                 + "NoNewPrivs:\t1\n";
         return status.getBytes(StandardCharsets.UTF_8);
+    }
+
+    public static byte[] buildProcCmdline(DeviceProfileConfig p) {
+        String fp = (p != null && p.fingerprint != null && !p.fingerprint.isBlank())
+                ? p.fingerprint
+                : "POCO/marble_global/marble:13/TKQ1.221114.001/V14.0.8.0.TMRMIXM:user/release-keys";
+        String hw = (p != null && p.hardware != null && !p.hardware.isBlank()) ? p.hardware : "qcom";
+        String cmd = "stack_depot_disable=on kasan=off androidboot.verifiedbootstate=green "
+                + "androidboot.flash.locked=1 androidboot.vbmeta.device_state=locked "
+                + "androidboot.hardware=" + hw + " swinfo.fingerprint=" + fp
+                + " bootconfig rootwait ro init=/init\n";
+        return cmd.getBytes(StandardCharsets.UTF_8);
     }
 
     public static IOResolver<AndroidFileIO> createAndroidFilesIoResolver(

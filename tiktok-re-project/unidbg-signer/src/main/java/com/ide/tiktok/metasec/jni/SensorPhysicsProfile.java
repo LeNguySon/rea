@@ -105,6 +105,7 @@ public final class SensorPhysicsProfile {
     private final float[] currentMag = new float[] { -38.5f, -18.0f, 23.5f };
     private long prngState;
     private double accelStd = 0.009;
+    private double gyroStd = 0.0011;
     private double accelGravityNorm = GRAVITY_EARTH;
     private double basePitchRad;
     private double baseRollRad;
@@ -158,9 +159,12 @@ public final class SensorPhysicsProfile {
     private void seedSamples(List<SensorSample> samples) {
         double sumSq = 0.0;
         int accDiffCnt = 0;
+        double gyroSumSq = 0.0;
+        int gyroDiffCnt = 0;
         int accMeanCnt = 0;
         double sumAx = 0.0, sumAy = 0.0, sumAz = 0.0;
         float[] prevAcc = null;
+        float[] prevGyro = null;
         float[] lastGravSample = null;
         for (SensorSample s : samples) {
             if (s == null || s.values() == null || s.values().length == 0) {
@@ -189,6 +193,15 @@ public final class SensorPhysicsProfile {
                 } else if (s.sensorType() == TYPE_MAGNETIC_FIELD) {
                     System.arraycopy(s.values(), 0, this.baseMag, 0, 3);
                     System.arraycopy(s.values(), 0, this.currentMag, 0, 3);
+                } else if (s.sensorType() == TYPE_GYROSCOPE || s.sensorType() == TYPE_GYROSCOPE_UNCALIBRATED) {
+                    if (prevGyro != null) {
+                        double gx = s.values()[0] - prevGyro[0];
+                        double gy = s.values()[1] - prevGyro[1];
+                        double gz = s.values()[2] - prevGyro[2];
+                        gyroSumSq += (gx * gx + gy * gy + gz * gz) / 6.0;
+                        gyroDiffCnt++;
+                    }
+                    prevGyro = s.values();
                 }
             }
         }
@@ -213,6 +226,9 @@ public final class SensorPhysicsProfile {
         if (accDiffCnt > 0) {
             this.accelStd = clamp(Math.sqrt(sumSq / accDiffCnt), 0.005, 0.022);
         }
+        if (gyroDiffCnt > 0 && gyroSumSq > 1e-12) {
+            this.gyroStd = clamp(Math.sqrt(gyroSumSq / gyroDiffCnt), 0.0005, 0.0030);
+        }
     }
 
     private void syncAnglesFromGravity(float[] g) {
@@ -235,9 +251,9 @@ public final class SensorPhysicsProfile {
 
     private void advanceStep() {
         // Stationary MEMS thermal noise + weak mean-reverting hand micro-tremor (no RW drift / FFT spikes)
-        this.lastGyro[0] = (float) (0.0014 * nextGaussianUnit());
-        this.lastGyro[1] = (float) (0.0012 * nextGaussianUnit());
-        this.lastGyro[2] = (float) (0.0009 * nextGaussianUnit());
+        this.lastGyro[0] = (float) (this.gyroStd * nextGaussianUnit());
+        this.lastGyro[1] = (float) (0.9 * this.gyroStd * nextGaussianUnit());
+        this.lastGyro[2] = (float) (0.75 * this.gyroStd * nextGaussianUnit());
         this.pitchRad = clamp(this.basePitchRad + 0.00025 * nextGaussianUnit(), -1.25, 1.25);
         this.rollRad = clamp(this.baseRollRad + 0.00025 * nextGaussianUnit(), -1.00, 1.00);
         this.yawRad = this.baseYawRad + 0.0010 * nextGaussianUnit();
@@ -408,41 +424,46 @@ public final class SensorPhysicsProfile {
     }
 
     private float[] computeQuaternion() {
-        double ax = this.lastAccel[0], ay = this.lastAccel[1], az = this.lastAccel[2];
-        double mx0 = this.currentMag[0], my0 = this.currentMag[1], mz0 = this.currentMag[2];
-        double ex = ay * mz0 - az * my0, ey = az * mx0 - ax * mz0, ez = ax * my0 - ay * mx0;
-        double h = Math.sqrt(ex * ex + ey * ey + ez * ez);
+        return computeQuaternionFrom(this.lastAccel, this.currentMag);
+    }
+
+    public static float[] computeQuaternionFrom(float[] accel, float[] mag) {
+        double ax = accel[0], ay = accel[1], az = accel[2];
+        double mx0 = mag[0], my0 = mag[1], mz0 = mag[2];
+        // AOSP SensorManager.getRotationMatrix: H = M x A (East), M_norm = A x H (North)
+        double hx = my0 * az - mz0 * ay, hy = mz0 * ax - mx0 * az, hz = mx0 * ay - my0 * ax;
+        double h = Math.sqrt(hx * hx + hy * hy + hz * hz);
         double an = Math.sqrt(ax * ax + ay * ay + az * az);
         if (h < 1e-6 || an < 1e-6) {
             return new float[] { 0.0f, 0.0f, 0.0f, 1.0f, 0.04f };
         }
-        ex /= h; ey /= h; ez /= h;
+        hx /= h; hy /= h; hz /= h;
         ax /= an; ay /= an; az /= an;
-        double mx = ay * ez - az * ey, my = az * ex - ax * ez, mz = ax * ey - ay * ex;
-        double tr = ex + my + az;
+        double mx = ay * hz - az * hy, my = az * hx - ax * hz, mz = ax * hy - ay * hx;
+        double tr = hx + my + az;
         double qw, qx, qy, qz;
         if (tr > 0.0) {
             double s = Math.sqrt(tr + 1.0) * 2.0;
             qw = 0.25 * s;
             qx = (ay - mz) / s;
-            qy = (ez - ax) / s;
-            qz = (mx - ey) / s;
-        } else if (ex > my && ex > az) {
-            double s = Math.sqrt(1.0 + ex - my - az) * 2.0;
+            qy = (hz - ax) / s;
+            qz = (mx - hy) / s;
+        } else if (hx > my && hx > az) {
+            double s = Math.sqrt(1.0 + hx - my - az) * 2.0;
             qw = (ay - mz) / s;
             qx = 0.25 * s;
-            qy = (ey + mx) / s;
-            qz = (ez + ax) / s;
+            qy = (hy + mx) / s;
+            qz = (hz + ax) / s;
         } else if (my > az) {
-            double s = Math.sqrt(1.0 + my - ex - az) * 2.0;
-            qw = (ez - ax) / s;
-            qx = (ey + mx) / s;
+            double s = Math.sqrt(1.0 + my - hx - az) * 2.0;
+            qw = (hz - ax) / s;
+            qx = (hy + mx) / s;
             qy = 0.25 * s;
             qz = (mz + ay) / s;
         } else {
-            double s = Math.sqrt(1.0 + az - ex - my) * 2.0;
-            qw = (mx - ey) / s;
-            qx = (ez + ax) / s;
+            double s = Math.sqrt(1.0 + az - hx - my) * 2.0;
+            qw = (mx - hy) / s;
+            qx = (hz + ax) / s;
             qy = (mz + ay) / s;
             qz = 0.25 * s;
         }

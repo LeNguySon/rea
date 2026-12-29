@@ -253,6 +253,14 @@ public final class SignContractTest {
                     SessionFixtureHydrator4842.hasHydratedCoreTags(argusHyd),
                     "48.4.2 hydrated X-Argus must contain f20='0', f21=369, and core tags [16,18,19,24,26,27,32]"
             );
+
+            // 10. S7 /proc/cmdline & S3 ARM64 CNTFRQ_EL0/CNTVCT_EL0 probe (Dynarmic honest FAIL without abort, 0 RWX)
+            var cmdlineRes = vfs.resolve(null, "/proc/cmdline", 0);
+            assertTrue(cmdlineRes != null && cmdlineRes.io != null, "S7 /proc/cmdline must resolve");
+            var dynCntRes = cowEng.probeArm64VirtualCounterSemantics();
+            assertEquals("FAIL", String.valueOf(dynCntRes.get("status")), "Dynarmic CNTVCT_EL0 gap reported honestly");
+            assertEquals("dynarmic", String.valueOf(dynCntRes.get("backend")), "Dynarmic backend recorded");
+            assertEquals(600_000_000L, dynCntRes.get("cntfrq_hz"), "Dynarmic CNTFRQ_EL0 reads 600 MHz");
         }
 
         System.out.println("SignContractTest: ALL ASSERTIONS PASSED");
