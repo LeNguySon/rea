@@ -112,6 +112,7 @@ public final class DeviceProfileConfig {
     public java.util.List<Map<String, Object>> thermalZones = new java.util.ArrayList<>();
     public java.util.List<String> inputDevices = new java.util.ArrayList<>();
     public java.util.List<Map<String, Object>> cpuPolicies = new java.util.ArrayList<>();
+    public boolean offlineSessionFixture4842 = false;
 
     public DeviceProfileConfig copy() {
         return fromMap(this.toJsonObject());
@@ -344,6 +345,12 @@ public final class DeviceProfileConfig {
                     obj,
                     obj.has("buildDateUtc") ? "buildDateUtc" : "build_date_utc",
                     this.buildDateUtc);
+        }
+        if (obj.has("offlineSessionFixture4842") || obj.has("offline_session_fixture_4842")) {
+            String key = obj.has("offlineSessionFixture4842")
+                    ? "offlineSessionFixture4842"
+                    : "offline_session_fixture_4842";
+            this.offlineSessionFixture4842 = obj.get(key).asBoolean(this.offlineSessionFixture4842);
         }
         if (obj.has("ramTotalKb") || obj.has("ram_total_kb")) {
             long rawRam = longVal(
@@ -1032,6 +1039,9 @@ public final class DeviceProfileConfig {
         m.put("glVersion", this.glVersion);
         m.put("selinux", this.selinuxMode);
         m.put("refreshRate", this.refreshRate);
+        if (this.offlineSessionFixture4842) {
+            m.put("offlineSessionFixture4842", true);
+        }
         m.put("sensorInventory", this.sensorInventory == null ? java.util.List.of() : new java.util.ArrayList<>(this.sensorInventory));
         if (this.sensors != null && !this.sensors.isEmpty()) {
             java.util.List<Map<String, Object>> sl = new java.util.ArrayList<>();

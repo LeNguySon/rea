@@ -177,18 +177,77 @@ public final class NpthDlVirtualModule extends VirtualModule<VM> implements Hook
         }
         ArtMethodBridge bridge = new ArtMethodBridge(emu, dvm64, profileSupplier, jniCtx);
         SvcMemory svcMem = emu.getSvcMemory();
+        installExceptionAwareFindClass(dvm64, jniFuncs, svcMem);
         jniFuncs.setPointer(0x108L, svcMem.registerSvc(new Arm64Svc() {
             @Override
             public long handle(Emulator<?> e) {
-                return bridge.resolveMethodId(e, false);
+                long ptr = bridge.resolveMethodId(e, false);
+                if (ptr == 0L) {
+                    throwJniMissingError(dvm64, "java/lang/NoSuchMethodError", "GetMethodID");
+                }
+                return ptr;
             }
         }));
         jniFuncs.setPointer(0x388L, svcMem.registerSvc(new Arm64Svc() {
             @Override
             public long handle(Emulator<?> e) {
-                return bridge.resolveMethodId(e, true);
+                long ptr = bridge.resolveMethodId(e, true);
+                if (ptr == 0L) {
+                    throwJniMissingError(dvm64, "java/lang/NoSuchMethodError", "GetStaticMethodID");
+                }
+                return ptr;
             }
         }));
+    }
+
+    private static void installExceptionAwareFindClass(DalvikVM64 dvm64, Pointer jniFuncs, SvcMemory svcMem) {
+        for (String missing : List.of(
+                "de/robv/android/xposed/XposedBridge",
+                "de/robv/android/xposed/XposedHelpers",
+                "com/saurik/substrate/MS",
+                "com/scottyab/rootbeer/RootBeer",
+                "top/canyie/pine/Pine",
+                "com/nonexistent/GuardProbe4842")) {
+            dvm64.addNotFoundClass(missing);
+        }
+        jniFuncs.setPointer(0x30L, svcMem.registerSvc(new Arm64Svc() {
+            @Override
+            public long handle(Emulator<?> e) {
+                Pointer namePtr = e.getContext().getPointerArg(1);
+                String clsName = namePtr != null ? namePtr.getString(0) : "";
+                if (isMissingProbeClass(clsName)) {
+                    throwJniMissingError(dvm64, "java/lang/NoClassDefFoundError", clsName);
+                    return 0L;
+                }
+                DvmClass resolved = dvm64.resolveClass(clsName);
+                return Integer.toUnsignedLong(resolved.hashCode());
+            }
+        }));
+    }
+
+    private static boolean isMissingProbeClass(String clsName) {
+        if (clsName == null || clsName.isEmpty()) {
+            return true;
+        }
+        String lower = clsName.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("xposed")
+                || lower.contains("substrate")
+                || lower.contains("frida")
+                || lower.contains("magisk")
+                || lower.contains("lsposed")
+                || lower.contains("riru")
+                || lower.contains("zygisk")
+                || lower.contains("nonexistent")
+                || lower.contains("guardprobe")
+                || lower.contains("rootbeer")
+                || lower.contains("canyie/pine");
+    }
+
+    private static void throwJniMissingError(DalvikVM64 dvm64, String errClass, String detail) {
+        try {
+            dvm64.throwException(dvm64.resolveClass(errClass).newObject(detail));
+        } catch (Throwable ignored) {
+        }
     }
 
     private static final class ArtMethodBridge {

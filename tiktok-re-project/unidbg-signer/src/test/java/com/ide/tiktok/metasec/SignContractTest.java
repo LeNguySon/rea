@@ -225,6 +225,34 @@ public final class SignContractTest {
                             && MetaSecEngine.hasSignHeadersPresent(hA2),
                     "A1/B/A2 headers generated");
             assertTrue(!hA1.getOrDefault("X-Argus", hA1.getOrDefault("x-argus", "")).equals(hB.getOrDefault("X-Argus", hB.getOrDefault("x-argus", ""))), "Device B Argus differs");
+
+            // 9. TDD RED: S1 (high-48-bit 2-boot ASLR + SDK 33), S5 (JNI missing-class exception), and 48.4.2 offline hydration
+            assertTrue(cowEng.getModuleBase() > 0x1_0000_0000L, "S1 module_base must be > 4 GiB");
+            assertTrue(cowEng.getStackBase() > 0x1_0000_0000L, "S1 stack_base must be > 4 GiB");
+            assertEquals(33, cowEng.getLibraryResolverSdk(), "S1 resolver_sdk must be 33");
+            assertTrue(cowEng.probeMissingJniExceptionSemantics(), "S5 missing FindClass/GetMethodID sets and clears JNI exception");
+
+            try (MetaSecEngine secondBoot = new MetaSecEngine(activeRef::get, "dynarmic", "48.4.2")) {
+                assertTrue(
+                        secondBoot.getModuleBase() != cowEng.getModuleBase(),
+                        "S1 2-boot ASLR must randomize module base"
+                );
+            }
+
+            DeviceProfileConfig hydratedProf = profA.copy();
+            hydratedProf.secDeviceToken = "AmgJ_redacted_offline_sdi_token_48_4_2";
+            hydratedProf.offlineSessionFixture4842 = true;
+            var hHydrated = cowEng.signWithProfile(
+                    hydratedProf,
+                    "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719",
+                    new String[0]
+            );
+            assertTrue(MetaSecEngine.hasSignHeadersPresent(hHydrated), "48.4.2 offline hydrated headers present");
+            String argusHyd = hHydrated.getOrDefault("X-Argus", hHydrated.getOrDefault("x-argus", ""));
+            assertTrue(
+                    SessionFixtureHydrator4842.hasHydratedCoreTags(argusHyd),
+                    "48.4.2 hydrated X-Argus must contain f20='0', f21=369, and core tags [16,18,19,24,26,27,32]"
+            );
         }
 
         System.out.println("SignContractTest: ALL ASSERTIONS PASSED");

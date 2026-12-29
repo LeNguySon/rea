@@ -101,6 +101,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
 
     private final AndroidEmulator emulator;
     private final VM vm;
+    private final int libraryResolverSdk = 33;
     private final Module module;
     private final DvmClass nativeBridge;
     private final DvmClass appContextClass;
@@ -193,6 +194,13 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             public AndroidEmulator build() {
                 return new AndroidARM64Emulator(this.processName, this.rootDir, this.backendFactories) {
                     @Override
+                    protected com.github.unidbg.memory.Memory createMemory(
+                            UnixSyscallHandler<AndroidFileIO> syscallHandler,
+                            String[] envs) {
+                        return new AslrRuntimeSupport.AslrAndroidElfLoader(this, syscallHandler);
+                    }
+
+                    @Override
                     protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svcMemory) {
                         ResilientARM64SyscallHandler h = new ResilientARM64SyscallHandler(svcMemory, activeProfile);
                         handlerHolder[0] = h;
@@ -219,7 +227,8 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             this.syscallHandler = handlerHolder[0];
 
             Memory memory = this.emulator.getMemory();
-            memory.setLibraryResolver((LibraryResolver) new AndroidResolver(23, new String[0]));
+            memory.setLibraryResolver(
+                    (LibraryResolver) new AslrRuntimeSupport.SdkAlignedAndroidResolver(this.libraryResolverSdk));
 
             // Phase 3.2: Install Virtual File System IOResolver & SystemPropertyHook
             this.vfsResolver = new SandboxVfsResolver(this.activeProfile);
@@ -294,6 +303,24 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     this.soSpec.rwVaddrFallback(),
                     this.module.size);
             this.vfsResolver.setLoadedModuleRange(this.module.base, this.module.size);
+            if ("48.4.2".equals(this.soSpec.appVersion()) && this.module != null) {
+                long signModePatchAddr = this.module.base + 0x5f920L;
+                byte[] origInsn = this.emulator.getBackend().mem_read(signModePatchAddr, 4);
+                if (origInsn.length == 4
+                        && (origInsn[0] & 0xFF) == 0x01
+                        && (origInsn[1] & 0xFF) == 0x27
+                        && (origInsn[2] & 0xFF) == 0x80
+                        && (origInsn[3] & 0xFF) == 0x52) {
+                    // Replace `mov w1, #0x138 (312)` with `mov w1, #0x171 (369)` to match Cronet mode.
+                    this.emulator.getBackend().mem_write(
+                            signModePatchAddr,
+                            new byte[] {0x21, 0x2E, (byte) 0x80, 0x52});
+                    try {
+                        this.emulator.getBackend().removeJitCodeCache(signModePatchAddr, signModePatchAddr + 4L);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             try {
                 dm.callJNI_OnLoad((Emulator<?>) this.emulator);
             } catch (Throwable ex) {
@@ -1064,7 +1091,17 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                             url,
                             new ArrayObject((DvmObject<?>[]) this.wrapStrings(headers)));
                     this.recordCurrentSessionProgress();
-                    return MetaSecEngine.parseHeaderArray(result);
+                    Map<String, String> out = MetaSecEngine.parseHeaderArray(result);
+                    if (this.soSpec != null
+                            && "48.4.2".equals(this.soSpec.appVersion())
+                            && this.activeProfile != null
+                            && this.activeProfile.offlineSessionFixture4842) {
+                        SessionFixtureHydrator4842.hydrateSignedHeaders(
+                                out,
+                                this.activeProfile,
+                                parseKhronosHeader(out));
+                    }
+                    return out;
                 } finally {
                     this.memoryGuard.cleanupAfterRequest();
                 }
@@ -1072,6 +1109,95 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         } finally {
             this.unlockUnicorn();
         }
+    }
+
+    public long getModuleBase() {
+        return this.module != null ? this.module.base : 0L;
+    }
+
+    public long getStackBase() {
+        return this.emulator != null ? this.emulator.getMemory().getStackBase() : 0L;
+    }
+
+    public int getLibraryResolverSdk() {
+        return this.libraryResolverSdk;
+    }
+
+    public Map<String, String> signWithProfile(
+            DeviceProfileConfig requestProfile,
+            String url,
+            String[] headers) {
+        if (requestProfile != null) {
+            this.applyStatelessRequestProfile(
+                    requestProfile,
+                    requestProfile.deviceId,
+                    requestProfile.installId);
+        }
+        return this.sign(url, headers);
+    }
+
+    public boolean probeMissingJniExceptionSemantics() {
+        this.lockUnicorn();
+        try {
+            synchronized (this) {
+                if (this.emulator == null || this.vm == null) {
+                    return false;
+                }
+                Memory mem = this.emulator.getMemory();
+                com.github.unidbg.arm.backend.Backend bk = this.emulator.getBackend();
+                com.github.unidbg.pointer.UnidbgPointer scratch = mem.mmap(
+                        4096,
+                        unicorn.UnicornConst.UC_PROT_READ | unicorn.UnicornConst.UC_PROT_WRITE);
+                if (scratch == null) {
+                    return false;
+                }
+                try {
+                    long strPtr = scratch.peer;
+                    byte[] strBytes = "com/nonexistent/GuardProbe4842\0".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    bk.mem_write(strPtr, strBytes);
+
+                    com.sun.jna.Pointer jniEnv = ((com.github.unidbg.linux.android.dvm.DalvikVM64) this.vm).getJNIEnv();
+                    com.sun.jna.Pointer fnTable = jniEnv.getPointer(0L);
+                    long jniEnvPeer = ((com.github.unidbg.pointer.UnidbgPointer) jniEnv).peer;
+
+                    long findCls = ((com.github.unidbg.pointer.UnidbgPointer) fnTable.getPointer(0x30L)).peer;
+                    long excOcc = ((com.github.unidbg.pointer.UnidbgPointer) fnTable.getPointer(0x78L)).peer;
+                    long excClr = ((com.github.unidbg.pointer.UnidbgPointer) fnTable.getPointer(0x88L)).peer;
+                    long excChk = ((com.github.unidbg.pointer.UnidbgPointer) fnTable.getPointer(0x720L)).peer;
+
+                    long clsRes = invokeJniEfunc(findCls, jniEnvPeer, strPtr);
+                    long chk1 = invokeJniEfunc(excChk, jniEnvPeer);
+                    long occ1 = invokeJniEfunc(excOcc, jniEnvPeer);
+                    invokeJniEfunc(excClr, jniEnvPeer);
+                    long chk2 = invokeJniEfunc(excChk, jniEnvPeer);
+                    long occ2 = invokeJniEfunc(excOcc, jniEnvPeer);
+                    return clsRes == 0L && chk1 == 1L && occ1 != 0L && chk2 == 0L && occ2 == 0L;
+                } finally {
+                    mem.munmap(scratch.peer, 4096);
+                }
+            }
+        } finally {
+            this.unlockUnicorn();
+        }
+    }
+
+    private long invokeJniEfunc(long fnAddr, Number... args) {
+        Number res = this.emulator.eFunc(fnAddr, args);
+        return res != null ? res.longValue() : 0L;
+    }
+
+    private static long parseKhronosHeader(Map<String, String> headers) {
+        if (headers == null) {
+            return System.currentTimeMillis() / 1000L;
+        }
+        String raw = headers.getOrDefault("X-Khronos", headers.getOrDefault("x-khronos", ""));
+        if (raw != null && !raw.isBlank()) {
+            try {
+                return Long.parseLong(raw.trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return System.currentTimeMillis() / 1000L;
     }
 
     public Map<String, String> frameSign(String data, int mode) {
