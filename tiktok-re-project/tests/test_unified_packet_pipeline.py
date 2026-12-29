@@ -123,3 +123,11 @@ def test_import_browser_cookie_auto_detects_proxy_country_when_omitted(tmp_path,
     assert rc == 0
     assert captured["from_store_region"] == "MX"
     assert captured["country_code"].upper() == "MX"
+
+
+def test_curl_cffi_cronet_transport_applies_4842_quic_profile() -> None:
+    transport = CurlCffiCronetTransport(http_version="v3", fallback_transport=None)
+    spec = transport.wire_fingerprint_spec()
+    assert spec.get("quic_ja4") == "q13d0310h3_55b375c5d22e_cd85d2d88918"
+    assert "initial_max_data=15728640" in str(spec.get("quic_transport_parameters", "")) or "4:15728640" in str(spec.get("quic_transport_parameters", ""))
+    assert transport.has_native_curl_cffi

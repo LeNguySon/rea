@@ -1173,9 +1173,6 @@ class ViolationStrikeAndAppealEnricher:
             ctx.query_params.setdefault("object_type", "6")
             ctx.query_params.setdefault("object_id", ctx.device_id or "0")
             ctx.query_params.setdefault("source", "1")
-        if norm == "/aweme/v1/creator/monetization/evidence/upload":
-            ctx.headers.setdefault("x-evidence-type", "timeline_project")
-            ctx.headers.setdefault("x-evidence-filename", "timeline_project_proof.mp4")
 
         ctx.query_params.setdefault("store_region", reg_low)
         ctx.query_params.setdefault("first_install_time", first_install_sec)
@@ -2514,6 +2511,30 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
             sess.headers = {}
             sess.impersonate = self.impersonate
             sess.impersonate_os = "android"
+            if str(self.http_version or "").lower() == "v3" and hasattr(sess, "curl"):
+                try:
+                    from curl_cffi import CurlOpt  # type: ignore[import-not-found]
+
+                    for opt_name, val in (
+                        (
+                            "HTTP3_SIG_HASH_ALGS",
+                            "ecdsa_secp256r1_sha256,rsa_pss_rsae_sha256,rsa_pkcs1_sha256,"
+                            "ecdsa_secp384r1_sha384,rsa_pss_rsae_sha384,rsa_pkcs1_sha384,"
+                            "rsa_pss_rsae_sha512,rsa_pkcs1_sha512,rsa_pkcs1_sha1",
+                        ),
+                        ("HTTP3_TLS_EXTENSION_ORDER", "0-10-13-16-27-43-45-51-57-17513"),
+                        ("QUIC_CID_LENGTH", "webkit"),
+                        (
+                            "QUIC_TRANSPORT_PARAMETERS",
+                            "1:30000;3:1472;4:15728640;5:6291456;6:6291456;"
+                            "7:6291456;8:100;9:103;11:25;14:2;15:AUTO",
+                        ),
+                    ):
+                        opt_id = getattr(CurlOpt, opt_name, None)
+                        if opt_id is not None:
+                            sess.curl.setopt(opt_id, val)
+                except Exception:
+                    pass
             self._cffi_session = sess
             self.session: Any = sess
         except Exception:
@@ -2525,15 +2546,22 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
         return self._cffi_session is not None
 
     def wire_fingerprint_spec(self) -> dict[str, Any]:
+        is_h3 = str(self.http_version or "").lower() == "v3"
         return {
             "engine": "curl_cffi_boringssl" if self.has_native_curl_cffi else "primp_boringssl_fallback",
             "impersonate": self.impersonate,
             "impersonate_os": self.impersonate_os,
-            "http_version": self.http_version or "h2",
+            "http_version": "h3" if is_h3 else (self.http_version or "h2"),
             "akamai_h2": f"{self.AKAMAI_HTTP2_SETTINGS}|{self.AKAMAI_HTTP2_WINDOW_UPDATE}|0|m,a,s,p",
             "http2_settings": self.AKAMAI_HTTP2_SETTINGS,
             "http2_window_update": self.AKAMAI_HTTP2_WINDOW_UPDATE,
             "pseudo_headers_order": self.AKAMAI_PSEUDO_HEADERS_ORDER,
+            "quic_ja4": "q13d0310h3_55b375c5d22e_cd85d2d88918" if is_h3 else "",
+            "quic_transport_parameters": (
+                "1:30000;3:1472;4:15728640;5:6291456;6:6291456;7:6291456;8:100;9:103;11:25;14:2;15:AUTO"
+                if is_h3
+                else ""
+            ),
             "proxy_url": self.proxy_url,
         }
 
