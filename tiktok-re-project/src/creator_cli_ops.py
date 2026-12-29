@@ -5,7 +5,9 @@ from datetime import datetime, timezone
 import inspect
 import json
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from .api_catalog import (
     AppealReasonType,
@@ -1175,6 +1177,7 @@ def fetch_remote_creator_videos(
             {
                 "aweme_id": aweme_id,
                 "title": str(it.get("desc") or it.get("title") or ""),
+                "cover_url": _extract_video_cover_url(it, video_meta),
                 "duration_sec": duration_sec,
                 "privacy": privacy,
                 "views": _first_int(metric_sources, "play_count", "playCount", "views", "vv"),
@@ -2115,6 +2118,213 @@ def fetch_video_restriction_cli(sdk: TikTokSDK, *, aweme_id: str) -> dict[str, A
         "status_code": st,
         "message": err or str(data.get("status_msg") or ("Không phát hiện hạn chế" if not restrictions else f"Có {len(restrictions)} mục hạn chế")),
         "restrictions": restrictions,
+    }
+
+
+_TIKTOK_MEDIA_HOST_SUFFIXES: tuple[str, ...] = (
+    "tiktokcdn.com",
+    "tiktokcdn-us.com",
+    "tiktokcdn-eu.com",
+    "tiktokcdn-in.com",
+    "tiktokcdn-sg.com",
+    "ibytedtos.com",
+    "ibyteimg.com",
+    "byteoversea.com",
+    "muscdn.com",
+    "ttwstatic.com",
+)
+
+_IMAGE_FTYP_BRANDS: tuple[bytes, ...] = (
+    b"heic",
+    b"heix",
+    b"hevc",
+    b"hevx",
+    b"mif1",
+    b"msf1",
+    b"avif",
+    b"avis",
+)
+
+
+def _is_allowed_tiktok_media_url(url: str) -> bool:
+    clean = str(url or "").strip()
+    if not clean or len(clean) > 2048 or any(ch in clean for ch in ("\r", "\n", "\t", "\\", "\x00")):
+        return False
+    try:
+        parsed = urlparse(clean)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or parsed.username or parsed.password or "@" in (parsed.netloc or ""):
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == suffix or host.endswith(f".{suffix}") for suffix in _TIKTOK_MEDIA_HOST_SUFFIXES)
+
+
+def _collect_cover_candidates(obj: Any, out: list[str]) -> None:
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s:
+            out.append(s)
+    elif isinstance(obj, dict):
+        urls = obj.get("url_list")
+        if isinstance(urls, list):
+            for u in urls:
+                if isinstance(u, str) and u.strip():
+                    out.append(u.strip())
+        for key in ("url", "uri"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip().startswith("https://"):
+                out.append(val.strip())
+    elif isinstance(obj, list):
+        for elem in obj:
+            if isinstance(elem, str) and elem.strip():
+                out.append(elem.strip())
+
+
+def _extract_video_cover_url(it: dict[str, Any], video_meta: dict[str, Any]) -> str:
+    candidates: list[str] = []
+    if isinstance(video_meta, dict):
+        for key in ("cover", "origin_cover", "ai_dynamic_cover", "dynamic_cover"):
+            _collect_cover_candidates(video_meta.get(key), candidates)
+    if isinstance(it, dict):
+        for key in ("cover_url", "poster_url", "cover", "origin_cover"):
+            _collect_cover_candidates(it.get(key), candidates)
+    allowed = [u for u in candidates if _is_allowed_tiktok_media_url(u)]
+    if not allowed:
+        return ""
+    for u in allowed:
+        path_low = urlparse(u).path.lower()
+        if not any(ext in path_low for ext in (".heic", ".heif")):
+            return u
+    return allowed[0]
+
+
+def _is_valid_image_payload(body: bytes) -> bool:
+    if not body or len(body) < 12:
+        return False
+    if body.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a")):
+        return True
+    if body[:4] == b"RIFF" and body[8:12] == b"WEBP":
+        return True
+    if body[4:8] == b"ftyp" and body[8:12] in _IMAGE_FTYP_BRANDS:
+        return True
+    return False
+
+
+def _header_value_ci(headers: Any, target: str) -> str:
+    if not isinstance(headers, dict):
+        return ""
+    want = target.lower()
+    return str(next((v for k, v in headers.items() if str(k).lower() == want), "") or "")
+
+
+def _content_range_exceeds(content_range: str, max_bytes: int) -> bool:
+    if "/" not in content_range:
+        return False
+    total_str = content_range.rsplit("/", 1)[-1].strip()
+    return total_str.isdigit() and int(total_str) > max_bytes
+
+
+def fetch_video_covers_cli(
+    sdk: TikTokSDK,
+    *,
+    items: list[dict[str, Any]],
+    out_dir: str,
+    max_workers: int = 4,
+    max_items: int = 24,
+    max_bytes: int = 2 * 1024 * 1024,
+) -> dict[str, Any]:
+    out_root = Path(str(out_dir or "").strip())
+    if not str(out_dir or "").strip():
+        return {"ok": False, "message": "Thiếu out_dir", "downloaded": [], "failed": []}
+    out_root.mkdir(parents=True, exist_ok=True)
+    transport = getattr(getattr(sdk, "client", None), "transport", None)
+    if transport is None or not hasattr(transport, "execute_prepared"):
+        return {"ok": False, "message": "Transport không sẵn sàng", "downloaded": [], "failed": []}
+    ua = str(getattr(getattr(sdk, "profile", None), "user_agent", "") or "TikTok/36.5.4")
+    downloaded: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    valid_tasks: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in items[: max(1, min(int(max_items), 50))]:
+        if not isinstance(raw, dict):
+            continue
+        aid = str(raw.get("aweme_id") or "").strip()
+        url = str(raw.get("cover_url") or "").strip()
+        if not aid or not aid.isdigit() or len(aid) > 32:
+            failed.append({"aweme_id": aid, "reason": "invalid_aweme_id"})
+            continue
+        if aid in seen:
+            continue
+        seen.add(aid)
+        if not _is_allowed_tiktok_media_url(url):
+            failed.append({"aweme_id": aid, "reason": "disallowed_cover_url"})
+            continue
+        valid_tasks.append((aid, url))
+
+    def _download_one(task: tuple[str, str]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        aid, url = task
+        worker_tr = transport.clone_for_worker(min_timeout=15.0) if hasattr(transport, "clone_for_worker") else transport
+        try:
+            resp = worker_tr.execute_prepared(
+                {
+                    "method": "GET",
+                    "url": url,
+                    "headers": {
+                        "User-Agent": ua,
+                        "Accept": "image/jpeg,image/png,image/webp,*/*;q=0.8",
+                        "Range": f"bytes=0-{max_bytes}",
+                    },
+                    "body": b"",
+                },
+                timeout=15.0,
+            )
+            status = int(getattr(resp, "status_code", 0) or 0)
+            body = bytes(getattr(resp, "body", b"") or b"")
+            hdrs = getattr(resp, "headers", None) or {}
+            ctype = _header_value_ci(hdrs, "content-type")
+            clen = _header_value_ci(hdrs, "content-length").strip()
+            crange = _header_value_ci(hdrs, "content-range").strip()
+            if status not in (200, 206):
+                return None, {"aweme_id": aid, "reason": f"http_{status}"}
+            if (clen.isdigit() and int(clen) > max_bytes) or _content_range_exceeds(crange, max_bytes):
+                return None, {"aweme_id": aid, "reason": "payload_too_large"}
+            if len(body) > max_bytes:
+                return None, {"aweme_id": aid, "reason": "payload_too_large"}
+            if not _is_valid_image_payload(body):
+                return None, {"aweme_id": aid, "reason": "invalid_image_payload"}
+            final_path = out_root / f"{aid}.raw"
+            tmp_path = out_root / f"{aid}.{os.getpid()}.raw.tmp"
+            tmp_path.write_bytes(body)
+            os.replace(tmp_path, final_path)
+            return {
+                "aweme_id": aid,
+                "raw_path": str(final_path),
+                "content_type": ctype,
+                "byte_len": len(body),
+            }, None
+        except Exception as exc:
+            return None, {"aweme_id": aid, "reason": type(exc).__name__}
+
+    workers = max(1, min(int(max_workers or 1), 6, max(1, len(valid_tasks))))
+    if workers <= 1:
+        results = [_download_one(t) for t in valid_tasks]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_download_one, valid_tasks))
+    for ok_item, fail_item in results:
+        if ok_item is not None:
+            downloaded.append(ok_item)
+        if fail_item is not None:
+            failed.append(fail_item)
+    return {
+        "ok": bool(downloaded) or not failed,
+        "downloaded": downloaded,
+        "failed": failed,
     }
 
 

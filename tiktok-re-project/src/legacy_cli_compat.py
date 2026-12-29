@@ -1305,6 +1305,14 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     _add_creator_net_args(p_cvid)
     p_cvid.add_argument("--json", action="store_true")
 
+    p_cvcov = sub_cr.add_parser("video-covers", help="Fetch published video cover images via account proxy")
+    p_cvcov.add_argument("--manifest-file", type=str, required=True)
+    p_cvcov.add_argument("--out-dir", type=str, required=True)
+    p_cvcov.add_argument("--max-workers", type=int, default=4)
+    p_cvcov.add_argument("--account-id", type=str, default="")
+    _add_creator_net_args(p_cvcov)
+    p_cvcov.add_argument("--json", action="store_true")
+
     p_cvins = sub_cr.add_parser("video-insights", help="Fetch deep analytics & SEO terms for a published video")
     p_cvins.add_argument("--aweme-id", type=str, required=True)
     p_cvins.add_argument("--tz-offset", type=int, default=0)
@@ -2515,6 +2523,50 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 priv_has_more=not bool(getattr(args, "no_priv_more", False)),
                 skip_violations=bool(getattr(args, "skip_violations", False)),
                 size=int(getattr(args, "size", 50) or 50),
+            )
+            _attach_rotated_mobile_session_fields(out, sdk)
+            print(json_dumps_pretty(out))
+            return 0
+        if subact == "video-covers":
+            from .creator_cli_ops import fetch_video_covers_cli, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
+
+            manifest_raw = str(getattr(args, "manifest_file", "") or "").strip()
+            manifest_path = Path(manifest_raw) if manifest_raw else None
+            if manifest_path is None or not manifest_path.is_file():
+                print(
+                    json_dumps_pretty(
+                        {
+                            "ok": False,
+                            "message": "manifest file missing",
+                            "downloaded": [],
+                            "failed": [],
+                        }
+                    )
+                )
+                return 1
+            try:
+                parsed_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                parsed_manifest = None
+            if not isinstance(parsed_manifest, list):
+                print(
+                    json_dumps_pretty(
+                        {
+                            "ok": False,
+                            "message": "invalid manifest json",
+                            "downloaded": [],
+                            "failed": [],
+                        }
+                    )
+                )
+                return 1
+            raw_items = [x for x in parsed_manifest if isinstance(x, dict)]
+            out = fetch_video_covers_cli(
+                sdk,
+                items=raw_items,
+                out_dir=str(getattr(args, "out_dir", "") or ""),
+                max_workers=int(getattr(args, "max_workers", 4) or 4),
             )
             _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))

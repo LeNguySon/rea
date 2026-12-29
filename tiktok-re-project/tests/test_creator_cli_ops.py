@@ -1806,6 +1806,175 @@ def test_reviewer_regressions_strict_wallet_bool_appeal_fail_closed_and_partial_
     assert health["violations_complete"] is False
 
 
+def test_fetch_remote_creator_videos_extracts_safe_cover_url_preferring_non_heic() -> None:
+    from src.creator_cli_ops import _extract_video_cover_url, _is_allowed_tiktok_media_url
+
+    assert _is_allowed_tiktok_media_url("https://p16-sign-va.tiktokcdn.com/tos-maliva-p-0068/abc~tplv.jpeg?x-expires=1")
+    assert _is_allowed_tiktok_media_url("https://p19-pu-sign-useast8.tiktokcdn-us.com/obj/cover.webp")
+    assert not _is_allowed_tiktok_media_url("http://p16-sign-va.tiktokcdn.com/insecure.jpg")
+    assert not _is_allowed_tiktok_media_url("https://169.254.169.254/latest/meta-data/")
+    assert not _is_allowed_tiktok_media_url("https://evil.example.com/tiktokcdn.com/a.jpg")
+    assert not _is_allowed_tiktok_media_url("https://user:pass@p16-sign-va.tiktokcdn.com/a.jpg")
+    assert not _is_allowed_tiktok_media_url("https://:@p16-sign-va.tiktokcdn.com/a.jpg")
+    assert not _is_allowed_tiktok_media_url("https://p16-sign-va.tiktokcdn.com\\evil.jpg")
+    assert not _is_allowed_tiktok_media_url("https://p16-sign-va.tiktokcdn.com/\tevil.jpg")
+    assert not _is_allowed_tiktok_media_url("https://www.tiktok.com/not-a-cdn-image.jpg")
+    assert not _is_allowed_tiktok_media_url("https://api16-normal-c-useast1a.tiktokv.com/obj/a.jpg")
+
+    url = _extract_video_cover_url(
+        {},
+        {
+            "cover": {
+                "url_list": [
+                    "https://p16-sign-va.tiktokcdn.com/tos-maliva-p-0068/a.heic?x=1",
+                    "https://p16-sign-va.tiktokcdn.com/tos-maliva-p-0068/a.jpeg?x=1",
+                ]
+            }
+        },
+    )
+    assert url.endswith(".jpeg?x=1")
+
+    class _CoverSdk:
+        def call_catalog(self, name: str, **kw):
+            if name == "user_posts":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "status_code": 0,
+                        "has_more": False,
+                        "aweme_list": [
+                            {
+                                "aweme_id": "7724001",
+                                "desc": "Clip 1",
+                                "create_time": 1798400000,
+                                "video": {
+                                    "duration": 12000,
+                                    "cover": {"url_list": ["https://p16-sign-va.tiktokcdn.com/obj/c1.webp"]},
+                                },
+                                "statistics": {"play_count": 42},
+                            },
+                            {
+                                "aweme_id": "7724002",
+                                "desc": "Evil URL",
+                                "create_time": 1798400001,
+                                "video": {
+                                    "duration": 5000,
+                                    "cover": {"url_list": ["https://127.0.0.1/ssrf.jpg"]},
+                                },
+                                "statistics": {"play_count": 1},
+                            },
+                        ],
+                    },
+                    error="",
+                )
+            return SimpleNamespace(status_code=200, json_data={"status_code": 0, "aweme_list": []}, error="")
+
+    with patch("src.creator_cli_ops._is_mobile_only_mode", return_value=True):
+        rep = fetch_remote_creator_videos(_CoverSdk(), skip_violations=True)  # type: ignore[arg-type]
+    by_id = {x["aweme_id"]: x for x in rep["items"]}
+    assert by_id["7724001"]["cover_url"] == "https://p16-sign-va.tiktokcdn.com/obj/c1.webp"
+    assert by_id["7724002"]["cover_url"] == ""
+
+
+def test_fetch_video_covers_cli_downloads_allowed_cdn_and_blocks_ssrf_and_traversal(tmp_path: Path) -> None:
+    from src.creator_cli_ops import _is_valid_image_payload, fetch_video_covers_cli
+
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+    heic_bytes = b"\x00\x00\x00\x18ftypheic" + b"\x00" * 16
+    mp4_bytes = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16
+    assert _is_valid_image_payload(jpeg_bytes)
+    assert _is_valid_image_payload(heic_bytes)
+    assert not _is_valid_image_payload(mp4_bytes)
+    assert not _is_valid_image_payload(b"ffconcat version 1.0\nfile http://169.254.169.254/\n")
+    assert not _is_valid_image_payload(b"#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1/\n")
+    assert not _is_valid_image_payload(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+
+    seen_urls: list[str] = []
+    seen_ranges: list[str] = []
+
+    class _FakeTransport:
+        def execute_prepared(self, prepared: dict, timeout: float = 15.0):
+            url = str(prepared.get("url") or "")
+            hdrs = prepared.get("headers") or {}
+            seen_urls.append(url)
+            seen_ranges.append(str(hdrs.get("Range") or ""))
+            if "html_err" in url:
+                return SimpleNamespace(status_code=200, body=b"<html>blocked</html>", headers={"content-type": "text/html"})
+            if "ffconcat_spoof" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    body=b"ffconcat version 1.0\nfile http://127.0.0.1/a\n",
+                    headers={"content-type": "image/jpeg"},
+                )
+            if "too_big" in url:
+                return SimpleNamespace(
+                    status_code=206,
+                    body=jpeg_bytes,
+                    headers={"content-type": "image/jpeg", "content-range": "bytes 0-67/99999999"},
+                )
+            if "range_ok" in url:
+                return SimpleNamespace(
+                    status_code=206,
+                    body=jpeg_bytes,
+                    headers={"content-type": "image/jpeg", "content-range": f"bytes 0-{len(jpeg_bytes) - 1}/{len(jpeg_bytes)}"},
+                )
+            return SimpleNamespace(status_code=200, body=jpeg_bytes, headers={"content-type": "image/jpeg"})
+
+    sdk = SimpleNamespace(
+        client=SimpleNamespace(transport=_FakeTransport()),
+        profile=SimpleNamespace(user_agent="com.zhiliaoapp.musically/2023605040"),
+    )
+    out_dir = tmp_path / "covers"
+    res = fetch_video_covers_cli(
+        sdk,  # type: ignore[arg-type]
+        items=[
+            {"aweme_id": "7724001", "cover_url": "https://p16-sign-va.tiktokcdn.com/obj/ok.jpeg"},
+            {"aweme_id": "7724004", "cover_url": "https://p16-sign-va.tiktokcdn.com/obj/range_ok.jpeg"},
+            {"aweme_id": "../evil", "cover_url": "https://p16-sign-va.tiktokcdn.com/obj/ok.jpeg"},
+            {"aweme_id": "7724002", "cover_url": "https://127.0.0.1/local.jpeg"},
+            {"aweme_id": "7724003", "cover_url": "https://p16-sign-va.tiktokcdn.com/obj/html_err.jpeg"},
+            {"aweme_id": "7724005", "cover_url": "https://p16-sign-va.tiktokcdn.com/obj/ffconcat_spoof.jpeg"},
+            {"aweme_id": "7724006", "cover_url": "https://p16-sign-va.tiktokcdn.com/obj/too_big.jpeg"},
+        ],
+        out_dir=str(out_dir),
+    )
+    assert res["ok"] is True
+    assert {x["aweme_id"] for x in res["downloaded"]} == {"7724001", "7724004"}
+    assert all(r.startswith("bytes=0-") for r in seen_ranges)
+    saved = Path(res["downloaded"][0]["raw_path"])
+    assert saved.is_file()
+    assert saved.read_bytes() == jpeg_bytes
+    assert len(res["failed"]) == 5
+    assert all("127.0.0.1" not in u for u in seen_urls)
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps([{"aweme_id": "7724009", "cover_url": "https://p16-sign-va.tiktokcdn.com/obj/ok2.jpeg"}]),
+        encoding="utf-8",
+    )
+    parser = _build_parser()
+    buf = io.StringIO()
+    args = parser.parse_args(
+        ["tiktok-creator", "video-covers", "--manifest-file", str(manifest), "--out-dir", str(out_dir), "--json"]
+    )
+    with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk), redirect_stdout(buf):
+        rc = dispatch_legacy_cli_command(args)
+    assert rc == 0
+    cli_out = json.loads(buf.getvalue())
+    assert cli_out["ok"] is True
+    assert cli_out["downloaded"][0]["aweme_id"] == "7724009"
+
+    buf_missing = io.StringIO()
+    args_missing = parser.parse_args(
+        ["tiktok-creator", "video-covers", "--manifest-file", str(tmp_path / "missing.json"), "--out-dir", str(out_dir), "--json"]
+    )
+    with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk), redirect_stdout(buf_missing):
+        rc_missing = dispatch_legacy_cli_command(args_missing)
+    assert rc_missing == 1
+    assert json.loads(buf_missing.getvalue())["ok"] is False
+
+
+
 
 
 
