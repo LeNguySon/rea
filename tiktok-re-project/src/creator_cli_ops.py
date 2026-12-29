@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import datetime, timezone
 import inspect
 import json
@@ -8,12 +9,17 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
+import uuid
 
 from .api_catalog import (
+    VERIFIED_HIDDEN_CAMPAIGNS,
     AppealReasonType,
+    EvidenceAttachment,
+    EvidenceType,
     TikTokCreatorMonetizationSuite,
     VideoPrivacy,
 )
+from .proxy_manager import redact_proxy_url
 from .feature_suites import (
     PayoutWalletAuditReport,
     TikTokAudioNotificationAndHealthSuite,
@@ -28,7 +34,19 @@ _APPEAL_REASON_MAP: dict[int, AppealReasonType] = {
     1: AppealReasonType.ORIGINAL_CREATION,
     2: AppealReasonType.LICENSED_PERMIT,
     3: AppealReasonType.FAIR_USE,
+    4: AppealReasonType.OTHER,
 }
+
+_EVIDENCE_TYPE_MAP: dict[str, EvidenceType] = {
+    "timeline_project": EvidenceType.TIMELINE_PROJECT,
+    "raw_footage": EvidenceType.RAW_FOOTAGE,
+    "copyright_license": EvidenceType.COPYRIGHT_LICENSE,
+    "voiceover_proof": EvidenceType.VOICEOVER_PROOF,
+    "screenshot_proof": EvidenceType.SCREENSHOT_PROOF,
+}
+
+_MAX_APPEAL_EVIDENCE_IMAGES = 5
+_MAX_APPEAL_EVIDENCE_BYTES = 5 * 1024 * 1024
 
 _PRIVACY_MAP: dict[str, VideoPrivacy] = {
     "0": VideoPrivacy.PUBLIC,
@@ -832,13 +850,17 @@ def build_full_creator_stats(
     remaining_cool_off_days = _days_until_iso_date(reapply_date)
     is_cool_off_passed = remaining_cool_off_days == 0
     active_strikes = int(health_rep["strike_count"])
+    crp_is_active = crp is not None and crp.status_group == "active"
     can_reapply = bool(
-        (crp is not None and crp.status_group == "eligible")
-        or (
-            is_cool_off_passed
-            and followers_now >= 10_000
-            and views_30d_now >= 100_000
-            and active_strikes < 3
+        not crp_is_active
+        and (
+            (crp is not None and crp.status_group == "eligible")
+            or (
+                is_cool_off_passed
+                and followers_now >= 10_000
+                and views_30d_now >= 100_000
+                and active_strikes < 3
+            )
         )
     )
 
@@ -890,36 +912,9 @@ def build_full_creator_stats(
         "rewards_status": rewards_status,
         "daily_earnings": daily_earnings,
         "programs": {
-            "active": [
-                {
-                    "name": p.name,
-                    "status_group": p.status_group,
-                    "requirements_met": p.requirements_met,
-                    "total_requirements": p.total_requirements,
-                    "restricted": p.is_access_restricted,
-                }
-                for p in progs.active_programs
-            ],
-            "eligible": [
-                {
-                    "name": p.name,
-                    "status_group": p.status_group,
-                    "requirements_met": p.requirements_met,
-                    "total_requirements": p.total_requirements,
-                    "restricted": p.is_access_restricted,
-                }
-                for p in progs.eligible_programs
-            ],
-            "ineligible": [
-                {
-                    "name": p.name,
-                    "status_group": p.status_group,
-                    "requirements_met": p.requirements_met,
-                    "total_requirements": p.total_requirements,
-                    "restricted": p.is_access_restricted,
-                }
-                for p in progs.ineligible_programs
-            ],
+            "active": [_serialize_m10n_program(p) for p in progs.active_programs],
+            "eligible": [_serialize_m10n_program(p) for p in progs.eligible_programs],
+            "ineligible": [_serialize_m10n_program(p) for p in progs.ineligible_programs],
         },
         "eligibility": {
             "followers": followers_now,
@@ -1584,6 +1579,139 @@ def fetch_creator_notices(
     }
 
 
+def _detect_evidence_image_mime(body: bytes) -> tuple[str, str] | None:
+    if len(body) < 12:
+        return None
+    if body.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", ".jpg"
+    if body.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", ".png"
+    if body[:4] == b"RIFF" and body[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    return None
+
+
+def _extract_appeal_ticket_id(raw: dict[str, Any]) -> str:
+    data_sub = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+    for container in (raw, data_sub):
+        for key in ("ticket_id", "appeal_id", "punish_log_id", "case_id", "id"):
+            val = str(container.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _upload_appeal_evidence_image(
+    sdk: TikTokSDK,
+    path_str: str,
+    evidence_type: EvidenceType,
+    *,
+    allow_crp_fallback: bool,
+) -> tuple[EvidenceAttachment | None, str, str]:
+    clean_str = str(path_str or "").strip()
+    if not clean_str:
+        return None, "", "Đường dẫn ảnh bằng chứng rỗng"
+    p = Path(clean_str)
+    is_junc = getattr(p, "is_junction", lambda: False)()
+    if p.is_symlink() or is_junc or not p.is_file():
+        return None, "", f"Không đọc được ảnh bằng chứng: {p.name}"
+    try:
+        with p.open("rb") as fh:
+            raw_bytes = fh.read(_MAX_APPEAL_EVIDENCE_BYTES + 1)
+    except OSError:
+        return None, "", f"Lỗi đọc tệp ảnh bằng chứng: {p.name}"
+    if not raw_bytes or len(raw_bytes) > _MAX_APPEAL_EVIDENCE_BYTES:
+        return None, "", f"Ảnh bằng chứng vượt giới hạn 5 MB: {p.name}"
+    detected = _detect_evidence_image_mime(raw_bytes)
+    if detected is None:
+        return None, "", f"Ảnh bằng chứng không đúng định dạng PNG/JPEG/WebP: {p.name}"
+    mime_type, file_ext = detected
+    safe_name = f"evidence_{uuid.uuid4().hex[:12]}{file_ext}"
+
+    boundary = f"----TikTokAppealBoundary{uuid.uuid4().hex}"
+    multipart_body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="source"\r\n\r\n'
+        f"0\r\n"
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+        f"Content-Type: {mime_type}\r\n\r\n"
+    ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    cookies = sdk.client.export_cookies() if hasattr(getattr(sdk, "client", None), "export_cookies") else {}
+    uid = str(cookies.get("uid_tt") or "").strip()
+    params = {"uid": uid} if uid.isdigit() else None
+    last_err = ""
+    if hasattr(sdk, "prepare_catalog_request") and hasattr(getattr(sdk, "client", None), "execute"):
+        try:
+            req = sdk.prepare_catalog_request(
+                "upload_image",
+                params=params,
+                raw_body=multipart_body,
+                extra_headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+            )
+            resp = sdk.client.execute(req)
+            if hasattr(sdk, "_harvest_response_security_keys"):
+                sdk._harvest_response_security_keys(resp)
+            raw = resp.json_data if isinstance(getattr(resp, "json_data", None), dict) else {}
+            err_msg = _extract_api_error_msg(resp, raw)
+            data_obj = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+            uri = str(data_obj.get("uri") or raw.get("uri") or "").strip()
+            urls = data_obj.get("url_list") if isinstance(data_obj.get("url_list"), list) else []
+            url_first = str(urls[0]).strip() if urls else ""
+            if not err_msg and uri:
+                return (
+                    EvidenceAttachment(
+                        evidence_type=evidence_type,
+                        tos_uri=uri,
+                        file_name=safe_name,
+                    ),
+                    url_first,
+                    "",
+                )
+            last_err = err_msg or "upload_image không trả về uri"
+        except Exception as exc:
+            from .proxy_manager import redact_proxy_url
+
+            last_err = redact_proxy_url(str(exc))
+
+    if allow_crp_fallback and hasattr(sdk, "prepare_catalog_request") and hasattr(getattr(sdk, "client", None), "execute"):
+        try:
+            fb_req = sdk.prepare_catalog_request(
+                "creator_monetization_evidence_upload",
+                raw_body=raw_bytes,
+                extra_headers={
+                    "content-type": mime_type,
+                    "x-evidence-type": evidence_type.value,
+                    "x-evidence-filename": safe_name,
+                },
+            )
+            fb_resp = sdk.client.execute(fb_req)
+            if hasattr(sdk, "_harvest_response_security_keys"):
+                sdk._harvest_response_security_keys(fb_resp)
+            fb_raw = fb_resp.json_data if isinstance(getattr(fb_resp, "json_data", None), dict) else {}
+            fb_err = _extract_api_error_msg(fb_resp, fb_raw)
+            fb_data = fb_raw.get("data") if isinstance(fb_raw.get("data"), dict) else {}
+            fb_uri = str(fb_data.get("tos_uri") or fb_data.get("uri") or fb_raw.get("tos_uri") or fb_raw.get("uri") or "").strip()
+            if not fb_err and fb_uri:
+                return (
+                    EvidenceAttachment(
+                        evidence_type=evidence_type,
+                        tos_uri=fb_uri,
+                        file_name=safe_name,
+                    ),
+                    "",
+                    "",
+                )
+            last_err = fb_err or last_err
+        except Exception as exc:
+            from .proxy_manager import redact_proxy_url
+
+            last_err = redact_proxy_url(str(exc))
+
+    return None, "", f"Tải ảnh bằng chứng thất bại ({p.name}): {last_err or 'lỗi kết nối'}"
+
+
 def submit_video_appeal_cli(
     sdk: TikTokSDK,
     *,
@@ -1592,15 +1720,66 @@ def submit_video_appeal_cli(
     kind: str = "crp",
     reason_code: int = 1,
     appeal_text: str = "",
+    evidence_paths: list[str] | None = None,
+    evidence_type: str = "timeline_project",
 ) -> dict[str, Any]:
     text = appeal_text.strip() or "Original 1080p60 video shot and edited in-house."
-    if kind.strip().lower() == "crp":
+    kind_norm = "community" if kind.strip().lower() == "community" else "crp"
+    ev_type_enum = _EVIDENCE_TYPE_MAP.get(str(evidence_type or "").strip().lower(), EvidenceType.TIMELINE_PROJECT)
+
+    clean_paths = [str(p).strip() for p in (evidence_paths or []) if str(p).strip()]
+    if len(clean_paths) > _MAX_APPEAL_EVIDENCE_IMAGES:
+        return {
+            "ok": False,
+            **classify_creator_errors(["too many evidence images"], any_available=False),
+            "kind": kind_norm,
+            "aweme_id": aweme_id,
+            "violation_id": violation_id,
+            "ticket_id": "",
+            "uploaded_evidence_uris": [],
+            "status_code": 400,
+            "status": "rejected",
+            "message": f"Tối đa {_MAX_APPEAL_EVIDENCE_IMAGES} ảnh bằng chứng cho mỗi đơn kháng cáo",
+            "raw": {},
+        }
+
+    uploaded_attachments: list[EvidenceAttachment] = []
+    uploaded_urls: list[str] = []
+    for path_str in clean_paths:
+        att, url_first, up_err = _upload_appeal_evidence_image(
+            sdk,
+            path_str,
+            ev_type_enum,
+            allow_crp_fallback=(kind_norm == "crp"),
+        )
+        if up_err or att is None:
+            return {
+                "ok": False,
+                **classify_creator_errors([up_err] if up_err else [], any_available=False),
+                "kind": kind_norm,
+                "aweme_id": aweme_id,
+                "violation_id": violation_id,
+                "ticket_id": "",
+                "uploaded_evidence_uris": [a.tos_uri for a in uploaded_attachments],
+                "status_code": -2,
+                "status": "rejected",
+                "message": up_err or "Không tải được ảnh bằng chứng lên TikTok",
+                "raw": {},
+            }
+        uploaded_attachments.append(att)
+        if url_first:
+            uploaded_urls.append(url_first)
+
+    uploaded_uris = [a.tos_uri for a in uploaded_attachments]
+
+    if kind_norm == "crp":
         reason_enum = _APPEAL_REASON_MAP.get(reason_code, AppealReasonType.ORIGINAL_CREATION)
         payload = TikTokCreatorMonetizationSuite.build_violation_appeal_payload(
             aweme_id=aweme_id,
             violation_id=violation_id,
             reason_type=reason_enum,
             appeal_text=text,
+            evidence_attachments=uploaded_attachments or None,
         )
         resp = sdk.call_catalog("creator_monetization_appeal", payload=payload)
         raw = resp.json_data if isinstance(resp.json_data, dict) else {}
@@ -1615,13 +1794,26 @@ def submit_video_appeal_cli(
             "kind": "crp",
             "aweme_id": aweme_id,
             "violation_id": violation_id,
+            "ticket_id": _extract_appeal_ticket_id(raw),
+            "uploaded_evidence_uris": uploaded_uris,
             "status_code": st,
             "status": "submitted" if ok else "rejected",
             "message": str(raw.get("status_msg") or err_msg or ("Đã nộp đơn kháng cáo Quỹ Thưởng" if ok else "Gửi kháng cáo thất bại")),
             "raw": raw,
         }
 
-    resp = sdk.advanced_video_manager.submit_audit_appeal(aweme_id, text)
+    submit_fn = sdk.advanced_video_manager.submit_audit_appeal
+    sig_params = inspect.signature(submit_fn).parameters
+    extra_kw: dict[str, Any] = {}
+    if "violation_id" in sig_params:
+        extra_kw["violation_id"] = violation_id
+    if "reason_code" in sig_params:
+        extra_kw["reason_code"] = reason_code
+    if "evidence_uris" in sig_params:
+        extra_kw["evidence_uris"] = uploaded_uris
+    if "evidence_urls" in sig_params:
+        extra_kw["evidence_urls"] = uploaded_urls
+    resp = submit_fn(aweme_id, text, **extra_kw)
     raw = resp.json_data if isinstance(resp.json_data, dict) else {}
     err_msg = _extract_api_error_msg(resp, raw)
     has_code = "status_code" in raw and raw.get("status_code") is not None and not isinstance(raw.get("status_code"), bool)
@@ -1634,6 +1826,8 @@ def submit_video_appeal_cli(
         "kind": "community",
         "aweme_id": aweme_id,
         "violation_id": violation_id,
+        "ticket_id": _extract_appeal_ticket_id(raw),
+        "uploaded_evidence_uris": uploaded_uris,
         "status_code": st,
         "status": "submitted" if ok else "rejected",
         "message": str(raw.get("status_msg") or err_msg or ("Đã nộp đơn kháng cáo video" if ok else "Gửi kháng cáo thất bại")),
@@ -1641,11 +1835,30 @@ def submit_video_appeal_cli(
     }
 
 
+def _map_appeal_status_code(raw_val: Any) -> str:
+    if isinstance(raw_val, str):
+        clean = raw_val.strip().lower()
+        if clean and not clean.isdigit():
+            return clean
+        if clean.isdigit():
+            raw_val = int(clean)
+    if isinstance(raw_val, int) and not isinstance(raw_val, bool):
+        return {
+            0: "can_appeal",
+            1: "under_review",
+            2: "rejected",
+            3: "approved",
+            4: "expired",
+        }.get(raw_val, "under_review")
+    return "under_review"
+
+
 def check_video_appeal_status_cli(
     sdk: TikTokSDK,
     *,
     aweme_id: str = "",
     account_id: str = "",
+    kind: str = "",
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "ok": True,
@@ -1656,29 +1869,68 @@ def check_video_appeal_status_cli(
         "message": "",
     }
     err = ""
-    if aweme_id.strip():
+    aid = aweme_id.strip()
+    kind_norm = kind.strip().lower()
+    if aid and kind_norm == "community":
+        data, err = _safe_catalog_dict(
+            sdk,
+            "appeal_status_v2",
+            params={"object_type": "2", "object_id": aid, "source": "1"},
+        )
+        if not err and data:
+            inner = data.get("data") if isinstance(data.get("data"), dict) else data
+            raw_st = next(
+                (v for v in (data.get("appeal_status"), inner.get("appeal_status"), data.get("status"), inner.get("status")) if v is not None),
+                None,
+            )
+            out["status"] = _map_appeal_status_code(raw_st)
+            out["ticket_id"] = _extract_appeal_ticket_id(data)
+            out["can_appeal"] = bool(data.get("can_appeal", inner.get("can_appeal", out["status"] == "can_appeal")))
+            out["message"] = str(data.get("pop_title") or inner.get("pop_title") or data.get("status_msg") or "")
+            out.update(classify_creator_errors([], any_available=True))
+            return out
+        out["ok"] = False
+        out["status"] = ""
+        out["message"] = err or "Không kiểm tra được trạng thái kháng cáo cộng đồng"
+        out.update(classify_creator_errors([err] if err else [], any_available=False))
+        return out
+    if aid:
         data, err = _safe_catalog_dict(
             sdk,
             "creator_monetization_appeal_status",
-            params={"aweme_id": aweme_id.strip()},
+            params={"aweme_id": aid},
         )
         if not err and data:
-            out["status"] = str(data.get("appeal_status") or data.get("status") or "under_review")
-            out["ticket_id"] = str(data.get("ticket_id") or data.get("appeal_id") or "")
-            out["can_appeal"] = bool(data.get("can_appeal", False))
+            inner = data.get("data") if isinstance(data.get("data"), dict) else data
+            raw_st = next(
+                (v for v in (data.get("appeal_status"), inner.get("appeal_status"), data.get("status"), inner.get("status")) if v is not None),
+                None,
+            )
+            out["status"] = _map_appeal_status_code(raw_st)
+            out["ticket_id"] = _extract_appeal_ticket_id(data)
+            out["can_appeal"] = bool(data.get("can_appeal", inner.get("can_appeal", False)))
             out["message"] = str(data.get("status_msg") or "")
             out.update(classify_creator_errors([], any_available=True))
             return out
     try:
         info = sdk.creator_reapply_engine.query_appeal_status(account_id=account_id)
-        out["status"] = info.status.value if hasattr(info.status, "value") else str(info.status)
-        out["ticket_id"] = info.ticket_id
-        out["can_appeal"] = info.can_appeal
-        out["message"] = info.reason or err
-        out["ok"] = not bool(err) or bool(info.ticket_id)
+        st_val = info.status.value if hasattr(info.status, "value") else str(info.status)
+        if aid and not info.ticket_id:
+            out["ok"] = False
+            out["status"] = ""
+            out["ticket_id"] = ""
+            out["can_appeal"] = False
+            out["message"] = err or info.reason or "Không kiểm tra được trạng thái kháng cáo Quỹ Thưởng"
+        else:
+            out["status"] = st_val
+            out["ticket_id"] = info.ticket_id
+            out["can_appeal"] = info.can_appeal
+            out["message"] = info.reason or err
+            out["ok"] = not bool(err) or bool(info.ticket_id)
     except Exception as exc:
         err = err or str(exc)
         out["ok"] = False
+        out["status"] = ""
         out["message"] = err
     out.update(classify_creator_errors([err] if err else [], any_available=bool(out["ok"])))
     return out
@@ -1691,7 +1943,16 @@ def set_remote_video_visibility_cli(
     privacy: str,
 ) -> dict[str, Any]:
     privacy_norm = privacy.strip().lower()
-    mapped = _PRIVACY_MAP.get(privacy_norm, VideoPrivacy.PUBLIC)
+    if privacy_norm not in _PRIVACY_MAP:
+        return {
+            "ok": False,
+            **classify_creator_errors(["invalid privacy mode"], any_available=False),
+            "aweme_id": aweme_id,
+            "privacy": privacy_norm,
+            "status_code": 400,
+            "message": f"Chế độ quyền riêng tư không hợp lệ: {privacy_norm or '(rỗng)'}",
+        }
+    mapped = _PRIVACY_MAP[privacy_norm]
     resp = sdk.advanced_video_manager.modify_visibility(aweme_id, mapped)
     raw = resp.json_data if isinstance(resp.json_data, dict) else {}
     if not raw:
@@ -2326,6 +2587,651 @@ def fetch_video_covers_cli(
         "downloaded": downloaded,
         "failed": failed,
     }
+
+
+def infer_program_activation_key(m10n_project: int, name: str) -> str:
+    low = (name or "").strip().lower()
+    if m10n_project == 9 or "creator rewards" in low or "creativity program" in low:
+        return "crp"
+    if "creator plus" in low or "creator next" in low:
+        return "creator_plus"
+    if "video gift" in low or "gifts" in low:
+        return "video_gifts"
+    if "branded" in low or "ad auth" in low or "creator marketplace" in low:
+        return "ad_auth"
+    if "series" in low or "paid content" in low:
+        return "series"
+    if "shop" in low or "affiliate" in low:
+        return "ttshop_affiliate"
+    if m10n_project == 15 or "gaming" in low:
+        return "gaming_incentive"
+    if "artist" in low or "music" in low:
+        return "work_with_artist"
+    if m10n_project == 22 or "activit" in low:
+        return "activities"
+    return f"m10n_{m10n_project}" if m10n_project > 0 else ""
+
+
+def _serialize_m10n_program(p: Any) -> dict[str, Any]:
+    proj_id = int(getattr(p, "m10n_project", 0) or 0)
+    name = str(getattr(p, "name", "") or "")
+    return {
+        "m10n_project": proj_id,
+        "name": name,
+        "status_group": str(getattr(p, "status_group", "") or ""),
+        "requirements_met": int(getattr(p, "requirements_met", 0) or 0),
+        "total_requirements": int(getattr(p, "total_requirements", 0) or 0),
+        "restricted": bool(getattr(p, "is_access_restricted", False)),
+        "apply_url": str(getattr(p, "apply_url", "") or ""),
+        "cta_text": str(getattr(p, "program_cta_text", "") or ""),
+        "show_red_dot": bool(getattr(p, "show_red_dot", False)),
+        "activation_key": infer_program_activation_key(proj_id, name),
+    }
+
+
+def _safe_catalog_json(
+    sdk: TikTokSDK,
+    endpoint: str,
+    *,
+    params: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None,
+    resilient: bool = False,
+    allow_status_codes: tuple[int, ...] = (0,),
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    caller = getattr(sdk, "call_resilient", sdk.call_catalog) if resilient else sdk.call_catalog
+    kwargs: dict[str, Any] = {}
+    if params:
+        kwargs["params"] = params
+    if payload:
+        kwargs["payload"] = payload
+    try:
+        resp = caller(endpoint, **kwargs)
+    except Exception as exc:
+        safe_exc = redact_proxy_url(str(exc))
+        err = f"{endpoint}: {safe_exc}"
+        return {}, {"endpoint": endpoint, "http_status": 0, "status_code": -1, "status_msg": err, "ok": False}, err
+    http_status = _safe_int(getattr(resp, "status_code", 0))
+    raw = resp.json_data if isinstance(getattr(resp, "json_data", None), dict) else {}
+    api_err = _extract_api_error_msg(resp, raw)
+    base_resp = raw.get("BaseResp") if isinstance(raw.get("BaseResp"), dict) else {}
+    raw_code = (
+        raw.get("status_code")
+        if raw.get("status_code") is not None
+        else raw.get("statusCode")
+        if raw.get("statusCode") is not None
+        else raw.get("error_code")
+        if raw.get("error_code") is not None
+        else base_resp.get("StatusCode")
+    )
+    st_code = _safe_int(raw_code) if raw_code is not None else (0 if http_status in (200, 201) else -1)
+    st_msg = str(raw.get("status_msg") or raw.get("message") or getattr(resp, "error", "") or "")
+    msg_err = str(raw.get("message") or "").strip().lower() == "error"
+    has_payload = bool(raw)
+    ok = http_status in (200, 201) and has_payload and not api_err and not msg_err and st_code in allow_status_codes
+    err = "" if ok else (api_err or st_msg or ("empty_response" if not has_payload else f"HTTP {http_status} status_code={st_code}"))
+    step = {
+        "endpoint": endpoint,
+        "http_status": http_status,
+        "status_code": st_code,
+        "status_msg": st_msg,
+        "ok": ok,
+    }
+    return raw, step, err
+
+
+def _extract_ba_flags(ba_json: dict[str, Any]) -> tuple[bool, bool]:
+    if not isinstance(ba_json, dict) or not ba_json:
+        return False, False
+    node = ba_json.get("data") if isinstance(ba_json.get("data"), dict) else ba_json
+    is_ba = bool(
+        ba_json.get("is_business_account")
+        or ba_json.get("ba_conflict")
+        or node.get("is_business_account")
+        or node.get("ba_conflict")
+    )
+    if "can_quit" in ba_json:
+        can_quit = bool(ba_json["can_quit"])
+    elif "can_quit" in node:
+        can_quit = bool(node["can_quit"])
+    else:
+        can_quit = False
+    return is_ba, can_quit
+
+
+def _build_rewards_gate_list(
+    diag: Any,
+    *,
+    is_ba: bool,
+    vg_eligible: bool,
+    vg_reqs: list[Any],
+    showcase_ok: bool | None,
+    checked_map: dict[str, bool],
+) -> list[dict[str, Any]]:
+    active = set(getattr(diag, "active_ui_gates", ()) or ())
+    return [
+        {
+            "key": "gradient_punishment",
+            "checked": checked_map.get("appeal_status_v2", False),
+            "blocked": "gradient_punishment" in active,
+            "detail": f"remaining_sec={getattr(diag, 'remaining_cooldown_sec', 0)}"
+            if "gradient_punishment" in active
+            else "clean",
+        },
+        {
+            "key": "business_account_conflict",
+            "checked": checked_map.get("ba_quit_check", False),
+            "blocked": is_ba or "business_account_conflict" in active,
+            "detail": "business_account" if (is_ba or "business_account_conflict" in active) else "personal",
+        },
+        {
+            "key": "creator_plus_modal_lock",
+            "checked": checked_map.get("creator_plus_features", False),
+            "blocked": "creator_plus_modal_lock" in active,
+            "detail": "locked" if "creator_plus_modal_lock" in active else "open",
+        },
+        {
+            "key": "category_filtered",
+            "checked": checked_map.get("creator_tools", False),
+            "blocked": "category_filtered" in active,
+            "detail": "hidden" if "category_filtered" in active else "visible",
+        },
+        {
+            "key": "video_gifts",
+            "checked": checked_map.get("video_gift_eligibility", False),
+            "blocked": bool(vg_reqs) and not vg_eligible,
+            "detail": "eligible" if vg_eligible else f"reqs={len(vg_reqs)}",
+        },
+        {
+            "key": "ttshop_showcase_locked",
+            "checked": checked_map.get("dex_affiliate_ttshop_showcase", False),
+            "blocked": (showcase_ok is False) or ("ttshop_showcase_locked" in active),
+            "detail": "locked" if ((showcase_ok is False) or ("ttshop_showcase_locked" in active)) else "open",
+        },
+    ]
+
+
+def diagnose_creator_rewards_full_cli(sdk: TikTokSDK, *, account_id: str = "") -> dict[str, Any]:
+    cookies = sdk.client.export_cookies() if hasattr(sdk, "client") and hasattr(sdk.client, "export_cookies") else {}
+    eff_acc = str(account_id or cookies.get("uid_tt") or getattr(sdk, "device_id", "") or "")
+    errors: list[str] = []
+
+    t_json, t_step, t_err = _safe_catalog_json(sdk, "creator_tools")
+    a_json, a_step, a_err = _safe_catalog_json(
+        sdk,
+        "appeal_status_v2",
+        params={"object_type": "6", "object_id": eff_acc or "0", "source": "1"},
+    )
+    p_json, p_step, p_err = _safe_catalog_json(sdk, "creator_plus_features")
+    ba_json, ba_step, ba_err = _safe_catalog_json(sdk, "ba_quit_check")
+    prog_json, prog_step, prog_err = _safe_catalog_json(sdk, "mobile_m10n_all_programs")
+    vg_json, vg_step, vg_err = _safe_catalog_json(sdk, "video_gift_eligibility")
+    sc_json, sc_step, sc_err = _safe_catalog_json(sdk, "dex_affiliate_ttshop_showcase")
+
+    for err in (t_err, a_err, p_err, ba_err, prog_err, vg_err, sc_err):
+        if err:
+            errors.append(err)
+    any_core = bool(t_step["ok"] or a_step["ok"] or p_step["ok"] or prog_step["ok"])
+    diag = TikTokCreatorMonetizationSuite.diagnose_reapply_and_penalty(
+        tools_json=t_json if t_step["ok"] else {},
+        appeal_status_json=a_json if a_step["ok"] else {},
+        plus_features_json=p_json if p_step["ok"] else None,
+        ba_quit_check_json=ba_json if ba_step["ok"] else None,
+        showcase_json=sc_json if sc_step["ok"] else None,
+        account_id=eff_acc,
+    )
+    progs = TikTokCreatorMonetizationSuite.parse_m10n_all_programs(prog_json if prog_step["ok"] else {})
+    vg = TikTokCreatorMonetizationSuite.parse_video_gift_eligibility(vg_json if vg_step["ok"] else {})
+    is_ba, can_quit_ba = _extract_ba_flags(ba_json if ba_step["ok"] else {})
+    sc_node = sc_json.get("data", sc_json) if isinstance(sc_json.get("data"), dict) else sc_json
+    has_sc_fields = isinstance(sc_node, dict) and ("show_entrance" in sc_node or "have_permission" in sc_node)
+    showcase_ok = (
+        bool(sc_node.get("show_entrance", True)) and bool(sc_node.get("have_permission", True))
+        if (sc_step["ok"] and has_sc_fields)
+        else None
+    )
+    crp = progs.crp_program
+    out = asdict(diag)
+    out["active_ui_gates"] = list(diag.active_ui_gates)
+    out["ok"] = any_core
+    out["success"] = any_core
+    out["is_business_account"] = is_ba
+    out["can_quit_business_account"] = can_quit_ba
+    out["video_gifts_eligible"] = vg.is_eligible
+    out["video_gifts_requirements"] = [asdict(r) for r in vg.requirements]
+    out["crp_status"] = crp.status_group if crp else ""
+    out["crp_requirements_met"] = crp.requirements_met if crp else 0
+    out["crp_total_requirements"] = crp.total_requirements if crp else 0
+    out["ttshop_showcase_accessible"] = showcase_ok
+    out["programs"] = {
+        "active": [_serialize_m10n_program(p) for p in progs.active_programs],
+        "eligible": [_serialize_m10n_program(p) for p in progs.eligible_programs],
+        "ineligible": [_serialize_m10n_program(p) for p in progs.ineligible_programs],
+    }
+    out["gates"] = _build_rewards_gate_list(
+        diag,
+        is_ba=is_ba,
+        vg_eligible=vg.is_eligible,
+        vg_reqs=vg.requirements,
+        showcase_ok=showcase_ok,
+        checked_map={
+            "appeal_status_v2": bool(a_step["ok"]),
+            "ba_quit_check": bool(ba_step["ok"]),
+            "creator_plus_features": bool(p_step["ok"]),
+            "creator_tools": bool(t_step["ok"]),
+            "video_gift_eligibility": bool(vg_step["ok"]),
+            "dex_affiliate_ttshop_showcase": bool(sc_step["ok"]),
+        },
+    )
+    out.update(classify_creator_errors(errors, any_available=any_core))
+    return out
+
+
+def _find_program_by_key(progs: Any, key: str) -> Any:
+    want = (key or "").strip().lower()
+    for grp in (progs.active_programs, progs.eligible_programs, progs.ineligible_programs):
+        for item in grp:
+            if infer_program_activation_key(item.m10n_project, item.name) == want:
+                return item
+    return None
+
+
+def _enroll_crp_flow(
+    sdk: TikTokSDK,
+    *,
+    mode: str,
+    progs: Any,
+    steps: list[dict[str, Any]],
+    errors: list[str],
+) -> dict[str, Any]:
+    crp = progs.crp_program
+    apply_url = str(getattr(crp, "apply_url", "") or "")
+    if crp is not None and crp.status_group == "active":
+        return {
+            "ok": True,
+            "already_active": True,
+            "requires_web_step": False,
+            "apply_url": apply_url,
+            "action_taken": "already_active",
+            "new_rewards_status": "active",
+            "status_code": 0,
+            "status_msg": "already_active",
+            "message": "Kênh đã tham gia Quỹ Sáng Tạo.",
+        }
+    eff_mode = (mode or "auto").strip().lower()
+    if eff_mode == "auto":
+        elig_json, elig_step, _ = _safe_catalog_json(sdk, "creator_monetization_reapply_eligibility")
+        steps.append(elig_step)
+        eff_mode = "reapply" if (elig_json.get("reapply_available_date") or elig_json.get("remaining_cool_off_days")) else "apply"
+    primary_ep = "creator_monetization_reapply" if eff_mode == "reapply" else "creator_monetization_apply"
+    primary_payload = {"confirm": "1", "program_type": "crp"} if eff_mode == "reapply" else {"program_type": "crp"}
+    _, p_step, p_err = _safe_catalog_json(sdk, primary_ep, payload=primary_payload, resilient=True)
+    steps.append(p_step)
+    if p_err:
+        errors.append(p_err)
+    _, c_step, c_err = _safe_catalog_json(
+        sdk,
+        "creator_plus_enroll",
+        resilient=True,
+        allow_status_codes=(0, 4),
+    )
+    steps.append(c_step)
+    if c_err:
+        errors.append(c_err)
+    ok = bool(p_step["ok"])
+    return {
+        "ok": ok,
+        "already_active": False,
+        "requires_web_step": (not ok) and bool(apply_url),
+        "apply_url": apply_url,
+        "action_taken": f"crp_{eff_mode}",
+        "new_rewards_status": "active" if ok else (crp.status_group if crp else ""),
+        "status_code": _safe_int(p_step["status_code"]),
+        "status_msg": str(p_step["status_msg"]),
+        "message": "Đã gửi yêu cầu tham gia Quỹ Sáng Tạo."
+        if ok
+        else (p_err or "Không thể kích hoạt Quỹ Sáng Tạo."),
+    }
+
+
+def _enroll_video_gifts_flow(
+    sdk: TikTokSDK,
+    *,
+    enable: bool,
+    steps: list[dict[str, Any]],
+    errors: list[str],
+) -> dict[str, Any]:
+    reqs_out: list[dict[str, Any]] = []
+    if enable:
+        vg_json, vg_step, vg_err = _safe_catalog_json(sdk, "video_gift_eligibility")
+        steps.append(vg_step)
+        if vg_err or not vg_step["ok"]:
+            if vg_err:
+                errors.append(vg_err)
+            return {
+                "ok": False,
+                "action_taken": "video_gifts_eligibility_failed",
+                "status_code": _safe_int(vg_step["status_code"]),
+                "status_msg": str(vg_step["status_msg"]),
+                "message": vg_err or "Không thể kiểm tra điều kiện Quà tặng Video.",
+                "requirements": reqs_out,
+            }
+        vg = TikTokCreatorMonetizationSuite.parse_video_gift_eligibility(vg_json)
+        reqs_out = [asdict(r) for r in vg.requirements]
+        if vg.requirements and not vg.is_eligible:
+            return {
+                "ok": False,
+                "action_taken": "video_gifts_ineligible",
+                "status_code": _safe_int(vg_step["status_code"]),
+                "status_msg": "ineligible",
+                "message": "Kênh chưa đáp ứng đủ điều kiện bật Quà tặng Video.",
+                "requirements": reqs_out,
+            }
+    val = "1" if enable else "0"
+    _, set_step, set_err = _safe_catalog_json(sdk, "video_gift_setting", payload={"accept_video_gift": val}, resilient=True)
+    steps.append(set_step)
+    if set_err:
+        errors.append(set_err)
+    ok = bool(set_step["ok"])
+    return {
+        "ok": ok,
+        "action_taken": "video_gifts_enable" if enable else "video_gifts_disable",
+        "status_code": _safe_int(set_step["status_code"]),
+        "status_msg": str(set_step["status_msg"]),
+        "message": ("Đã bật Quà tặng Video." if enable else "Đã tắt Quà tặng Video.") if ok else (set_err or "Không thể cập nhật Quà tặng Video."),
+        "requirements": reqs_out,
+    }
+
+
+def _enroll_quit_ba_flow(
+    sdk: TikTokSDK,
+    *,
+    confirm_quit_ba: bool,
+    steps: list[dict[str, Any]],
+    errors: list[str],
+) -> dict[str, Any]:
+    ba_json, ck_step, ck_err = _safe_catalog_json(sdk, "ba_quit_check")
+    steps.append(ck_step)
+    if ck_err or not ck_step["ok"]:
+        if ck_err:
+            errors.append(ck_err)
+        return {
+            "ok": False,
+            "requires_confirmation": False,
+            "is_business_account": False,
+            "can_quit_business_account": False,
+            "action_taken": "quit_ba_check_failed",
+            "status_code": _safe_int(ck_step["status_code"]),
+            "status_msg": str(ck_step["status_msg"]),
+            "message": ck_err or "Không kiểm tra được trạng thái Tài khoản Doanh nghiệp.",
+        }
+    is_ba, can_quit = _extract_ba_flags(ba_json)
+    if not is_ba:
+        return {
+            "ok": True,
+            "requires_confirmation": False,
+            "is_business_account": False,
+            "can_quit_business_account": False,
+            "action_taken": "already_personal",
+            "status_code": 0,
+            "status_msg": "already_personal",
+            "message": "Tài khoản hiện đang là Tài khoản Cá nhân.",
+        }
+    if not confirm_quit_ba:
+        return {
+            "ok": True,
+            "requires_confirmation": True,
+            "is_business_account": is_ba,
+            "can_quit_business_account": can_quit,
+            "action_taken": "quit_ba_check_only",
+            "status_code": _safe_int(ck_step["status_code"]),
+            "status_msg": str(ck_step["status_msg"]),
+            "message": "Cần xác nhận trước khi chuyển Tài khoản Doanh nghiệp về Cá nhân.",
+        }
+    if not can_quit:
+        return {
+            "ok": False,
+            "requires_confirmation": False,
+            "is_business_account": True,
+            "can_quit_business_account": False,
+            "action_taken": "quit_ba_not_allowed",
+            "status_code": _safe_int(ck_step["status_code"]),
+            "status_msg": "cannot_quit_business_account",
+            "message": "Tài khoản Doanh nghiệp hiện đang bị ràng buộc nên chưa thể chuyển về Cá nhân.",
+        }
+    _, q_step, q_err = _safe_catalog_json(sdk, "ba_quit", resilient=True)
+    steps.append(q_step)
+    if q_err:
+        errors.append(q_err)
+    ok = bool(q_step["ok"])
+    return {
+        "ok": ok,
+        "requires_confirmation": False,
+        "is_business_account": not ok,
+        "can_quit_business_account": can_quit,
+        "action_taken": "quit_ba_executed",
+        "status_code": _safe_int(q_step["status_code"]),
+        "status_msg": str(q_step["status_msg"]),
+        "message": "Đã chuyển sang Tài khoản Cá nhân." if ok else (q_err or "Không thể chuyển đổi tài khoản."),
+    }
+
+
+_WEB_GATED_PROGRAM_KEYS = frozenset({
+    "series",
+    "ttshop_affiliate",
+    "gaming_incentive",
+    "work_with_artist",
+    "activities",
+})
+
+
+def enroll_creator_program_cli(
+    sdk: TikTokSDK,
+    *,
+    program: str,
+    mode: str = "auto",
+    enable: bool = True,
+    confirm_quit_ba: bool = False,
+    account_id: str = "",
+) -> dict[str, Any]:
+    prog_key = (program or "crp").strip().lower()
+    steps: list[dict[str, Any]] = []
+    errors: list[str] = []
+    prog_json, prog_step, prog_err = _safe_catalog_json(sdk, "mobile_m10n_all_programs")
+    progs = TikTokCreatorMonetizationSuite.parse_m10n_all_programs(prog_json if prog_step["ok"] else {})
+
+    if prog_key == "crp":
+        res = _enroll_crp_flow(sdk, mode=mode, progs=progs, steps=steps, errors=errors)
+    elif prog_key == "creator_plus":
+        _, f_step, f_err = _safe_catalog_json(sdk, "creator_plus_features")
+        steps.append(f_step)
+        if f_err:
+            errors.append(f_err)
+        _, e_step, e_err = _safe_catalog_json(
+            sdk,
+            "creator_plus_enroll",
+            resilient=True,
+            allow_status_codes=(0, 4),
+        )
+        steps.append(e_step)
+        if e_err:
+            errors.append(e_err)
+        ok = bool(e_step["ok"])
+        res = {
+            "ok": ok,
+            "action_taken": "creator_plus_enroll",
+            "status_code": _safe_int(e_step["status_code"]),
+            "status_msg": str(e_step["status_msg"]),
+            "message": "Đã kích hoạt Creator Plus." if ok else (e_err or "Không thể kích hoạt Creator Plus."),
+        }
+    elif prog_key == "video_gifts":
+        res = _enroll_video_gifts_flow(sdk, enable=enable, steps=steps, errors=errors)
+    elif prog_key == "ad_auth":
+        val = "1" if enable else "0"
+        _, a_step, a_err = _safe_catalog_json(sdk, "ad_authorization_update", payload={"ad_authorization": val}, resilient=True)
+        steps.append(a_step)
+        if a_err:
+            errors.append(a_err)
+        ok = bool(a_step["ok"])
+        res = {
+            "ok": ok,
+            "action_taken": "ad_auth_enable" if enable else "ad_auth_disable",
+            "status_code": _safe_int(a_step["status_code"]),
+            "status_msg": str(a_step["status_msg"]),
+            "message": ("Đã bật Ủy quyền quảng cáo." if enable else "Đã tắt Ủy quyền quảng cáo.") if ok else (a_err or "Không thể cập nhật Ủy quyền quảng cáo."),
+        }
+    elif prog_key == "quit_ba":
+        res = _enroll_quit_ba_flow(sdk, confirm_quit_ba=confirm_quit_ba, steps=steps, errors=errors)
+    else:
+        matched = _find_program_by_key(progs, prog_key)
+        is_known_web = prog_key in _WEB_GATED_PROGRAM_KEYS or matched is not None
+        if not is_known_web:
+            if prog_err:
+                errors.append(prog_err)
+            res = {
+                "ok": False,
+                "requires_web_step": False,
+                "apply_url": "",
+                "action_taken": "unknown_program",
+                "status_code": -1,
+                "status_msg": "unknown_program",
+                "message": f"Chương trình thưởng không hợp lệ: {prog_key}",
+            }
+        else:
+            apply_url = str(getattr(matched, "apply_url", "") or "")
+            sub_err = ""
+            if prog_key == "series":
+                _, s_step, sub_err = _safe_catalog_json(sdk, "paid_content_creator_collections")
+                steps.append(s_step)
+            elif prog_key == "ttshop_affiliate":
+                _, s_step, sub_err = _safe_catalog_json(sdk, "dex_affiliate_ttshop_showcase")
+                steps.append(s_step)
+            if sub_err:
+                errors.append(sub_err)
+            if prog_err and not apply_url:
+                errors.append(prog_err)
+            ok = bool(apply_url) and not sub_err
+            res = {
+                "ok": ok,
+                "requires_web_step": True,
+                "apply_url": apply_url,
+                "action_taken": "web_registration_required",
+                "status_code": 0 if ok else -1,
+                "status_msg": str(getattr(matched, "status_group", "") or ("web_step" if ok else "missing_apply_url")),
+                "message": "Chương trình cần hoàn tất xác nhận trên trang đăng ký."
+                if ok
+                else (sub_err or prog_err or "Chưa có đường dẫn đăng ký cho chương trình này."),
+            }
+
+    out: dict[str, Any] = {
+        "ok": bool(res.get("ok", False)),
+        "success": bool(res.get("ok", False)),
+        "program": prog_key,
+        "account_id": str(account_id or getattr(sdk, "device_id", "") or ""),
+        "already_active": bool(res.get("already_active", False)),
+        "requires_web_step": bool(res.get("requires_web_step", False)),
+        "requires_confirmation": bool(res.get("requires_confirmation", False)),
+        "apply_url": str(res.get("apply_url") or ""),
+        "action_taken": str(res.get("action_taken") or ""),
+        "new_rewards_status": str(res.get("new_rewards_status") or ""),
+        "status_code": _safe_int(res.get("status_code", 0)),
+        "status_msg": str(res.get("status_msg") or ""),
+        "message": str(res.get("message") or ""),
+        "steps": steps,
+    }
+    for extra_k in ("is_business_account", "can_quit_business_account", "requirements"):
+        if extra_k in res:
+            out[extra_k] = res[extra_k]
+    out.update(classify_creator_errors(errors, any_available=out["ok"]))
+    return out
+
+
+def _normalize_task_campaign(item: dict[str, Any]) -> dict[str, Any] | None:
+    title = str(item.get("title") or item.get("name") or item.get("task_name") or "").strip()
+    if not title:
+        return None
+    return {
+        "campaign_id": str(item.get("task_id") or item.get("campaign_id") or item.get("id") or title),
+        "title": title,
+        "reward_desc": str(item.get("reward_desc") or item.get("reward") or item.get("payout_estimate") or ""),
+        "status": str(item.get("status") or item.get("status_group") or "available"),
+        "source": "task_list",
+        "apply_url": str(item.get("apply_url") or item.get("schema") or ""),
+    }
+
+
+def fetch_creator_campaigns_cli(sdk: TikTokSDK, *, live: bool = False) -> dict[str, Any] | list[dict[str, Any]]:
+    if not live:
+        return [asdict(c) for c in VERIFIED_HIDDEN_CAMPAIGNS]
+    errors: list[str] = []
+    campaigns: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    task_json, task_step, t_err = _safe_catalog_json(sdk, "mobile_m10n_task_list")
+    if t_err:
+        errors.append(t_err)
+    live_task_count = 0
+    if task_step["ok"]:
+        node = task_json.get("data") if isinstance(task_json.get("data"), dict) else task_json
+        raw_tasks = (
+            node.get("task_list")
+            or node.get("tasks")
+            or node.get("campaigns")
+            or task_json.get("task_list")
+            or []
+        )
+        if isinstance(raw_tasks, list):
+            for raw in raw_tasks:
+                if not isinstance(raw, dict):
+                    continue
+                norm = _normalize_task_campaign(raw)
+                if norm and norm["title"].lower() not in seen:
+                    seen.add(norm["title"].lower())
+                    campaigns.append(norm)
+                    live_task_count += 1
+
+    prog_json, prog_step, p_err = _safe_catalog_json(sdk, "mobile_m10n_all_programs")
+    if p_err:
+        errors.append(p_err)
+    if prog_step["ok"]:
+        progs = TikTokCreatorMonetizationSuite.parse_m10n_all_programs(prog_json)
+        for item in (*progs.eligible_programs, *progs.active_programs):
+            key = item.name.strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                campaigns.append(
+                    {
+                        "campaign_id": f"m10n_{item.m10n_project}",
+                        "title": item.name,
+                        "reward_desc": item.program_cta_text or f"{item.requirements_met}/{item.total_requirements}",
+                        "status": item.status_group,
+                        "source": "all_programs",
+                        "apply_url": item.apply_url,
+                    }
+                )
+
+    any_live = bool(task_step["ok"] or prog_step["ok"])
+    if any_live and not campaigns:
+        for c in VERIFIED_HIDDEN_CAMPAIGNS:
+            campaigns.append(
+                {
+                    "campaign_id": c.scene_key,
+                    "title": c.name,
+                    "reward_desc": c.payout_estimate,
+                    "status": "catalog",
+                    "source": "catalog",
+                    "apply_url": c.deep_link_schema,
+                }
+            )
+
+    out: dict[str, Any] = {
+        "ok": any_live,
+        "source": "live" if any_live else "error",
+        "live_task_count": live_task_count,
+        "campaigns": campaigns,
+        "message": "" if any_live else (errors[0] if errors else "Không tải được chiến dịch thưởng."),
+    }
+    out.update(classify_creator_errors(errors, any_available=any_live))
+    return out
 
 
 def json_dumps_pretty(payload: Any) -> str:

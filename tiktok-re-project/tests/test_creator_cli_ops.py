@@ -1974,6 +1974,551 @@ def test_fetch_video_covers_cli_downloads_allowed_cdn_and_blocks_ssrf_and_traver
     assert json.loads(buf_missing.getvalue())["ok"] is False
 
 
+def test_modify_visibility_uses_apk_exact_get_method_without_fabricated_body_and_fails_closed() -> None:
+    from src.api_catalog import VideoPrivacy
+    from src.creator_cli_ops import set_remote_video_visibility_cli
+    from src.sdk import TikTokSDK
+
+    sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
+    for priv, expected_type in (
+        (VideoPrivacy.PUBLIC, "1"),
+        (VideoPrivacy.PRIVATE, "2"),
+        (VideoPrivacy.FRIENDS, "3"),
+    ):
+        req = sdk.advanced_video_manager.prepare_modify_visibility("7712491980189666582", priv, ts=1795654558)
+        assert req["method"] == "GET"
+        assert not req.get("body")
+        assert "aweme_id=7712491980189666582" in req["url"]
+        assert f"type={expected_type}" in req["url"]
+        assert "privacy_level" not in req["url"]
+        assert "item_id" not in req["url"]
+
+    called: list[tuple[str, Any]] = []
+    fake_sdk = SimpleNamespace(
+        advanced_video_manager=SimpleNamespace(
+            modify_visibility=lambda aid, p: called.append((aid, p))
+            or SimpleNamespace(status_code=200, json_data={"status_code": 0})
+        )
+    )
+    bad = set_remote_video_visibility_cli(fake_sdk, aweme_id="7712491980189666582", privacy="invalid_mode")  # type: ignore[arg-type]
+    assert bad["ok"] is False
+    assert called == []
+
+
+def test_submit_video_appeal_uploads_evidence_images_attaches_uris_and_fails_closed_on_bad_image(tmp_path: Path) -> None:
+    from src.creator_cli_ops import submit_video_appeal_cli
+
+    png_path = tmp_path / "timeline_proof.png"
+    jpg_path = tmp_path / "studio_photo.jpg"
+    bad_path = tmp_path / "spoof.png"
+    png_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 48)
+    jpg_path.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 48)
+    bad_path.write_bytes(b"<html>not an image</html>")
+
+    uploaded_count = 0
+    captured_crp: list[dict[str, Any]] = []
+    captured_comm: list[dict[str, Any]] = []
+
+    class _AppealEvidenceSdk:
+        def __init__(self) -> None:
+            self.device_id = "7431006553201164931"
+            self.client = SimpleNamespace(
+                execute=self._execute,
+                export_cookies=lambda: {"sessionid": "sess_ok", "uid_tt": "12345"},
+            )
+            self.advanced_video_manager = SimpleNamespace(submit_audit_appeal=self._submit_comm)
+
+        def prepare_catalog_request(self, name: str, **kw):
+            return {"endpoint": name, **kw}
+
+        def _execute(self, req: dict[str, Any]):
+            nonlocal uploaded_count
+            if req.get("endpoint") == "upload_image":
+                uploaded_count += 1
+                uri = f"tos-maliva-i-appeal/proof_{uploaded_count}"
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={"status_code": 0, "data": {"uri": uri, "url_list": [f"https://p16-sign-va.tiktokcdn.com/{uri}.jpg"]}},
+                    headers={"content-type": "application/json"},
+                )
+            return SimpleNamespace(status_code=200, json_data={"status_code": 0}, headers={})
+
+        def call_catalog(self, name: str, **kw):
+            if name == "creator_monetization_appeal":
+                captured_crp.append(dict(kw.get("payload") or {}))
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={"status_code": 0, "status_msg": "ok", "ticket_id": "tkt-crp-77"},
+                    headers={"content-type": "application/json"},
+                )
+            return SimpleNamespace(status_code=200, json_data={"status_code": 0}, headers={})
+
+        def _submit_comm(
+            self,
+            aweme_id: str,
+            reason: str,
+            *,
+            violation_id: str = "",
+            reason_code: int = 1,
+            evidence_uris: list[str] | None = None,
+            evidence_urls: list[str] | None = None,
+        ):
+            captured_comm.append(
+                {
+                    "aweme_id": aweme_id,
+                    "reason": reason,
+                    "violation_id": violation_id,
+                    "reason_code": reason_code,
+                    "evidence_uris": list(evidence_uris or []),
+                    "evidence_urls": list(evidence_urls or []),
+                }
+            )
+            return SimpleNamespace(
+                status_code=200,
+                json_data={"status_code": 0, "appeal_id": "apl-comm-88"},
+                headers={"content-type": "application/json"},
+            )
+
+    sdk = _AppealEvidenceSdk()
+    crp_res = submit_video_appeal_cli(
+        sdk,  # type: ignore[arg-type]
+        aweme_id="7724001",
+        violation_id="v-101",
+        kind="crp",
+        reason_code=1,
+        appeal_text="Original footage filmed in studio.",
+        evidence_paths=[str(png_path), str(jpg_path)],
+        evidence_type="timeline_project",
+    )
+    assert crp_res["ok"] is True
+    assert crp_res["ticket_id"] == "tkt-crp-77"
+    assert len(crp_res["uploaded_evidence_uris"]) == 2
+    assert len(captured_crp) == 1
+    assert "tos-maliva-i-appeal/proof_1" in captured_crp[0]["evidence_urls"]
+    assert "tos-maliva-i-appeal/proof_2" in captured_crp[0]["evidence_urls"]
+
+    comm_res = submit_video_appeal_cli(
+        sdk,  # type: ignore[arg-type]
+        aweme_id="7724002",
+        violation_id="pen-202",
+        kind="community",
+        reason_code=2,
+        appeal_text="Educational commentary.",
+        evidence_paths=[str(png_path)],
+        evidence_type="screenshot_proof",
+    )
+    assert comm_res["ok"] is True
+    assert comm_res["ticket_id"] == "apl-comm-88"
+    assert len(captured_comm) == 1
+    assert captured_comm[0]["violation_id"] == "pen-202"
+    assert captured_comm[0]["evidence_uris"] == ["tos-maliva-i-appeal/proof_3"]
+
+    prev_crp_len = len(captured_crp)
+    bad_res = submit_video_appeal_cli(
+        sdk,  # type: ignore[arg-type]
+        aweme_id="7724003",
+        violation_id="v-103",
+        kind="crp",
+        reason_code=1,
+        appeal_text="Should fail closed.",
+        evidence_paths=[str(bad_path)],
+    )
+    assert bad_res["ok"] is False
+    assert len(captured_crp) == prev_crp_len
+
+    manifest = tmp_path / "evidence.json"
+    manifest.write_text(
+        json.dumps({"evidence_type": "raw_footage", "images": [str(png_path)]}),
+        encoding="utf-8",
+    )
+    note_f = tmp_path / "note.txt"
+    note_f.write_text("CLI manifest test", encoding="utf-8")
+    parser = _build_parser()
+    buf = io.StringIO()
+    args = parser.parse_args(
+        [
+            "tiktok-creator",
+            "appeal-video",
+            "--aweme-id",
+            "7724004",
+            "--violation-id",
+            "v-104",
+            "--kind",
+            "crp",
+            "--reason-code",
+            "1",
+            "--note-file",
+            str(note_f),
+            "--evidence-manifest",
+            str(manifest),
+            "--json",
+        ]
+    )
+    with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk), redirect_stdout(buf):
+        rc = dispatch_legacy_cli_command(args)
+    assert rc == 0
+    cli_out = json.loads(buf.getvalue())
+    assert cli_out["ok"] is True
+    assert len(cli_out["uploaded_evidence_uris"]) == 1
+
+
+def test_check_video_appeal_status_routes_community_to_video_object_type_2() -> None:
+    from src.creator_cli_ops import check_video_appeal_status_cli
+
+    seen_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _StatusSdk:
+        device_id = "7431006553201164931"
+
+        def call_catalog(self, name: str, **kw):
+            seen_calls.append((name, dict(kw.get("params") or {})))
+            if name == "appeal_status_v2":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={"status_code": 0, "status": 1, "punish_log_id": "pun-55", "pop_title": "Under review"},
+                    headers={"content-type": "application/json"},
+                )
+            return SimpleNamespace(status_code=200, json_data={}, headers={})
+
+    out = check_video_appeal_status_cli(_StatusSdk(), aweme_id="7724099", kind="community")  # type: ignore[arg-type]
+    assert out["ok"] is True
+    assert out["ticket_id"] == "pun-55"
+    assert ("appeal_status_v2", {"object_type": "2", "object_id": "7724099", "source": "1"}) in seen_calls
+
+    reapply_called = False
+
+    class _FailStatusSdk:
+        device_id = "7431006553201164931"
+
+        def __init__(self) -> None:
+            def _bad_reapply(**_kw):
+                nonlocal reapply_called
+                reapply_called = True
+                return SimpleNamespace(status="none", ticket_id="", can_appeal=False, reason="")
+
+            self.creator_reapply_engine = SimpleNamespace(query_appeal_status=_bad_reapply)
+
+        def call_catalog(self, _name: str, **_kw):
+            return SimpleNamespace(status_code=503, json_data={}, error="HTTP 503", headers={})
+
+    fail_out = check_video_appeal_status_cli(_FailStatusSdk(), aweme_id="7724099", kind="community")  # type: ignore[arg-type]
+    assert fail_out["ok"] is False
+    assert fail_out["status"] == ""
+    assert reapply_called is False
+
+
+def test_api_catalog_exposes_ba_quit_and_mobile_m10n_task_list() -> None:
+    from src.api_catalog import TIKTOK_API_CATALOG, Endpoints
+
+    assert Endpoints.BA_QUIT == "/aweme/v1/ad/ba/quit/"
+    assert "ba_quit" in TIKTOK_API_CATALOG
+    assert TIKTOK_API_CATALOG["ba_quit"].method == "GET"
+    assert TIKTOK_API_CATALOG["ba_quit"].path == "/aweme/v1/ad/ba/quit/"
+    assert "mobile_m10n_task_list" in TIKTOK_API_CATALOG
+    assert TIKTOK_API_CATALOG["mobile_m10n_task_list"].host_type == "api"
+    assert TIKTOK_API_CATALOG["mobile_m10n_task_list"].path == "/tiktok/v1/creator/m10n_center/task_list"
+
+
+def test_build_full_creator_stats_preserves_program_metadata_and_no_active_reapply_false_positive() -> None:
+    sdk = _FakeSdk()
+    orig_call = sdk.call_catalog
+
+    def _call(name: str, **kw):
+        if name in ("mobile_m10n_all_programs", "creator_m10n_all_programs"):
+            return SimpleNamespace(
+                status_code=200,
+                json_data={
+                    "active_m10n_programs": [
+                        {
+                            "m10n_project": 9,
+                            "name": "Creator Rewards Program",
+                            "requirements_met": 3,
+                            "total_requirements": 3,
+                            "apply_url": "aweme://webview?url=creator-incentive",
+                            "program_cta_text": "View",
+                            "show_red_dot": False,
+                        }
+                    ],
+                    "eligible_to_apply_m10n_programs": [
+                        {
+                            "m10n_project": 15,
+                            "name": "Gaming Incentive Program",
+                            "requirements_met": 2,
+                            "total_requirements": 2,
+                            "apply_url": "aweme://roma_redirect?group=gaming",
+                            "program_cta_text": "Join",
+                            "show_red_dot": True,
+                        }
+                    ],
+                    "ineligible_to_apply_m10n_programs": [],
+                },
+            )
+        return orig_call(name, **kw)
+
+    sdk.call_catalog = _call  # type: ignore[method-assign]
+    rep = build_full_creator_stats(sdk, profile_id=1, account_id="100998877")  # type: ignore[arg-type]
+    active = rep["monetization"]["programs"]["active"]
+    eligible = rep["monetization"]["programs"]["eligible"]
+    assert active[0]["m10n_project"] == 9
+    assert active[0]["apply_url"] == "aweme://webview?url=creator-incentive"
+    assert active[0]["activation_key"] == "crp"
+    assert eligible[0]["m10n_project"] == 15
+    assert eligible[0]["cta_text"] == "Join"
+    assert eligible[0]["show_red_dot"] is True
+    assert eligible[0]["activation_key"] == "gaming_incentive"
+    assert rep["monetization"]["eligibility"]["can_reapply"] is False
+
+
+def test_diagnose_creator_rewards_full_checks_all_gates() -> None:
+    from src.creator_cli_ops import diagnose_creator_rewards_full_cli
+
+    called: list[str] = []
+
+    class _DiagSdk:
+        device_id = "7431006553201164931"
+        client = _FakeClient()
+
+        def call_catalog(self, name: str, **_kw):
+            called.append(name)
+            data_map = {
+                "creator_tools": {"creator_tools": [{"category": 1}, {"category": 2}]},
+                "appeal_status_v2": {"status_code": 0, "status": 5, "ban_time": 0, "ban_type": 0},
+                "creator_plus_features": {"creator_plus_status": 1, "features": []},
+                "ba_quit_check": {"status_code": 0, "is_business_account": True, "can_quit": True},
+                "mobile_m10n_all_programs": {
+                    "active_m10n_programs": [],
+                    "eligible_to_apply_m10n_programs": [
+                        {"m10n_project": 9, "name": "Creator Rewards Program", "requirements_met": 3, "total_requirements": 3}
+                    ],
+                    "ineligible_to_apply_m10n_programs": [],
+                },
+                "video_gift_eligibility": {
+                    "status_code": 0,
+                    "requirements": [
+                        {"key": "followers", "description": "10K followers", "status": 1},
+                        {"key": "age", "description": "18+", "status": 1},
+                    ],
+                },
+                "dex_affiliate_ttshop_showcase": {"status_code": 0, "show_entrance": True, "have_permission": False},
+            }
+            return SimpleNamespace(status_code=200, json_data=data_map.get(name, {}), headers={})
+
+    out = diagnose_creator_rewards_full_cli(_DiagSdk(), account_id="100998877")  # type: ignore[arg-type]
+    assert "ba_quit_check" in called
+    assert "mobile_m10n_all_programs" in called
+    assert "video_gift_eligibility" in called
+    assert "dex_affiliate_ttshop_showcase" in called
+    assert out["is_business_account"] is True
+    assert out["can_quit_business_account"] is True
+    assert out["video_gifts_eligible"] is True
+    assert out["crp_status"] == "eligible"
+    assert "business_account_conflict" in out["active_ui_gates"]
+    assert "ttshop_showcase_locked" in out["active_ui_gates"]
+    assert len(out["gates"]) >= 6
+
+
+def test_enroll_creator_program_cli_supports_crp_video_gifts_ad_auth_quit_ba_and_lynx() -> None:
+    from src.creator_cli_ops import enroll_creator_program_cli
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _EnrollSdk:
+        device_id = "7431006553201164931"
+        client = _FakeClient()
+
+        def call_catalog(self, name: str, **kw):
+            calls.append((name, dict(kw.get("payload") or kw.get("params") or {})))
+            if name == "mobile_m10n_all_programs":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={
+                        "active_m10n_programs": [],
+                        "eligible_to_apply_m10n_programs": [
+                            {"m10n_project": 9, "name": "Creator Rewards Program", "requirements_met": 3, "total_requirements": 3, "apply_url": "aweme://webview?url=crp"},
+                            {"m10n_project": 15, "name": "Gaming Incentive Program", "requirements_met": 1, "total_requirements": 1, "apply_url": "aweme://roma_redirect?group=gaming"},
+                        ],
+                        "ineligible_to_apply_m10n_programs": [],
+                    },
+                    headers={},
+                    url="https://api16-normal-useast5.tiktokv.us/tiktok/v1/creator/m10n_center/all_programs",
+                )
+            if name == "video_gift_eligibility":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={"status_code": 0, "requirements": [{"key": "age", "description": "18+", "status": 1}]},
+                    headers={},
+                    url="https://api16-normal-useast5.tiktokv.us/tiktok/v1/gift/eligibility/",
+                )
+            if name == "ba_quit_check":
+                return SimpleNamespace(
+                    status_code=200,
+                    json_data={"status_code": 0, "is_business_account": True, "can_quit": True},
+                    headers={},
+                    url="https://api16-normal-useast5.tiktokv.us/aweme/v1/ad/ba/quitcheck/",
+                )
+            return SimpleNamespace(
+                status_code=200,
+                json_data={"status_code": 0, "status_msg": "ok"},
+                headers={},
+                url=f"https://api16-normal-useast5.tiktokv.us/{name}",
+            )
+
+        def call_resilient(self, name: str, **kw):
+            return self.call_catalog(name, **kw)
+
+    sdk = _EnrollSdk()
+    crp_apply = enroll_creator_program_cli(sdk, program="crp", mode="apply")  # type: ignore[arg-type]
+    assert crp_apply["ok"] is True
+    assert any(c[0] == "creator_monetization_apply" for c in calls)
+    assert any(c[0] == "creator_plus_enroll" for c in calls)
+
+    calls.clear()
+    vg_res = enroll_creator_program_cli(sdk, program="video_gifts", enable=True)  # type: ignore[arg-type]
+    assert vg_res["ok"] is True
+    assert ("video_gift_setting", {"accept_video_gift": "1"}) in calls
+
+    calls.clear()
+    ad_res = enroll_creator_program_cli(sdk, program="ad_auth", enable=True)  # type: ignore[arg-type]
+    assert ad_res["ok"] is True
+    assert ("ad_authorization_update", {"ad_authorization": "1"}) in calls
+
+    calls.clear()
+    ba_check = enroll_creator_program_cli(sdk, program="quit_ba", confirm_quit_ba=False)  # type: ignore[arg-type]
+    assert ba_check["requires_confirmation"] is True
+    assert all(c[0] != "ba_quit" for c in calls)
+    ba_exec = enroll_creator_program_cli(sdk, program="quit_ba", confirm_quit_ba=True)  # type: ignore[arg-type]
+    assert ba_exec["ok"] is True
+    assert any(c[0] == "ba_quit" for c in calls)
+
+    calls.clear()
+    lynx_res = enroll_creator_program_cli(sdk, program="gaming_incentive")  # type: ignore[arg-type]
+    assert lynx_res["ok"] is True
+    assert lynx_res["requires_web_step"] is True
+    assert "gaming" in lynx_res["apply_url"]
+
+
+def test_cli_enroll_and_live_campaigns_subcommands() -> None:
+    parser = _build_parser()
+    sdk = _FakeSdk()
+    sdk.call_resilient = sdk.call_catalog  # type: ignore[attr-defined]
+
+    orig_call = sdk.call_catalog
+
+    def _call(name: str, **kw):
+        if name == "mobile_m10n_task_list":
+            return SimpleNamespace(
+                status_code=200,
+                json_data={
+                    "status_code": 0,
+                    "task_list": [
+                        {
+                            "task_id": "t-901",
+                            "title": "Spring Original Video Sprint",
+                            "reward_desc": "$120 bonus",
+                            "status": "available",
+                            "apply_url": "aweme://roma_redirect?task=901",
+                        }
+                    ],
+                },
+                headers={},
+            )
+        if name == "video_gift_eligibility":
+            return SimpleNamespace(
+                status_code=200,
+                json_data={"status_code": 0, "requirements": [{"key": "age", "description": "18+", "status": 1}]},
+                headers={},
+            )
+        if name == "video_gift_setting":
+            return SimpleNamespace(status_code=200, json_data={"status_code": 0}, headers={})
+        return orig_call(name, **kw)
+
+    sdk.call_catalog = _call  # type: ignore[method-assign]
+    sdk.call_resilient = _call  # type: ignore[attr-defined]
+
+    buf = io.StringIO()
+    args = parser.parse_args(["tiktok-creator", "campaigns", "--live", "--json"])
+    with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk), redirect_stdout(buf):
+        rc = dispatch_legacy_cli_command(args)
+    assert rc == 0
+    camp_out = json.loads(buf.getvalue())
+    assert camp_out["ok"] is True
+    assert camp_out["source"] == "live"
+    assert any(c["title"] == "Spring Original Video Sprint" for c in camp_out["campaigns"])
+
+    buf2 = io.StringIO()
+    args2 = parser.parse_args(["tiktok-creator", "enroll", "--program", "video_gifts", "--json"])
+    with patch("src.legacy_cli_compat._resolve_sdk_for_args", return_value=sdk), redirect_stdout(buf2):
+        rc2 = dispatch_legacy_cli_command(args2)
+    assert rc2 == 0
+    enroll_out = json.loads(buf2.getvalue())
+    assert enroll_out["ok"] is True
+    assert enroll_out["program"] == "video_gifts"
+
+
+def test_rewards_hardening_guards_fail_closed_on_waf_status4_can_quit_false_and_unknown_program() -> None:
+    from src.creator_cli_ops import (
+        diagnose_creator_rewards_full_cli,
+        enroll_creator_program_cli,
+        fetch_creator_campaigns_cli,
+    )
+
+    called: list[str] = []
+
+    class _EdgeSdk:
+        device_id = "7431006553201164931"
+        client = _FakeClient()
+
+        def call_catalog(self, name: str, **_kw):
+            called.append(name)
+            if name == "ba_quit_check":
+                return SimpleNamespace(status_code=200, json_data={"status_code": 0, "is_business_account": True, "can_quit": False}, headers={})
+            if name == "video_gift_eligibility":
+                return SimpleNamespace(status_code=200, json_data={}, body=b"<html>captcha</html>", headers={"content-type": "text/html"})
+            if name == "ad_authorization_update":
+                return SimpleNamespace(status_code=200, json_data={"status_code": 4, "status_msg": "denied"}, headers={})
+            if name == "creator_monetization_apply":
+                return SimpleNamespace(status_code=200, json_data={"status_code": 10042, "status_msg": "not eligible"}, headers={})
+            if name == "creator_plus_enroll":
+                return SimpleNamespace(status_code=200, json_data={"status_code": 4, "status_msg": "already"}, headers={})
+            if name in ("mobile_m10n_task_list", "mobile_m10n_all_programs"):
+                return SimpleNamespace(status_code=503, json_data={}, error="HTTP 503", headers={})
+            return SimpleNamespace(status_code=200, json_data={"status_code": 8, "status_msg": "Login expired"}, headers={})
+
+        def call_resilient(self, name: str, **kw):
+            return self.call_catalog(name, **kw)
+
+    sdk = _EdgeSdk()
+    ba_res = enroll_creator_program_cli(sdk, program="quit_ba", confirm_quit_ba=True)  # type: ignore[arg-type]
+    assert ba_res["ok"] is False
+    assert ba_res["can_quit_business_account"] is False
+    assert "ba_quit" not in called
+
+    called.clear()
+    vg_res = enroll_creator_program_cli(sdk, program="video_gifts", enable=True)  # type: ignore[arg-type]
+    assert vg_res["ok"] is False
+    assert "video_gift_setting" not in called
+
+    ad_res = enroll_creator_program_cli(sdk, program="ad_auth", enable=True)  # type: ignore[arg-type]
+    assert ad_res["ok"] is False
+
+    crp_res = enroll_creator_program_cli(sdk, program="crp", mode="apply")  # type: ignore[arg-type]
+    assert crp_res["ok"] is False
+    assert crp_res["new_rewards_status"] != "active"
+
+    unk_res = enroll_creator_program_cli(sdk, program="nonexistent_typo")  # type: ignore[arg-type]
+    assert unk_res["ok"] is False
+
+    camp_res = fetch_creator_campaigns_cli(sdk, live=True)  # type: ignore[arg-type]
+    assert isinstance(camp_res, dict)
+    assert camp_res["ok"] is False
+
+    diag_res = diagnose_creator_rewards_full_cli(sdk)  # type: ignore[arg-type]
+    assert diag_res["ok"] is False
+    assert diag_res["session_expired"] is True
+
+
+
+
 
 
 

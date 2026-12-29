@@ -632,6 +632,7 @@ class Endpoints:
     VIDEO_GIFT_SETTING = "/tiktok/v1/gift/setting/"
     AD_AUTHORIZATION_UPDATE = "/aweme/v1/ad/authorization/update/"
     BA_QUIT_CHECK = "/aweme/v1/ad/ba/quitcheck/"
+    BA_QUIT = "/aweme/v1/ad/ba/quit/"
     STUDIO_WEB_USER = "/tiktokstudio/api/web/user"
     WEBCAST_PAYOUT_ONBOARDING_V2 = "/webcast/api/money/payout_onboarding/v2/onboarding_detail/"
     WEBCAST_PAYOUT_BIND_URL_V1 = "/webcast/api/money/payout_onboarding/v1/payment_instrument_bind_url/"
@@ -864,7 +865,7 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("create_aweme", "upload", "POST", Endpoints.CREATE_AWEME, "api", _FORM_CT, False, True, True, 3, default_payload={"new_sdk": "1", "text_extra": "[]", "is_private": "0", "item_comment": "0", "item_duet": "0", "item_stitch": "0"}, dex_sources=("classes10.dex", "classes12.dex", "classes15.dex"), description="Publish uploaded TOS video to TikTok feed"),
         ApiEndpointSpec("delete_aweme", "upload", "GET", Endpoints.AWEME_DELETE, "api", None, False, True, True, 3, default_params={"delete_type": "1"}, dex_sources=("classes9.dex", "classes12.dex"), description="Delete a published video by aweme_id (FeedActionApi.java:40)"),
         ApiEndpointSpec("delete_aweme_post", "upload", "POST", Endpoints.AWEME_DELETE, "api", _FORM_CT, False, True, True, 3, default_params={"delete_type": "1"}, dex_sources=("classes9.dex", "classes12.dex"), description="Delete a published video by aweme_id via real-phone POST + body=null + TicketGuard v3"),
-        ApiEndpointSpec("modify_visibility", "upload", "POST", Endpoints.AWEME_MODIFY_VISIBILITY, "api", _FORM_CT, False, True, True, 3, dex_sources=("classes9.dex", "classes15.dex"), description="Change video privacy setting"),
+        ApiEndpointSpec("modify_visibility", "upload", "GET", Endpoints.AWEME_MODIFY_VISIBILITY, "api", None, False, True, True, 3, dex_sources=("classes9.dex", "classes15.dex"), description="Change video privacy setting (GET VideoPrivacySettingApi.setVideoVisibility)"),
 
         # --- 6. Direct Messaging (DM) & Frontier IM ---
         ApiEndpointSpec("im_cloud_token", "messaging", "GET", Endpoints.IM_CLOUD_TOKEN, "api", None, False, True, True, 2, dex_sources=("classes12.dex",), description="Fetch Frontier IM WebSocket cloud token"),
@@ -1012,6 +1013,7 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("video_gift_setting", "creator", "POST", Endpoints.VIDEO_GIFT_SETTING, "api", _FORM_CT, False, True, True, 3, default_payload={"accept_video_gift": "1"}, dex_sources=("classes15.dex",), description="DEX-exact VideoGiftApi.setGiftSettings (/tiktok/v1/gift/setting/) to activate Video Gifts"),
         ApiEndpointSpec("ad_authorization_update", "creator", "POST", Endpoints.AD_AUTHORIZATION_UPDATE, "api", _FORM_CT, False, True, True, 2, default_payload={"ad_authorization": "1"}, dex_sources=("classes15.dex",), description="DEX-exact AdAuthorizationApi.requestAdAuthorization (/aweme/v1/ad/authorization/update/)"),
         ApiEndpointSpec("ba_quit_check", "creator", "GET", Endpoints.BA_QUIT_CHECK, "api", None, False, True, False, 2, dex_sources=("classes14.dex",), description="DEX-exact CanQuitBusinessAccountApi.check (/aweme/v1/ad/ba/quitcheck/) for Business/Creator conflict"),
+        ApiEndpointSpec("ba_quit", "creator", "GET", Endpoints.BA_QUIT, "api", None, False, True, True, 3, dex_sources=("classes15.dex",), description="DEX-exact AccountApiInModule.quitBusinessAccount (/aweme/v1/ad/ba/quit/) to switch Business Account to Personal"),
         ApiEndpointSpec("studio_web_user", "creator", "GET", Endpoints.STUDIO_WEB_USER, "web", None, False, True, False, 2, default_params={"needIsVerified": "true", "needProfileBio": "true"}, description="Live-verified TikTok Studio user & RegistrationCountry lookup (/tiktokstudio/api/web/user)"),
         ApiEndpointSpec("webcast_payout_onboarding_v2", "creator", "GET", Endpoints.WEBCAST_PAYOUT_ONBOARDING_V2, "webcast_web", None, False, True, False, 2, default_params={"business_line": "CREATOR_FUND", "aid": "1988"}, description="Live-verified Webcast Creator Fund payout onboarding, KYC & tax status"),
         ApiEndpointSpec("webcast_payout_bind_url_v1", "creator", "GET", Endpoints.WEBCAST_PAYOUT_BIND_URL_V1, "webcast_web", None, False, True, False, 2, default_params={"user_type": "c", "business_line": "CREATOR_FUND", "aid": "1988"}, description="Live-verified Webcast PIPO PayPal payment instrument bind URL generator"),
@@ -1035,6 +1037,7 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("mobile_m10n_landing", "creator", "GET", Endpoints.CREATOR_M10N_LANDING, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile monetization center landing"),
         ApiEndpointSpec("mobile_m10n_settings", "creator", "GET", Endpoints.CREATOR_M10N_SETTINGS, "api", None, False, True, False, 2, default_params={"request_tag_from": ""}, description="Native mobile monetization settings"),
         ApiEndpointSpec("mobile_m10n_all_programs", "creator", "GET", Endpoints.CREATOR_M10N_ALL_PROGRAMS, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile monetization all programs"),
+        ApiEndpointSpec("mobile_m10n_task_list", "creator", "GET", Endpoints.CREATOR_M10N_TASK_LIST, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile monetization campaign task list"),
         ApiEndpointSpec("mobile_m10n_balance_details", "creator", "GET", Endpoints.CREATOR_M10N_BALANCE_DETAILS, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile monetization balance details"),
         ApiEndpointSpec("mobile_m10n_reward_analytics", "creator", "GET", Endpoints.CREATOR_M10N_REWARD_ANALYTICS, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile monetization reward analytics"),
         ApiEndpointSpec("mobile_m10n_reward_analytics_per_post", "creator", "GET", Endpoints.CREATOR_M10N_REWARD_ANALYTICS_PER_POST, "api", None, False, True, False, 2, default_params={"request_tag_from": "lynx"}, description="Native mobile per-post reward analytics"),
@@ -3113,6 +3116,7 @@ class AppealReasonType(int, enum.Enum):
     ORIGINAL_CREATION = 1
     LICENSED_PERMIT = 2
     FAIR_USE = 3
+    OTHER = 4
 
 
 class EvidenceType(str, enum.Enum):
@@ -3120,6 +3124,7 @@ class EvidenceType(str, enum.Enum):
     RAW_FOOTAGE = "raw_footage"
     COPYRIGHT_LICENSE = "copyright_license"
     VOICEOVER_PROOF = "voiceover_proof"
+    SCREENSHOT_PROOF = "screenshot_proof"
 
 
 class ChannelStanding:

@@ -1243,11 +1243,21 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     p_creapp.add_argument("--account-id", type=str, default="")
     p_creapp.add_argument("--api-key", type=str, default="")
     _add_creator_net_args(p_creapp)
+    p_creapp.add_argument("--mode", choices=["auto", "apply", "reapply"], default="reapply")
     p_creapp.add_argument("--schema", type=str, default=DEFAULT_CREATOR_DEEP_LINK)
     p_creapp.add_argument("--package", type=str, default="com.zhiliaoapp.musically")
     p_creapp.add_argument("--yes", "-y", action="store_true")
     p_creapp.add_argument("--interactive", "-i", action="store_true")
     p_creapp.add_argument("--json", action="store_true")
+
+    p_cenroll = sub_cr.add_parser("enroll", help="Activate or toggle a creator monetization program")
+    p_cenroll.add_argument("--program", type=str, required=True)
+    p_cenroll.add_argument("--mode", choices=["auto", "apply", "reapply"], default="auto")
+    p_cenroll.add_argument("--disable", action="store_true")
+    p_cenroll.add_argument("--confirm-quit-ba", action="store_true")
+    p_cenroll.add_argument("--account-id", type=str, default="")
+    _add_creator_net_args(p_cenroll)
+    p_cenroll.add_argument("--json", action="store_true")
 
     p_cdl = sub_cr.add_parser("deep-link", help="Display or dispatch SmartRouter deep links via ADB")
     p_cdl.add_argument("--scene", type=str, default="view_all", choices=list(_KNOWN_CREATOR_SCENES.keys()))
@@ -1257,6 +1267,8 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     p_cdl.add_argument("--json", action="store_true")
 
     p_ccamp = sub_cr.add_parser("campaigns", help="List verified hidden rewards and monetization campaigns")
+    p_ccamp.add_argument("--live", action="store_true")
+    p_ccamp.add_argument("--account-id", type=str, default="")
     _add_creator_net_args(p_ccamp)
     p_ccamp.add_argument("--json", action="store_true")
 
@@ -1352,12 +1364,14 @@ def register_legacy_cli_subparsers(sub: Any) -> None:
     p_cap.add_argument("--kind", choices=["crp", "community"], default="crp")
     p_cap.add_argument("--reason-code", type=int, default=1)
     p_cap.add_argument("--note-file", type=str, default="")
+    p_cap.add_argument("--evidence-manifest", type=str, default="")
     p_cap.add_argument("--account-id", type=str, default="")
     _add_creator_net_args(p_cap)
     p_cap.add_argument("--json", action="store_true")
 
     p_capst = sub_cr.add_parser("appeal-status", help="Check appeal review status for a video or account")
     p_capst.add_argument("--aweme-id", type=str, default="")
+    p_capst.add_argument("--kind", choices=["", "crp", "community"], default="")
     p_capst.add_argument("--account-id", type=str, default="")
     _add_creator_net_args(p_capst)
     p_capst.add_argument("--json", action="store_true")
@@ -1524,7 +1538,8 @@ def _resolve_sdk_for_args(args: argparse.Namespace) -> TikTokSDK:
     is_offline_only = (
         bool(getattr(args, "dry_run", False))
         or cmd_name in ("tiktok-import", "cookie-jar", "session-tickets", "console")
-        or (cmd_name == "tiktok-creator" and subaction in ("campaigns", "deep-link"))
+        or (cmd_name == "tiktok-creator" and subaction == "deep-link")
+        or (cmd_name == "tiktok-creator" and subaction == "campaigns" and not bool(getattr(args, "live", False)))
         or (
             cmd_name == "tiktok-account"
             and account_subaction in ("list", "inspect", "bind-device", "update", "register")
@@ -2419,9 +2434,15 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
         sdk = _resolve_sdk_for_args(args)
         subact = getattr(args, "creator_subaction", "")
         if subact == "campaigns":
-            camps = [asdict(c) for c in VERIFIED_HIDDEN_CAMPAIGNS]
-            print(json.dumps(camps, indent=2, ensure_ascii=False))
-            return 0
+            from .creator_cli_ops import fetch_creator_campaigns_cli, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
+
+            live_flag = bool(getattr(args, "live", False))
+            camps = fetch_creator_campaigns_cli(sdk, live=live_flag)
+            if isinstance(camps, dict):
+                _attach_rotated_mobile_session_fields(camps, sdk)
+            print(json_dumps_pretty(camps))
+            return 0 if (isinstance(camps, list) or camps.get("ok", True)) else 1
         if subact == "deep-link":
             scene = getattr(args, "scene", "view_all")
             pkg = getattr(args, "package", "com.zhiliaoapp.musically")
@@ -2447,24 +2468,44 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
             print(json.dumps(out, indent=2, ensure_ascii=False))
             return 0
         if subact == "diagnose":
+            from .creator_cli_ops import diagnose_creator_rewards_full_cli, json_dumps_pretty
             from .sdk import _attach_rotated_mobile_session_fields
 
-            diag = sdk.creator_reapply_engine.diagnose_reapply_status(
+            diag_out = diagnose_creator_rewards_full_cli(
+                sdk,
                 account_id=getattr(args, "account_id", "") or sdk.device_id,
             )
-            diag_out = _attach_rotated_mobile_session_fields(asdict(diag), sdk)
-            print(json.dumps(diag_out, indent=2, ensure_ascii=False))
-            return 0
-        if subact == "reapply":
+            _attach_rotated_mobile_session_fields(diag_out, sdk)
+            print(json_dumps_pretty(diag_out))
+            return 0 if diag_out.get("ok", True) else 1
+        if subact == "enroll":
+            from .creator_cli_ops import enroll_creator_program_cli, json_dumps_pretty
             from .sdk import _attach_rotated_mobile_session_fields
 
-            res = sdk.creator_reapply_engine.execute_reapply_bypass(
-                preferred_deep_link=getattr(args, "schema", DEFAULT_CREATOR_DEEP_LINK),
-                package_name=getattr(args, "package", "com.zhiliaoapp.musically"),
+            enroll_out = enroll_creator_program_cli(
+                sdk,
+                program=getattr(args, "program", "crp"),
+                mode=getattr(args, "mode", "auto"),
+                enable=not bool(getattr(args, "disable", False)),
+                confirm_quit_ba=bool(getattr(args, "confirm_quit_ba", False)),
+                account_id=getattr(args, "account_id", "") or sdk.device_id,
             )
-            reapply_out = _attach_rotated_mobile_session_fields(res.to_dict(), sdk)
-            print(json.dumps(reapply_out, indent=2, ensure_ascii=False))
-            return 0 if res.success else 1
+            _attach_rotated_mobile_session_fields(enroll_out, sdk)
+            print(json_dumps_pretty(enroll_out))
+            return 0 if enroll_out.get("ok") else 1
+        if subact == "reapply":
+            from .creator_cli_ops import enroll_creator_program_cli, json_dumps_pretty
+            from .sdk import _attach_rotated_mobile_session_fields
+
+            reapply_out = enroll_creator_program_cli(
+                sdk,
+                program="crp",
+                mode=getattr(args, "mode", "reapply"),
+                account_id=getattr(args, "account_id", "") or sdk.device_id,
+            )
+            _attach_rotated_mobile_session_fields(reapply_out, sdk)
+            print(json_dumps_pretty(reapply_out))
+            return 0 if reapply_out.get("ok") else 1
         if subact == "scan-penalty":
             from .sdk import _attach_rotated_mobile_session_fields
 
@@ -2636,6 +2677,50 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 note_path = Path(note_file)
                 if note_path.is_file():
                     note_text = note_path.read_text(encoding="utf-8", errors="replace").strip()
+            evidence_paths: list[str] = []
+            evidence_type = "timeline_project"
+            manifest_raw = str(getattr(args, "evidence_manifest", "") or "").strip()
+            if manifest_raw:
+                manifest_path = Path(manifest_raw)
+                is_junc = getattr(manifest_path, "is_junction", lambda: False)()
+                if manifest_path.is_symlink() or is_junc or not manifest_path.is_file():
+                    print(
+                        json_dumps_pretty(
+                            {
+                                "ok": False,
+                                "aweme_id": str(args.aweme_id),
+                                "status": "rejected",
+                                "message": "Không tìm thấy tệp danh sách ảnh bằng chứng",
+                                "uploaded_evidence_uris": [],
+                            }
+                        )
+                    )
+                    return 1
+                try:
+                    with manifest_path.open("rb") as fh:
+                        raw_manifest = fh.read(65537)
+                    parsed_ev = (
+                        json.loads(raw_manifest.decode("utf-8"))
+                        if len(raw_manifest) <= 65536
+                        else None
+                    )
+                except (OSError, ValueError):
+                    parsed_ev = None
+                if not isinstance(parsed_ev, dict) or not isinstance(parsed_ev.get("images"), list):
+                    print(
+                        json_dumps_pretty(
+                            {
+                                "ok": False,
+                                "aweme_id": str(args.aweme_id),
+                                "status": "rejected",
+                                "message": "Danh sách ảnh bằng chứng không hợp lệ",
+                                "uploaded_evidence_uris": [],
+                            }
+                        )
+                    )
+                    return 1
+                evidence_type = str(parsed_ev.get("evidence_type") or "timeline_project").strip()
+                evidence_paths = [str(p).strip() for p in parsed_ev["images"] if str(p).strip()]
             out = submit_video_appeal_cli(
                 sdk,
                 aweme_id=str(args.aweme_id),
@@ -2643,6 +2728,8 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 kind=str(getattr(args, "kind", "crp") or "crp"),
                 reason_code=int(getattr(args, "reason_code", 1) or 1),
                 appeal_text=note_text,
+                evidence_paths=evidence_paths,
+                evidence_type=evidence_type,
             )
             _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
@@ -2655,10 +2742,11 @@ def dispatch_legacy_cli_command(args: argparse.Namespace) -> int:
                 sdk,
                 aweme_id=str(getattr(args, "aweme_id", "") or ""),
                 account_id=str(getattr(args, "account_id", "") or sdk.device_id),
+                kind=str(getattr(args, "kind", "") or ""),
             )
             _attach_rotated_mobile_session_fields(out, sdk)
             print(json_dumps_pretty(out))
-            return 0
+            return 0 if out.get("ok") else 1
         if subact == "privacy-inbox":
             from .creator_cli_ops import fetch_account_privacy_inbox, json_dumps_pretty
             from .sdk import _attach_rotated_mobile_session_fields

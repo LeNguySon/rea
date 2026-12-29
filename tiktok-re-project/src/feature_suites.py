@@ -5338,18 +5338,10 @@ class TikTokAdvancedVideoManager:
         *,
         ts: int | None = None,
     ) -> dict[str, Any]:
-        """Prepare `POST /aweme/v1/aweme/modify/visibility/` privacy mutation request
-        (`aweme_id` + `type`: `1`=Public, `2`=Private, `3`=Friends)."""
-        type_val, priv_val = self._privacy_to_modify_visibility_type(privacy)
+        type_val, _ = self._privacy_to_modify_visibility_type(privacy)
         return self.sdk.prepare_catalog_request(
             "modify_visibility",
             params={"aweme_id": str(aweme_id), "type": type_val},
-            payload={
-                "aweme_id": str(aweme_id),
-                "item_id": str(aweme_id),
-                "type": type_val,
-                "privacy_level": priv_val,
-            },
             ts=ts,
         )
 
@@ -5547,21 +5539,57 @@ class TikTokAdvancedVideoManager:
         appeal_reason: str,
         *,
         object_type: str = "2",
+        violation_id: str = "",
+        reason_code: int = 0,
+        evidence_uris: list[str] | None = None,
+        evidence_urls: list[str] | None = None,
         ts: int | None = None,
     ) -> dict[str, Any]:
-        """Prepare `POST /aweme/v2/appeal/commit/` restriction appeal submission request."""
+        payload: dict[str, str] = {
+            "object_type": str(object_type),
+            "object_id": str(aweme_id),
+            "reason": str(appeal_reason),
+        }
+        if str(violation_id or "").strip():
+            payload["violation_id"] = str(violation_id).strip()
+        if int(reason_code or 0) > 0:
+            payload["reason_type"] = str(int(reason_code))
+        clean_uris = [str(u).strip() for u in (evidence_uris or []) if str(u).strip()]
+        clean_urls = [str(u).strip() for u in (evidence_urls or []) if str(u).strip()]
+        if clean_uris:
+            payload["image_uris"] = ",".join(clean_uris)
+            payload["attachments"] = json.dumps(
+                [{"uri": uri} for uri in clean_uris],
+                separators=(",", ":"),
+            )
+        if clean_urls or clean_uris:
+            payload["evidence_urls"] = ",".join(clean_urls or clean_uris)
         return self.sdk.prepare_catalog_request(
             "appeal_commit_v2",
-            payload={
-                "object_type": str(object_type),
-                "object_id": str(aweme_id),
-                "reason": str(appeal_reason),
-            },
+            payload=payload,
             ts=ts,
         )
 
-    def submit_audit_appeal(self, aweme_id: str, appeal_reason: str) -> ApiResponse:
-        return self._execute_and_harvest(self.prepare_audit_appeal(aweme_id, appeal_reason))
+    def submit_audit_appeal(
+        self,
+        aweme_id: str,
+        appeal_reason: str,
+        *,
+        violation_id: str = "",
+        reason_code: int = 0,
+        evidence_uris: list[str] | None = None,
+        evidence_urls: list[str] | None = None,
+    ) -> ApiResponse:
+        return self._execute_and_harvest(
+            self.prepare_audit_appeal(
+                aweme_id,
+                appeal_reason,
+                violation_id=violation_id,
+                reason_code=reason_code,
+                evidence_uris=evidence_uris,
+                evidence_urls=evidence_urls,
+            )
+        )
 
     def prepare_pin_comment(
         self,
@@ -5885,10 +5913,12 @@ class TikTokCreatorReapplyEngine:
         tools_json: dict[str, Any] | None = None,
         appeal_status_json: dict[str, Any] | None = None,
         plus_features_json: dict[str, Any] | None = None,
+        ba_quit_check_json: dict[str, Any] | None = None,
+        showcase_json: dict[str, Any] | None = None,
+        m10n_all_programs_json: dict[str, Any] | None = None,
         now_ts: int | None = None,
     ) -> ReapplyDiagnosisResult:
-        """Inspect `/tiktok/v1/creator/tools/`, `/aweme/v2/appeal/status/`, and `/tiktok/v1/creator/plus/features`
-        to determine why the Re-apply button is missing or locked."""
+        """Inspect creator tools, appeal status, creator plus, and optional BA/showcase/program gates."""
         cookies = self.sdk.client.export_cookies()
         eff_acc = account_id or cookies.get("uid_tt") or self.sdk.device_id or ""
         t_data = tools_json
@@ -5916,6 +5946,9 @@ class TikTokCreatorReapplyEngine:
             tools_json=t_data,
             appeal_status_json=a_data,
             plus_features_json=p_data,
+            ba_quit_check_json=ba_quit_check_json,
+            showcase_json=showcase_json,
+            m10n_all_programs_json=m10n_all_programs_json,
             account_id=eff_acc,
             now_ts=now_ts,
         )
