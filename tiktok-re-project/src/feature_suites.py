@@ -549,14 +549,22 @@ class TikTokPassportAuthSuite:
             return resp
         parsed = urlparse(str(req.get("url") or ""))
         current_host = f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else ""
-        for alt_host in (HOST_AMER_USEAST2A, HOST_EU_CLOVER_NO1A, HOST_APAC_ALISG, HOST_AMER_USEAST1A):
-            if alt_host == current_host:
-                continue
-            alt_req = prepare_fn(alt_host)
-            alt_resp = self.sdk.client.execute(alt_req)
-            self.sdk._harvest_response_security_keys(alt_resp)
-            if alt_resp.body or alt_resp.status_code != 200:
-                return alt_resp
+        prev_redirect_info = str(getattr(self.sdk, "_device_redirect_info", "") or "")
+        succeeded_alt = False
+        try:
+            for alt_host in (HOST_AMER_USEAST2A, HOST_EU_CLOVER_NO1A, HOST_APAC_ALISG, HOST_AMER_USEAST1A):
+                if alt_host == current_host:
+                    continue
+                self.sdk._device_redirect_info = ""
+                alt_req = prepare_fn(alt_host)
+                alt_resp = self.sdk.client.execute(alt_req)
+                self.sdk._harvest_response_security_keys(alt_resp)
+                if alt_resp.body or alt_resp.status_code != 200:
+                    succeeded_alt = bool(alt_resp.body)
+                    return alt_resp
+        finally:
+            if not succeeded_alt and prev_redirect_info and not getattr(self.sdk, "_device_redirect_info", ""):
+                self.sdk._device_redirect_info = prev_redirect_info
         return resp
 
     def prepare_password_login(

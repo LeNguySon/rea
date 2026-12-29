@@ -2700,6 +2700,62 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
             self.assertEqual(len(tx.requests), 1)
             self.assertIn(expected_path, tx.requests[0]["url"])
 
+    def test_passport_failover_strips_stale_device_redirect_info_on_alt_hosts(self) -> None:
+        from src.feature_suites import AccountOnboardingSpec
+
+        sdk = self._sdk()
+        sdk._device_redirect_info = "stale_redir_token_abc"
+        tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-alisg.tiktokv.com/passport/email/send_code/",
+                    headers={},
+                    body=b"",
+                    json_data={},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-useast2a.tiktokv.com/passport/email/send_code/",
+                    headers={},
+                    body=b'{"message":"success","data":{}}',
+                    json_data={"message": "success", "data": {}},
+                ),
+            ]
+        )
+        sdk.client.transport = tx
+        spec = AccountOnboardingSpec(identifier="demo@hotmail.com", password="", scene_code="13")
+        res = sdk.passport_suite.send_otp_code(spec, send_applog_warmup=False)
+        self.assertTrue(res.success, res.error_message)
+        self.assertEqual(len(tx.requests), 2)
+        self.assertIn("device_redirect_info=stale_redir_token_abc", tx.requests[0]["url"])
+        self.assertNotIn("device_redirect_info=", tx.requests[1]["url"])
+        alt_hdrs = {k.lower(): v for k, v in dict(tx.requests[1].get("headers") or {}).items()}
+        self.assertNotIn("x-tt-bypass-dp", alt_hdrs)
+        self.assertEqual(sdk._device_redirect_info, "")
+
+        sdk2 = self._sdk()
+        sdk2._device_redirect_info = "keep_on_total_failure"
+        empty_tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-alisg.tiktokv.com/passport/email/send_code/",
+                    headers={},
+                    body=b"",
+                    json_data={},
+                )
+                for _ in range(5)
+            ]
+        )
+        sdk2.client.transport = empty_tx
+        res_empty = sdk2.passport_suite.send_otp_code(spec, send_applog_warmup=False)
+        self.assertFalse(res_empty.success)
+        self.assertEqual(len(empty_tx.requests), 4)
+        for alt_sent in empty_tx.requests[1:]:
+            self.assertNotIn("device_redirect_info=", alt_sent["url"])
+        self.assertEqual(sdk2._device_redirect_info, "keep_on_total_failure")
+
 
 if __name__ == "__main__":
     unittest.main()
