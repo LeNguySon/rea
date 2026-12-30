@@ -584,11 +584,46 @@ class TikTokPassportAuthSuite:
         prepare_fn: Callable[[str | None], dict[str, Any]],
     ) -> ApiResponse:
         from urllib.parse import urlparse
+        from .api_catalog import validate_tiktok_https_base_url
+
+        def _extract_trusted_redirect_host(resp_obj: ApiResponse) -> str | None:
+            if resp_obj.status_code not in (301, 302, 307, 308):
+                return None
+            raw_loc = ""
+            for k, v in (resp_obj.headers or {}).items():
+                if str(k).lower() == "location":
+                    raw_loc = str(v or "").strip()
+                    break
+            if not raw_loc:
+                return None
+            try:
+                raw_pu = urlparse(raw_loc)
+                if raw_pu.scheme.lower() != "https" or not raw_pu.netloc or raw_pu.username or raw_pu.password:
+                    return None
+                base_cand = f"https://{raw_pu.netloc}"
+                validated = validate_tiktok_https_base_url(base_cand, allow_loopback=False)
+                pu = urlparse(validated)
+                h = (pu.hostname or "").lower()
+                if h.endswith((".tiktokv.com", ".tiktokv.eu", ".tiktokv.us")):
+                    return f"{pu.scheme}://{pu.netloc}"
+            except ValueError:
+                return None
+            return None
 
         req = prepare_fn(None)
         resp = self.sdk.client.execute(req)
         self.sdk._harvest_response_security_keys(resp)
-        if resp.status_code != 200 or resp.body:
+        for _ in range(2):
+            redir_host = _extract_trusted_redirect_host(resp)
+            if not redir_host:
+                break
+            self.sdk._device_redirect_info = ""
+            req = prepare_fn(redir_host)
+            resp = self.sdk.client.execute(req)
+            self.sdk._harvest_response_security_keys(resp)
+
+        is_redirect_empty = resp.status_code in (301, 302, 307, 308) and not resp.body
+        if (resp.status_code != 200 and not is_redirect_empty) or resp.body:
             return resp
         parsed = urlparse(str(req.get("url") or ""))
         current_host = f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else ""
@@ -602,7 +637,7 @@ class TikTokPassportAuthSuite:
                 alt_req = prepare_fn(alt_host)
                 alt_resp = self.sdk.client.execute(alt_req)
                 self.sdk._harvest_response_security_keys(alt_resp)
-                if alt_resp.body or alt_resp.status_code != 200:
+                if alt_resp.body or (alt_resp.status_code != 200 and alt_resp.status_code not in (301, 302, 307, 308)):
                     succeeded_alt = bool(alt_resp.body)
                     return alt_resp
         finally:

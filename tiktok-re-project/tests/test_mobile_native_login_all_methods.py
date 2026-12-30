@@ -3363,6 +3363,57 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
         self.assertEqual(len(tx_rl.requests), 5)
         self.assertNotIn("secret@hotmail.com", json.dumps(res_rl.flow_steps))
 
+    def test_passport_failover_follows_valid_307_redirect_and_rejects_untrusted_location(self) -> None:
+        sdk = self._sdk()
+        tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=307,
+                    url="https://api16-normal-c-useast1a.tiktokv.com/passport/app/email/code_login/",
+                    headers={"Location": "https://api22-normal-c-useast2a.tiktokv.com/passport/app/email/code_login/?aid=1233"},
+                    body=b"",
+                    json_data=None,
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api22-normal-c-useast2a.tiktokv.com/passport/app/email/code_login/",
+                    headers={"set-cookie": "sessionid=s_307; Path=/"},
+                    body=b'{"message":"success","data":{"user_id_str":"99","app_id":"1233","session_key":"s_307"}}',
+                    json_data={"message": "success", "data": {"user_id_str": "99", "app_id": "1233", "session_key": "s_307"}},
+                ),
+            ]
+        )
+        sdk.client.transport = tx
+        res = sdk.passport_suite.login_with_email_code("demo@hotmail.com", "123456")
+        self.assertTrue(res.success)
+        self.assertEqual(res.user_id, "99")
+        self.assertEqual(len(tx.requests), 2)
+        self.assertIn("api22-normal-c-useast2a.tiktokv.com", tx.requests[1]["url"])
+
+        sdk_bad = self._sdk()
+        tx_bad = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=307,
+                    url="https://api16-normal-c-useast1a.tiktokv.com/passport/app/email/code_login/",
+                    headers={"Location": "https://evil.example.com/steal"},
+                    body=b"",
+                    json_data=None,
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api22-normal-c-useast2a.tiktokv.com/passport/app/email/code_login/",
+                    headers={"set-cookie": "sessionid=s_alt; Path=/"},
+                    body=b'{"message":"success","data":{"user_id_str":"100","app_id":"1233","session_key":"s_alt"}}',
+                    json_data={"message": "success", "data": {"user_id_str": "100", "app_id": "1233", "session_key": "s_alt"}},
+                ),
+            ]
+        )
+        sdk_bad.client.transport = tx_bad
+        res_bad = sdk_bad.passport_suite.login_with_email_code("demo@hotmail.com", "123456")
+        self.assertTrue(res_bad.success)
+        self.assertFalse(any("evil.example.com" in r["url"] for r in tx_bad.requests))
+
 
 if __name__ == "__main__":
     unittest.main()
