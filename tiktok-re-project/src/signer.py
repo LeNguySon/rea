@@ -48,6 +48,10 @@ def gorgon_sign(
     cookies: str = "",
     khronos: int | None = None,
     is_arm64: bool = True,
+    *,
+    app_version: str = "",
+    sign_seq: int = 1,
+    gorgon_prefix: bytes | None = None,
 ) -> tuple[str, str]:
     raw_ts = int(khronos if khronos is not None else time.time())
     ts = raw_ts // 1000 if raw_ts >= 10_000_000_000 else raw_ts
@@ -72,7 +76,14 @@ def gorgon_sign(
     buf[19] ^= buf[0]
     buf[19] = reverse_bits8(buf[19]) ^ 0xEB
 
-    prefix = bytes.fromhex("840440980000" if is_arm64 else "040440980000")
+    head = 0x84 if is_arm64 else 0x04
+    if gorgon_prefix is not None and len(gorgon_prefix) == 6:
+        prefix = gorgon_prefix
+    elif str(app_version or "").strip() == "48.4.2":
+        ent = secrets.token_bytes(2)
+        prefix = bytes([head, 0x04, (ent[0] & 0x07) << 5, ent[1], 0x00, 1 if int(sign_seq) > 5 else 0])
+    else:
+        prefix = bytes.fromhex("840440980000" if is_arm64 else "040440980000")
     return (prefix + bytes(buf)).hex(), str(ts)
 
 
@@ -184,6 +195,39 @@ def _infer_sdk_int_from_os(os_version: str) -> int:
     return min(40, max(31, major + 20))
 
 
+def _sha256_prefix(seed: str, length: int) -> bytes:
+    digest = hashlib.sha256(seed.encode("utf-8")).digest()
+    return bytes(digest[i % len(digest)] for i in range(length))
+
+
+def _build_48_4_2_telemetry_tail(
+    rand_val: int, *, eff_seq: int, sdk_int: int, collect_mode: int, ts: int, eff_cold: int, eff_first_install: int
+) -> bytes:
+    b3 = 0x28 ^ (eff_seq & 0xFF)
+    b2 = 0x34 if eff_seq > 30 else 0x33
+    b1 = 0x42 ^ (eff_seq & 0xFF)
+    b0 = max(0, min(255, 0x5F + (int(sdk_int) - 33) * 2))
+    f31_mask = (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+    b0_34 = 0x01 if eff_seq <= 5 else (0x02 if eff_seq <= 20 else 0x04)
+    raw34 = ((rand_val & 0x03FFFFFF) << 32) | ((collect_mode & 0xFFFF) << 16) | ((sdk_int & 0xFF) << 8) | b0_34
+    chk34 = ((raw34 >> 32) ^ (raw34 >> 9) ^ (raw34 >> 17)) & 0x0F
+    f34_val = (raw34 & ~(0x1F << 58)) | (chk34 << 58)
+    hi35 = 0x5801C000 if eff_seq <= 5 else 0x5001C000
+    lo35 = (rand_val ^ (((eff_seq & 0xFFFF) << 16) | (ts & 0xFFFF))) & 0xFFFFFFFF
+    f35_val = (hi35 << 32) | lo35
+    uptime_min = max(1, max(0, ts - eff_cold) // 60) & 0x1F
+    mix_install = ((eff_first_install >> 13) ^ (rand_val >> 17)) & 0x1F
+    base36 = ((rand_val & 0x03FFFFFF) << 32) | (uptime_min << 27) | (mix_install << 22) | ((rand_val ^ (ts & 0x003FFFFF)) & 0x003FFFFF)
+    chk36 = ((base36 >> 27) ^ (base36 >> 22) ^ (base36 >> 12)) & 0x1F
+    f36_val = (base36 & ~(0x1F << 58)) | (chk36 << 58)
+    return (
+        pb_varint(31, (rand_val ^ f31_mask) << 1)
+        + pb_varint(34, f34_val << 1)
+        + pb_varint(35, f35_val << 1)
+        + pb_varint(36, f36_val << 1)
+    )
+
+
 def argus_sign(
     query: str,
     stub: str = "",
@@ -205,6 +249,10 @@ def argus_sign(
     cold_start_sec: int | None = None,
     collect_mode: int = 504,
     header_count: int | None = None,
+    install_id: str = "",
+    first_install_sec: int | None = None,
+    pre_seed: bool = False,
+    hydrate_session_tags: bool | None = None,
 ) -> str:
     """Generate X-Argus matching libmetasec_ov.so wire format."""
     if not str(device_type or "").strip():
@@ -216,6 +264,8 @@ def argus_sign(
     sdk_version = sdk_version or spec.sdk_version_str
     sdk_version_code = sdk_version_code or spec.sdk_version_code
     ts = int(khronos if khronos is not None else time.time())
+    if ts >= 10_000_000_000:
+        ts //= 1000
     rand_val = secrets.randbelow(0x7FFFFFFF)
     q_sm3 = sm3_hash(query.encode("utf-8"))[:6]
     b_raw = bytes.fromhex(stub) if len(stub) == 32 else b"\x00" * 16
@@ -226,7 +276,12 @@ def argus_sign(
     eff_seq = max(1, int(sign_seq or 1))
     eff_hdr_cnt = int(header_count) if (header_count is not None and int(header_count) > 0) else eff_seq
     eff_cold_start = int(cold_start_sec) if (cold_start_sec is not None and 0 < int(cold_start_sec) <= ts) else max(1, ts - 15)
+    eff_first_install = int(first_install_sec) if (first_install_sec is not None and int(first_install_sec) > 0) else eff_cold_start
+    if eff_first_install >= 10_000_000_000:
+        eff_first_install //= 1000
     eff_collect = int(collect_mode) if int(collect_mode) in (5, 10, 503, 504, 603) else 504
+    is_48_4_2 = app_version == "48.4.2"
+    eff_hydrate = bool(hydrate_session_tags) if hydrate_session_tags is not None else (is_48_4_2 and bool(sec_device_token or eff_collect == 603))
 
     f15 = (
         pb_varint(1, eff_seq << 1)
@@ -241,32 +296,72 @@ def argus_sign(
         + pb_varint(4, _pack_metasec_version_code(app_version) << 1)
         + pb_varint(5, _pack_metasec_version_code(os_version) << 1)
     )
+    f10 = b"\x00\x01" + (b"\x00" * 6) if (is_48_4_2 and eff_seq >= 37) else (b"\x00" * 8)
+    f20_val = "0" if (is_48_4_2 and (eff_collect == 603 or bool(sec_device_token))) else "none"
+    f21_val = 369 if is_48_4_2 else 312
+    f25_val = (3 if (eff_collect != 603 or pre_seed) else 5) if is_48_4_2 else 1
+    f29_val = (5 if pre_seed else (270088 if eff_collect == 603 else 1)) if is_48_4_2 else 1
+    f30_val = 3 if is_48_4_2 else 4
+
+    f18_19 = b""
+    f24 = b""
+    f26_27 = b""
+    f32 = b""
+    if is_48_4_2 and eff_hydrate:
+        f18_19 = pb_bytes(18, _sha256_prefix(f"f18|{device_id}|{sec_device_token}", 16)) + pb_bytes(
+            19, _sha256_prefix(f"f19|{device_id}|{install_id}", 32)
+        )
+        f24_raw = (
+            _sha256_prefix(f"f24a|{device_id}", 32)
+            + _sha256_prefix(f"f24b|{sec_device_token}", 32)
+            + _sha256_prefix(f"f24c|{device_id}|{sec_device_token}", 34)
+        )
+        f24 = pb_bytes(24, ("01" + base64.b64encode(f24_raw).decode("ascii"))[:132])
+        f26 = pb_bytes(26, b"\x08\xe0\x0f\x12\x12" + _sha256_prefix(f"f26|{device_id}|{sec_device_token}", 18))
+        f27 = pb_varint(27, ts << 1) if eff_seq >= 29 else b""
+        f26_27 = f26 + f27
+        f32 = pb_bytes(32, _sha256_prefix(f"f32|{device_id}|{sec_device_token}", 13).hex()[:25])
+
+    omit_f5 = is_48_4_2 and eff_collect == 5
     pb = (
         pb_varint(1, 0x20200929 << 1)
         + pb_varint(2, 2)
         + pb_varint(3, rand_val << 1)
         + pb_bytes(4, str(aid))
-        + pb_bytes(5, device_id)
+        + (b"" if omit_f5 else pb_bytes(5, device_id))
         + pb_bytes(6, license_id)
         + pb_bytes(7, app_version)
         + pb_bytes(8, sdk_version)
         + pb_varint(9, sdk_version_code << 1)
-        + pb_bytes(10, b"\x00" * 8)
+        + pb_bytes(10, f10)
         + pb_varint(12, ts << 1)
         + pb_bytes(13, b_sm3)
         + pb_bytes(14, q_sm3)
         + pb_bytes(15, f15)
-        + pb_bytes(16, sec_device_token)
+        + (pb_bytes(16, sec_device_token) if sec_device_token else b"")
         + pb_varint(17, ts << 1)
-        + pb_bytes(20, "none")
-        + pb_varint(21, 312 << 1)
+        + f18_19
+        + pb_bytes(20, f20_val)
+        + pb_varint(21, f21_val << 1)
         + pb_bytes(23, f23)
-        + pb_varint(25, 1 << 1)
+        + f24
+        + pb_varint(25, f25_val << 1)
+        + f26_27
         + pb_varint(28, eff_collect << 1)
-        + pb_varint(29, 1 << 1)
-        + pb_varint(30, 4 << 1)
+        + pb_varint(29, f29_val << 1)
+        + pb_varint(30, f30_val << 1)
         + pb_varint(33, 2 << 1)
     )
+    if is_48_4_2:
+        pb += _build_48_4_2_telemetry_tail(
+            rand_val,
+            eff_seq=eff_seq,
+            sdk_int=eff_sdk_int,
+            collect_mode=eff_collect,
+            ts=ts,
+            eff_cold=eff_cold_start,
+            eff_first_install=eff_first_install,
+        ) + f32
 
     padded_pb = pkcs7_pad(pb, 16)
     rb = rand_bytes[:4] if rand_bytes else secrets.token_bytes(4)
@@ -283,11 +378,16 @@ def argus_sign(
     enc_pb = _encrypt_enc_pb(mixed + mixed + bytes(simon_out))
 
     hdr = bytes([0xEC, rb[0], rb[1], rb[2], rb[3], 0x01, rb[0], 0x02, 0x18])
-    b_buf = hdr + enc_pb + rb[2:4]
+    b_buf = bytearray(pkcs7_pad(hdr + enc_pb + rb[2:4], 16))
+    if is_48_4_2 and len(b_buf) >= 10:
+        xor8 = 0
+        for b in b_buf[:8]:
+            xor8 ^= b
+        b_buf[-2] = xor8
 
     aes_key = hashlib.md5(sign_key[:16]).digest()
     aes_iv = hashlib.md5(sign_key[16:]).digest()
-    ct = AES.new(aes_key, AES.MODE_CBC, aes_iv).encrypt(pkcs7_pad(b_buf, 16))
+    ct = AES.new(aes_key, AES.MODE_CBC, aes_iv).encrypt(bytes(b_buf))
     return base64.b64encode(rb[:2] + ct).decode("ascii")
 
 

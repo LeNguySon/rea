@@ -223,6 +223,22 @@ public final class SdiHandshakeManager implements AutoCloseable {
         }
     }
 
+    static String resolveWorkerBackend(String osName, String configuredBackend) {
+        String cfg = configuredBackend == null ? "" : configuredBackend.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("dynarmic".equals(cfg) || "unicorn2".equals(cfg)) {
+            return cfg;
+        }
+        String normOs = osName == null ? "" : osName.toLowerCase(java.util.Locale.ROOT);
+        return normOs.contains("win") ? "dynarmic" : "unicorn2";
+    }
+
+    static int resolveWorkerSdk(DeviceProfileConfig profile) {
+        if (profile != null && profile.sdkInt >= 23) {
+            return profile.sdkInt;
+        }
+        return 33;
+    }
+
     private static boolean isValidSecToken(String val) {
         if (val == null) {
             return false;
@@ -345,10 +361,15 @@ public final class SdiHandshakeManager implements AutoCloseable {
                 String workTmp = workDir.toString();
                 String javaExe = ProcessHandle.current().info().command().orElse("java");
                 String cp = System.getProperty("java.class.path", "app.jar");
+                String workerBackend = resolveWorkerBackend(
+                        System.getProperty("os.name", ""),
+                        System.getProperty("metasec.sdi.backend", ""));
                 ProcessBuilder pb = new ProcessBuilder(
                         javaExe,
                         "-Xmx256m",
                         "-XX:-CreateCoredumpOnCrash",
+                        "-XX:ErrorFile=" + workDir.resolve("hs_err_sdi.log"),
+                        "-Dmetasec.sdi.backend=" + workerBackend,
                         "-Djava.io.tmpdir=" + workTmp,
                         "-Djna.tmpdir=" + workTmp,
                         "-cp",
@@ -612,6 +633,13 @@ public final class SdiHandshakeManager implements AutoCloseable {
                     public AndroidEmulator build() {
                         return new AndroidARM64Emulator(this.processName, this.rootDir, this.backendFactories) {
                             @Override
+                            protected Memory createMemory(
+                                    UnixSyscallHandler<AndroidFileIO> syscallHandler,
+                                    String[] envs) {
+                                return new AslrRuntimeSupport.AslrAndroidElfLoader(this, syscallHandler);
+                            }
+
+                            @Override
                             protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svcMemory) {
                                 ResilientARM64SyscallHandler h = new ResilientARM64SyscallHandler(svcMemory, profile);
                                 h.setEnableThreadDispatcher(true);
@@ -620,17 +648,20 @@ public final class SdiHandshakeManager implements AutoCloseable {
                         };
                     }
                 };
-                String osName = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
-                String requestedBackend = System.getProperty("metasec.sdi.backend", "").trim().toLowerCase(java.util.Locale.ROOT);
-                boolean useUnicorn2 = "unicorn2".equals(requestedBackend)
-                        || (requestedBackend.isEmpty() && !osName.contains("win"));
-                if (useUnicorn2) {
+                String osName = System.getProperty("os.name", "");
+                String requestedBackend = System.getProperty("metasec.sdi.backend", "");
+                String effectiveBackend = resolveWorkerBackend(osName, requestedBackend);
+                if ("dynarmic".equals(effectiveBackend)) {
+                    if (!MetaSecEngine.tryAddBackendFactory(builder, "com.github.unidbg.arm.backend.DynarmicFactory")) {
+                        MetaSecEngine.tryAddBackendFactory(builder, "com.github.unidbg.arm.backend.Unicorn2Factory");
+                    }
+                } else {
                     MetaSecEngine.tryAddBackendFactory(builder, "com.github.unidbg.arm.backend.Unicorn2Factory");
                 }
                 builder.setProcessName(profile.packageName);
                 AndroidEmulator emu = builder.build();
                 Memory memory = emu.getMemory();
-                memory.setLibraryResolver(new AndroidResolver(23));
+                memory.setLibraryResolver(new AslrRuntimeSupport.SdkAlignedAndroidResolver(resolveWorkerSdk(profile)));
                 emu.getSyscallHandler().addIOResolver(
                         SandboxVfsResolver.createAndroidFilesIoResolver(workDir, () -> profile, null));
                 SandboxVfsResolver vfs = new SandboxVfsResolver(profile);
@@ -677,6 +708,19 @@ public final class SdiHandshakeManager implements AutoCloseable {
                 DalvikModule dm = vm.loadLibrary(metasec, true);
                 Module mod = dm.getModule();
                 vfs.setLoadedModuleRange(mod.base, mod.size);
+                if ("48.4.2".equals(sdiSpec.appVersion()) && mod != null) {
+                    long signModePatchAddr = mod.base + 0x5f920L;
+                    byte[] origInsn = emu.getBackend().mem_read(signModePatchAddr, 4);
+                    if (origInsn.length == 4
+                            && (origInsn[0] & 0xFF) == 0x01
+                            && (origInsn[1] & 0xFF) == 0x27
+                            && (origInsn[2] & 0xFF) == 0x80
+                            && (origInsn[3] & 0xFF) == 0x52) {
+                        emu.getBackend().mem_write(
+                                signModePatchAddr,
+                                new byte[] {0x21, 0x2E, (byte) 0x80, 0x52});
+                    }
+                }
                 dm.callJNI_OnLoad(emu);
 
                 callNative(emu, vm, k, MetaSecEngine.OP_SDK_INIT, 0, 0L, null, appCtx);

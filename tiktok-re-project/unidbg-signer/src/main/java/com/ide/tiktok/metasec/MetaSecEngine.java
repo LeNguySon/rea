@@ -1109,6 +1109,8 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         }
     }
 
+    private static final java.security.SecureRandom HEAP_JITTER_RNG = new java.security.SecureRandom();
+
     public Map<String, String> sign(String url, String[] headers) {
         this.lockUnicorn();
         try {
@@ -1119,6 +1121,26 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                 this.ensureDirectExecutionBound();
                 if (this.syscallHandler != null) {
                     this.syscallHandler.randomizeRequestEntropy();
+                }
+                long[] libcJitterPtrs = new long[0];
+                com.github.unidbg.Symbol libcFreeSym = null;
+                try {
+                    Module libc = this.emulator.getMemory().findModule("libc.so");
+                    if (libc != null) {
+                        var mallocSym = libc.findSymbolByName("malloc", false);
+                        libcFreeSym = libc.findSymbolByName("free", false);
+                        if (mallocSym != null && libcFreeSym != null) {
+                            int count = 1 + HEAP_JITTER_RNG.nextInt(4);
+                            libcJitterPtrs = new long[count];
+                            for (int ji = 0; ji < count; ji++) {
+                                int sz = 32 + (HEAP_JITTER_RNG.nextInt(16) << 4);
+                                Number ptr = mallocSym.call(this.emulator, sz);
+                                libcJitterPtrs[ji] = ptr != null ? ptr.longValue() : 0L;
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    libcJitterPtrs = new long[0];
                 }
                 try {
                     DvmObject<?> result = this.callNative(
@@ -1140,6 +1162,16 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     }
                     return out;
                 } finally {
+                    if (libcFreeSym != null) {
+                        for (int ji = libcJitterPtrs.length - 1; ji >= 0; ji--) {
+                            if (libcJitterPtrs[ji] != 0L) {
+                                try {
+                                    libcFreeSym.call(this.emulator, libcJitterPtrs[ji]);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    }
                     this.memoryGuard.cleanupAfterRequest();
                 }
             }

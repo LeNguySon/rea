@@ -41,6 +41,7 @@ from .api_catalog import (
     EvidenceAttachment,
     EvidenceType,
     ExtendedPublishVideoSpec,
+    HOST_EU_CLOVER_NO1A,
     HiddenCampaignSpec,
     ProgramEnrollmentStatus,
     ReapplyDiagnosisResult,
@@ -61,6 +62,8 @@ from .api_catalog import (
     WafCircuitBreaker,
     _APAC_COUNTRIES,
     _EMEA_COUNTRIES,
+    _EU_IDCS,
+    _EU_WEBCAST_MIGRATED_IDCS,
     calculate_ttreq_token,
     generate_tiktok_trace_id,
     get_api_spec,
@@ -603,6 +606,7 @@ class TikTokSDK:
         self._tnc_host_map: dict[str, str] = {}
         self._tnc_etag: str = ""
         self._sign_seq = int(persisted_state.sign_seq if persisted_state else 0)
+        self._launch_times = max(1, int(persisted_state.launch_times if persisted_state else 1))
         raw_p_install = int(persisted_state.first_install_ms if persisted_state else 0)
         if raw_p_install <= 0:
             prof_inst = int(getattr(self.profile, "apk_first_install_time", 0) or 0)
@@ -775,6 +779,7 @@ class TikTokSDK:
         prof["coldStartSec"] = int(cold_start_sec)
         prof["uptimeSec"] = int(900 + (boot_seed % 6300) + max(0, eff_now_s - cold_start_sec))
         prof["requestTimestampMs"] = eff_now_ms
+        prof["launchCount"] = int(self._launch_times)
         if self._sec_device_token:
             prof["secDeviceToken"] = self._sec_device_token
         return prof
@@ -3879,7 +3884,22 @@ class TikTokSDK:
             uid = str(decode_ucp_v1_token(token).get("user_id") or "").strip()
             if _is_numeric_uid(uid):
                 return uid
+        raw_uid_tt = str(cookies.get("uid_tt") or "").strip()
+        if _is_numeric_uid(raw_uid_tt):
+            return raw_uid_tt
         return ""
+
+    def _resolve_profile_update_host(self) -> str:
+        with self._cookie_lock:
+            cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
+        store_idc = (self._store_idc or cookies.get("store-idc") or "").strip().lower()
+        store_country = (self._store_country or cookies.get("store-country-code") or "").strip().lower()
+        if store_country in _EMEA_COUNTRIES and (
+            not store_idc or store_idc in _EU_IDCS or store_idc in _EU_WEBCAST_MIGRATED_IDCS
+        ):
+            return self.waf_breaker.select_host(HOST_EU_CLOVER_NO1A)
+        default_host = resolve_regional_host(region=self.profile.region, store_idc=store_idc, host_type="api")
+        return self.waf_breaker.select_host(default_host)
 
     def update_user_profile(
         self,
@@ -3927,6 +3947,7 @@ class TikTokSDK:
             }
 
         numeric_uid = self._resolve_numeric_user_id(explicit_user_id=user_id)
+        profile_host = self._resolve_profile_update_host()
 
         if dry_run:
             commit_payload: dict[str, str] = {"page_from": "0", "confirmed": "0"}
@@ -3941,7 +3962,7 @@ class TikTokSDK:
                 commit_payload["avatar_uri"] = "dry_run_avatar_uri"
                 commit_payload["avatar_source"] = "1"
                 commit_payload["school_type"] = "0"
-            self.prepare_catalog_request("commit_user", payload=commit_payload)
+            self.prepare_catalog_request("commit_user", payload=commit_payload, host=profile_host)
             return {
                 "success": True,
                 "status_code": 0,
@@ -3981,11 +4002,24 @@ class TikTokSDK:
                     return jd
             return None
 
-        avatar_uri = ""
-        uploaded_avatar_url = ""
-        if clean_avatar:
-            av_file = Path(clean_avatar)
-            raw_bytes, mime_type, file_ext = self._prepare_avatar_upload_bytes(av_file)
+        def _is_transport_cluster_miss(resp: Any) -> bool:
+            http_sc = int(getattr(resp, "status_code", 0) or 0)
+            if http_sc in (502, 503, 504):
+                return True
+            if http_sc == 200 and not getattr(resp, "body", b""):
+                low_hdrs = {k.lower(): v for k, v in (getattr(resp, "headers", None) or {}).items()}
+                return self._is_actionable_idc_switch(low_hdrs.get("tt-idc-switch"))
+            return False
+
+        prepared_avatar: tuple[bytes, str, str] | None = (
+            self._prepare_avatar_upload_bytes(Path(clean_avatar)) if clean_avatar else None
+        )
+
+        def _upload_avatar_on_host(
+            target_host: str,
+            avatar_data: tuple[bytes, str, str],
+        ) -> tuple[Any, str, str, dict[str, Any] | None]:
+            raw_bytes, mime_type, file_ext = avatar_data
             boundary = f"----TikTokBoundary{_uuid.uuid4().hex}"
             safe_filename = f"head_{int(time.time())}{file_ext}"
             body = (
@@ -4001,6 +4035,7 @@ class TikTokSDK:
                 "upload_image",
                 params=img_params,
                 raw_body=body,
+                host=target_host,
                 extra_headers={"content-type": f"multipart/form-data; boundary={boundary}"},
             )
             img_resp = self.client.execute(img_req)
@@ -4014,7 +4049,7 @@ class TikTokSDK:
             if img_ch.is_challenge or not isinstance(img_json, dict) or int(img_json.get("status_code", -1)) != 0:
                 sc = int(img_json.get("status_code", -4)) if isinstance(img_json, dict) else -4
                 msg = str((img_json or {}).get("status_msg") or "upload_image failed")
-                return {
+                return img_resp, "", "", {
                     "success": False,
                     "status_code": sc,
                     "message": msg,
@@ -4026,11 +4061,11 @@ class TikTokSDK:
                     "unique_id": "",
                 }
             data_obj = img_json.get("data") if isinstance(img_json.get("data"), dict) else {}
-            avatar_uri = str(data_obj.get("uri") or img_json.get("uri") or "").strip()
+            uri = str(data_obj.get("uri") or img_json.get("uri") or "").strip()
             url_list = data_obj.get("url_list") if isinstance(data_obj.get("url_list"), list) else []
-            uploaded_avatar_url = str(url_list[0]) if url_list else ""
-            if not avatar_uri:
-                return {
+            av_url = str(url_list[0]) if url_list else ""
+            if not uri:
+                return img_resp, "", "", {
                     "success": False,
                     "status_code": -5,
                     "message": "upload_image succeeded without avatar_uri",
@@ -4041,7 +4076,29 @@ class TikTokSDK:
                     "avatar_url": "",
                     "unique_id": "",
                 }
-            delay_s = float(commit_delay_sec) if commit_delay_sec is not None else random.uniform(1.2, 2.2)
+            return img_resp, uri, av_url, None
+
+        avatar_uri = ""
+        uploaded_avatar_url = ""
+        delay_s = float(commit_delay_sec) if commit_delay_sec is not None else random.uniform(1.2, 2.2)
+        if prepared_avatar is not None:
+            img_resp, avatar_uri, uploaded_avatar_url, upload_err = _upload_avatar_on_host(
+                profile_host, prepared_avatar
+            )
+            if (
+                upload_err is not None
+                and not upload_err.get("captcha_required")
+                and _is_transport_cluster_miss(img_resp)
+            ):
+                fb_upload_host = self._resolve_fallback_cluster_host(profile_host, "api")
+                fb_upload_host = self.waf_breaker.select_host(fb_upload_host) if fb_upload_host else None
+                if fb_upload_host and fb_upload_host != profile_host:
+                    profile_host = fb_upload_host
+                    img_resp, avatar_uri, uploaded_avatar_url, upload_err = _upload_avatar_on_host(
+                        profile_host, prepared_avatar
+                    )
+            if upload_err is not None:
+                return upload_err
             if delay_s > 0.0:
                 time.sleep(delay_s)
 
@@ -4058,9 +4115,34 @@ class TikTokSDK:
             commit_payload["avatar_source"] = "1"
             commit_payload["school_type"] = "0"
 
-        commit_resp = self.call_catalog("commit_user", payload=commit_payload)
+        commit_resp = self.call_catalog("commit_user", payload=commit_payload, host=profile_host)
         commit_ch = self.challenge_suite.inspect_response(commit_resp)
         c_json = _extract_json(commit_resp)
+        needs_cluster_retry = (not commit_ch.is_challenge) and (
+            _is_transport_cluster_miss(commit_resp)
+            or (
+                prepared_avatar is not None
+                and isinstance(c_json, dict)
+                and int(c_json.get("status_code", -1)) == 5
+            )
+        )
+        if needs_cluster_retry:
+            fb_host = self._resolve_fallback_cluster_host(profile_host, "api")
+            fb_host = self.waf_breaker.select_host(fb_host) if fb_host else None
+            if fb_host and fb_host != profile_host:
+                profile_host = fb_host
+                if prepared_avatar is not None:
+                    _, avatar_uri, uploaded_avatar_url, fb_upload_err = _upload_avatar_on_host(
+                        profile_host, prepared_avatar
+                    )
+                    if fb_upload_err is not None:
+                        return fb_upload_err
+                    commit_payload["avatar_uri"] = avatar_uri
+                    if delay_s > 0.0:
+                        time.sleep(delay_s)
+                commit_resp = self.call_catalog("commit_user", payload=commit_payload, host=profile_host)
+                commit_ch = self.challenge_suite.inspect_response(commit_resp)
+                c_json = _extract_json(commit_resp)
         if not isinstance(c_json, dict):
             return {
                 "success": False,

@@ -337,7 +337,32 @@ public final class SignContractTest {
             assertEquals(22L, SessionFixtureHydrator4842.extractF15LaunchCount(argusCm5), "f15.6 reflects explicit launchCount=22");
             assertTrue(!SessionFixtureHydrator4842.hasTag(argusCm5, 5), "tag 5 omitted on pre-seed collectMode=5");
             assertTrue(!SessionFixtureHydrator4842.hasTag(argusCm5, 27), "tag 27 omitted on pre-seed seq=4");
+
+            // 14. TDD RED: X-Gorgon prefix diversity across consecutive signs + SdiHandshakeManager backend/ASLR/SDK33
+            java.util.Set<String> gorgonPrefixes = new java.util.HashSet<>();
+            for (int gi = 0; gi < 20; gi++) {
+                var hg = cowEng.signWithProfile(
+                        seq37Prof,
+                        "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719&_g=" + gi,
+                        new String[0]
+                );
+                String xg = hg.getOrDefault("X-Gorgon", hg.getOrDefault("x-gorgon", ""));
+                if (xg.length() >= 12) {
+                    gorgonPrefixes.add(xg.substring(0, 12));
+                }
+            }
+            assertTrue(gorgonPrefixes.size() >= 2,
+                    "Consecutive MetaSecEngine signs must diversify X-Gorgon prefixes (got " + gorgonPrefixes + ")");
         }
+
+        assertEquals("dynarmic", SdiHandshakeManager.resolveWorkerBackend("Windows 10", ""),
+                "Windows SDI worker defaults to dynarmic to avoid unicorn.dll UniThreadDispatcher 0xc0000005");
+        assertEquals("unicorn2", SdiHandshakeManager.resolveWorkerBackend("Linux", ""),
+                "Linux SDI worker defaults to unicorn2");
+        assertEquals("unicorn2", SdiHandshakeManager.resolveWorkerBackend("Windows 10", "unicorn2"),
+                "Explicit metasec.sdi.backend override is respected");
+        assertEquals(33, SdiHandshakeManager.resolveWorkerSdk(profA),
+                "SDI worker uses profile SDK level (>= 23), never hardcoded 23");
 
         // 13. DeviceProfileConfig launchCount parsing, copy, bounds & per-device derivation
         DeviceProfileConfig lcCfg = DeviceProfileConfig.fromJson(SignServer.parseStrictJsonObject(
