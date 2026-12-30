@@ -18,6 +18,20 @@ public final class DeviceProfileConfig {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Set<Integer> VALID_COLLECT_MODES = Set.of(5, 10, 503, 504, 603);
 
+    private static String validatePrintableToken(String fieldName, String raw) {
+        String clean = raw == null ? "" : raw.trim();
+        if (clean.length() > 512) {
+            throw new IllegalArgumentException(fieldName + " exceeds 512-byte limit");
+        }
+        for (int i = 0; i < clean.length(); i++) {
+            char ch = clean.charAt(i);
+            if (ch < 0x20 || ch > 0x7E) {
+                throw new IllegalArgumentException(fieldName + " contains invalid control characters");
+            }
+        }
+        return clean;
+    }
+
     public static boolean isValidCollectMode(int mode) {
         return VALID_COLLECT_MODES.contains(mode);
     }
@@ -76,6 +90,7 @@ public final class DeviceProfileConfig {
     public long firstInstallTimeMs = 0L;
     public long lastUpdateTimeMs = 0L;
     public String secDeviceToken = "";
+    public String dynSeed = "";
     public long signSeq = 0L;
     public int collectMode = 504;
     public String incremental = "";
@@ -312,17 +327,11 @@ public final class DeviceProfileConfig {
         }
         if (obj.has("secDeviceToken") || obj.has("sec_device_token")) {
             String rawSec = textOrNull(obj.get(obj.has("secDeviceToken") ? "secDeviceToken" : "sec_device_token"));
-            String cleanSec = rawSec == null ? "" : rawSec.trim();
-            if (cleanSec.length() > 512) {
-                throw new IllegalArgumentException("secDeviceToken exceeds 512-byte limit");
-            }
-            for (int i = 0; i < cleanSec.length(); i++) {
-                char ch = cleanSec.charAt(i);
-                if (ch < 0x20 || ch > 0x7E) {
-                    throw new IllegalArgumentException("secDeviceToken contains invalid control characters");
-                }
-            }
-            this.secDeviceToken = cleanSec;
+            this.secDeviceToken = validatePrintableToken("secDeviceToken", rawSec);
+        }
+        if (obj.has("dynSeed") || obj.has("dyn_seed")) {
+            String rawSeed = textOrNull(obj.get(obj.has("dynSeed") ? "dynSeed" : "dyn_seed"));
+            this.dynSeed = validatePrintableToken("dynSeed", rawSeed);
         }
         if (obj.has("signSeq") || obj.has("sign_seq")) {
             long rawSeq = longVal(obj, obj.has("signSeq") ? "signSeq" : "sign_seq", this.signSeq);
@@ -1016,6 +1025,9 @@ public final class DeviceProfileConfig {
         m.put("firstInstallTimeMs", this.firstInstallTimeMs);
         m.put("lastUpdateTimeMs", this.lastUpdateTimeMs);
         m.put("secDeviceToken", this.secDeviceToken);
+        if (this.dynSeed != null && !this.dynSeed.isEmpty()) {
+            m.put("dynSeed", this.dynSeed);
+        }
         m.put("signSeq", this.signSeq);
         m.put("collectMode", this.collectMode);
         m.put("incremental", this.incremental);

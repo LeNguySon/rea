@@ -927,8 +927,45 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         return sb.substring(0, 50);
     }
 
+    static String resolveSeedDeviceId(String did, DeviceProfileConfig p, String fallbackDid) {
+        if (did != null && !did.trim().isEmpty()) {
+            return did.trim();
+        }
+        if (p != null && p.deviceId != null && !p.deviceId.trim().isEmpty()) {
+            return p.deviceId.trim();
+        }
+        return (fallbackDid != null && !fallbackDid.trim().isEmpty()) ? fallbackDid.trim() : "";
+    }
+
+    static String deriveDeviceDynSeed(DeviceProfileConfig p, String effDid) {
+        if (p != null && p.dynSeed != null && !p.dynSeed.trim().isEmpty()) {
+            return p.dynSeed.trim();
+        }
+        try {
+            String aid = (p != null && p.androidId != null) ? p.androidId : "";
+            String tok = (p != null && p.secDeviceToken != null) ? p.secDeviceToken : "";
+            String base = aid + "|" + (effDid == null ? "" : effDid) + "|" + tok + "|dyn_seed_v48_4_2";
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] raw = new byte[100];
+            int pos = 0;
+            for (int blk = 0; pos < raw.length; blk++) {
+                byte[] d = md.digest((base + "|" + blk).getBytes(StandardCharsets.UTF_8));
+                int take = Math.min(d.length, raw.length - pos);
+                System.arraycopy(d, 0, raw, pos, take);
+                pos += take;
+            }
+            return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(raw).substring(0, 132);
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 unavailable for dyn_seed derivation", e);
+        }
+    }
+
     private void seed4842DefStore(String did) {
         if (this.module == null || this.emulator == null) {
+            return;
+        }
+        String effDid = resolveSeedDeviceId(did, this.activeProfile, this.deviceId);
+        if (effDid.isEmpty()) {
             return;
         }
         java.util.List<com.github.unidbg.memory.MemoryBlock> blocks = new java.util.ArrayList<>();
@@ -937,15 +974,13 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             if (store == 0L) {
                 return;
             }
-            String effDid = (did != null && !did.isEmpty()) ? did
-                    : (this.activeProfile != null && this.activeProfile.deviceId != null ? this.activeProfile.deviceId : "7509040820319667719");
             long kRdk = this.allocNativeStdString("rdk2_ms", blocks);
             long vRdk = this.allocNativeStdString(effDid, blocks);
             long kRtk = this.allocNativeStdString("rtk2_ms", blocks);
             long vRtk = this.allocNativeStdString(deriveDeviceRtkHex(this.activeProfile, effDid), blocks);
             long kRsk = this.allocNativeStdString("rsk2_ms", blocks);
             long kDyn = this.allocNativeStdString("dyn_seed", blocks);
-            long vDyn = this.allocNativeStdString("MDGjG5TWqHYC" + "A".repeat(120), blocks);
+            long vDyn = this.allocNativeStdString(deriveDeviceDynSeed(this.activeProfile, effDid), blocks);
             long kTsp = this.allocNativeStdString("integrity_responsetsp", blocks);
             this.module.callFunction(this.emulator, 0x11fba4L, store, kRdk, vRdk);
             this.module.callFunction(this.emulator, 0x11fba4L, store, kRtk, vRtk);

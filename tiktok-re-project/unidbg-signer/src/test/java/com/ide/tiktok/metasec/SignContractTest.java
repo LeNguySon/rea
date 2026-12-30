@@ -205,8 +205,8 @@ public final class SignContractTest {
         profA.androidId = "1122334455667788";
         profA.uptimeSec = 1200L;
         DeviceProfileConfig profB = profA.copy();
-        profB.deviceId = "7491111111111111111";
-        profB.installId = "7711111111111111111";
+        profB.deviceId = "7491827364519283746";
+        profB.installId = "7712938475610293847";
         profB.androidId = "b1b2b3b4b5b6b7b8";
 
         var activeRef = new java.util.concurrent.atomic.AtomicReference<>(profA);
@@ -215,7 +215,7 @@ public final class SignContractTest {
             Thread.sleep(1100L);
             activeRef.set(profB);
             cowEng.resetAfterRequest();
-            var hB = cowEng.sign("https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7491111111111111111", new String[0]);
+            var hB = cowEng.sign("https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7491827364519283746", new String[0]);
             activeRef.set(profA);
             cowEng.resetAfterRequest();
             var hA2 = cowEng.sign("https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719", new String[0]);
@@ -262,6 +262,36 @@ public final class SignContractTest {
             assertEquals("dynarmic", String.valueOf(dynCntRes.get("backend")), "Dynarmic backend recorded");
             assertEquals(600_000_000L, dynCntRes.get("cntfrq_hz"), "Dynarmic CNTFRQ_EL0 reads 600 MHz");
         }
+
+        // 11. TDD RED: Zero-hardcode DefStore seeding (resolveSeedDeviceId, deriveDeviceDynSeed, dynSeed config)
+        DeviceProfileConfig emptyDidProf = new DeviceProfileConfig();
+        emptyDidProf.deviceId = "";
+        assertEquals("", MetaSecEngine.resolveSeedDeviceId(null, emptyDidProf, ""),
+                "Blank deviceId must fail-closed to empty string without hardcoded fallback");
+        assertEquals(profA.deviceId, MetaSecEngine.resolveSeedDeviceId("", profA, ""),
+                "resolveSeedDeviceId uses activeProfile.deviceId when arg is blank");
+
+        String seedA = MetaSecEngine.deriveDeviceDynSeed(profA, profA.deviceId);
+        String seedB = MetaSecEngine.deriveDeviceDynSeed(profB, profB.deviceId);
+        assertEquals(132, seedA.length(), "Derived dyn_seed must be 132 chars");
+        assertTrue(!seedA.matches(".*(.)\\1{7,}.*"), "Derived dyn_seed must have no repeated-char run");
+        assertTrue(!seedA.equals(seedB), "Derived dyn_seed must isolate distinct devices");
+
+        DeviceProfileConfig seedCfg = DeviceProfileConfig.fromJson(SignServer.parseStrictJsonObject(
+                "{\"dyn_seed\":\"live_server_seed_9f8e7d6c5b4a3210\"}".getBytes(StandardCharsets.UTF_8)));
+        assertEquals("live_server_seed_9f8e7d6c5b4a3210", seedCfg.dynSeed, "dyn_seed JSON key parsed");
+        assertEquals("live_server_seed_9f8e7d6c5b4a3210", seedCfg.copy().dynSeed, "dynSeed preserved in copy()");
+        assertEquals("live_server_seed_9f8e7d6c5b4a3210",
+                MetaSecEngine.deriveDeviceDynSeed(seedCfg, profA.deviceId),
+                "Explicit profile.dynSeed takes precedence over derived seed");
+        JsonNode badCtrlSeed = SignServer.parseStrictJsonObject(
+                "{\"dyn_seed\":\"bad\\nseed\"}".getBytes(StandardCharsets.UTF_8));
+        assertThrows(IllegalArgumentException.class, () -> DeviceProfileConfig.fromJson(badCtrlSeed),
+                "dyn_seed with control characters must be rejected");
+        JsonNode badLenSeed = SignServer.parseStrictJsonObject(
+                ("{\"dyn_seed\":\"" + "x".repeat(513) + "\"}").getBytes(StandardCharsets.UTF_8));
+        assertThrows(IllegalArgumentException.class, () -> DeviceProfileConfig.fromJson(badLenSeed),
+                "dyn_seed exceeding 512 bytes must be rejected");
 
         System.out.println("SignContractTest: ALL ASSERTIONS PASSED");
     }
