@@ -1110,6 +1110,9 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     }
 
     private static final java.security.SecureRandom HEAP_JITTER_RNG = new java.security.SecureRandom();
+    private static final int[] JITTER_SMALL_BINS = {24, 32, 48, 64};
+    private final long[] bionicJitterRing = new long[512];
+    private int bionicJitterCursor = 0;
 
     public Map<String, String> sign(String url, String[] headers) {
         this.lockUnicorn();
@@ -1130,12 +1133,19 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                         var mallocSym = libc.findSymbolByName("malloc", false);
                         libcFreeSym = libc.findSymbolByName("free", false);
                         if (mallocSym != null && libcFreeSym != null) {
-                            int count = 1 + HEAP_JITTER_RNG.nextInt(4);
-                            libcJitterPtrs = new long[count];
-                            for (int ji = 0; ji < count; ji++) {
-                                int sz = 32 + (HEAP_JITTER_RNG.nextInt(16) << 4);
-                                Number ptr = mallocSym.call(this.emulator, sz);
-                                libcJitterPtrs[ji] = ptr != null ? ptr.longValue() : 0L;
+                            for (int binSz : JITTER_SMALL_BINS) {
+                                int stride = 1 + HEAP_JITTER_RNG.nextInt(3);
+                                for (int s = 0; s < stride; s++) {
+                                    Number ringPtr = mallocSym.call(this.emulator, binSz);
+                                    long oldPtr = this.bionicJitterRing[this.bionicJitterCursor];
+                                    this.bionicJitterRing[this.bionicJitterCursor] =
+                                            ringPtr != null ? ringPtr.longValue() : 0L;
+                                    this.bionicJitterCursor =
+                                            (this.bionicJitterCursor + 1) % this.bionicJitterRing.length;
+                                    if (oldPtr != 0L) {
+                                        libcFreeSym.call(this.emulator, oldPtr);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1576,6 +1586,19 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         this.lockUnicorn();
         try {
             synchronized (this) {
+                try {
+                    Module libc = this.emulator.getMemory().findModule("libc.so");
+                    var freeSym = libc != null ? libc.findSymbolByName("free", false) : null;
+                    if (freeSym != null) {
+                        for (int ri = 0; ri < this.bionicJitterRing.length; ri++) {
+                            if (this.bionicJitterRing[ri] != 0L) {
+                                freeSym.call(this.emulator, this.bionicJitterRing[ri]);
+                                this.bionicJitterRing[ri] = 0L;
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
                 try {
                     this.memoryGuard.close();
                 } catch (Exception ignored) {

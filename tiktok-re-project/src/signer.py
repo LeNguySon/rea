@@ -281,14 +281,30 @@ def argus_sign(
         eff_first_install //= 1000
     eff_collect = int(collect_mode) if int(collect_mode) in (5, 10, 503, 504, 603) else 504
     is_48_4_2 = app_version == "48.4.2"
-    eff_hydrate = bool(hydrate_session_tags) if hydrate_session_tags is not None else (is_48_4_2 and bool(sec_device_token or eff_collect == 603))
-
-    f15 = (
-        pb_varint(1, eff_seq << 1)
-        + pb_varint(5, 1 << 1)
-        + pb_varint(6, eff_hdr_cnt << 1)
-        + pb_varint(7, eff_cold_start << 1)
+    active_48 = eff_collect in (503, 603)
+    eff_hydrate = (
+        bool(hydrate_session_tags)
+        if hydrate_session_tags is not None
+        else (is_48_4_2 and bool(sec_device_token or active_48))
     )
+
+    if is_48_4_2:
+        f15_sub5 = 146 + (abs(eff_hdr_cnt) % 12)
+        f15 = (
+            pb_varint(1, eff_seq << 1)
+            + (pb_varint(2, 1 << 1) if active_48 else b"")
+            + pb_varint(5, f15_sub5 << 1)
+            + pb_varint(6, eff_hdr_cnt << 1)
+            + pb_varint(7, eff_cold_start << 1)
+            + (pb_varint(8, 1 << 1) if eff_seq >= 40 else b"")
+        )
+    else:
+        f15 = (
+            pb_varint(1, eff_seq << 1)
+            + pb_varint(5, 1 << 1)
+            + pb_varint(6, eff_hdr_cnt << 1)
+            + pb_varint(7, eff_cold_start << 1)
+        )
     f23 = (
         pb_bytes(1, device_type)
         + pb_varint(2, eff_os_enum << 1)
@@ -297,10 +313,10 @@ def argus_sign(
         + pb_varint(5, _pack_metasec_version_code(os_version) << 1)
     )
     f10 = b"\x00\x01" + (b"\x00" * 6) if (is_48_4_2 and eff_seq >= 37) else (b"\x00" * 8)
-    f20_val = "0" if (is_48_4_2 and (eff_collect == 603 or bool(sec_device_token))) else "none"
+    f20_val = "0" if (is_48_4_2 and (active_48 or bool(sec_device_token))) else "none"
     f21_val = 369 if is_48_4_2 else 312
-    f25_val = (3 if (eff_collect != 603 or pre_seed) else 5) if is_48_4_2 else 1
-    f29_val = (5 if pre_seed else (270088 if eff_collect == 603 else 1)) if is_48_4_2 else 1
+    f25_val = (3 if (not active_48 or pre_seed) else 5) if is_48_4_2 else 1
+    f29_val = (5 if pre_seed else (270088 if active_48 else (2 if eff_collect == 5 else 1))) if is_48_4_2 else 1
     f30_val = 3 if is_48_4_2 else 4
 
     f18_19 = b""
@@ -308,19 +324,32 @@ def argus_sign(
     f26_27 = b""
     f32 = b""
     if is_48_4_2 and eff_hydrate:
-        f18_19 = pb_bytes(18, _sha256_prefix(f"f18|{device_id}|{sec_device_token}", 16)) + pb_bytes(
-            19, _sha256_prefix(f"f19|{device_id}|{install_id}", 32)
-        )
+        sess_bkt = eff_seq // 4
+        q_hex = q_sm3.hex()
+        if f20_val != "none":
+            f18_19 = pb_bytes(18, _sha256_prefix(f"f18|{device_id}|{sec_device_token}", 16)) + pb_bytes(
+                19, _sha256_prefix(f"f19|{device_id}|{install_id}|{eff_seq}|{ts}|{q_hex}", 32)
+            )
         f24_raw = (
-            _sha256_prefix(f"f24a|{device_id}", 32)
-            + _sha256_prefix(f"f24b|{sec_device_token}", 32)
-            + _sha256_prefix(f"f24c|{device_id}|{sec_device_token}", 34)
+            _sha256_prefix(f"f24a|{device_id}|{sess_bkt}", 32)
+            + _sha256_prefix(f"f24b|{sec_device_token}|{sess_bkt}", 32)
+            + _sha256_prefix(f"f24c|{device_id}|{sec_device_token}|{sess_bkt}", 35)
         )
-        f24 = pb_bytes(24, ("01" + base64.b64encode(f24_raw).decode("ascii"))[:132])
-        f26 = pb_bytes(26, b"\x08\xe0\x0f\x12\x12" + _sha256_prefix(f"f26|{device_id}|{sec_device_token}", 18))
-        f27 = pb_varint(27, ts << 1) if eff_seq >= 29 else b""
+        f24_str = base64.urlsafe_b64encode(f24_raw).decode("ascii").rstrip("=")
+        if f24_str.startswith("01"):
+            f24_str = "MD" + f24_str[2:]
+        f24 = pb_bytes(24, f24_str[:132])
+        f26 = pb_bytes(
+            26,
+            b"\x08\xe0\x0f\x12\x12"
+            + _sha256_prefix(f"f26|{device_id}|{sec_device_token}|{eff_seq}|{ts}|{q_hex}", 18),
+        )
+        epoch_ts = max(eff_cold_start, ts - (ts % 300))
+        f27 = pb_varint(27, epoch_ts << 1) if eff_seq >= 29 else b""
         f26_27 = f26 + f27
-        f32 = pb_bytes(32, _sha256_prefix(f"f32|{device_id}|{sec_device_token}", 13).hex()[:25])
+        f32_raw = bytearray(_sha256_prefix(f"f32|{device_id}|{sec_device_token}|{sess_bkt}", 25))
+        f32_raw[19] = 0x30 + (f32_raw[19] & 0x07)
+        f32 = pb_bytes(32, bytes(f32_raw))
 
     omit_f5 = is_48_4_2 and eff_collect == 5
     pb = (

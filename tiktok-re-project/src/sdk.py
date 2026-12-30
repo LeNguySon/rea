@@ -780,6 +780,8 @@ class TikTokSDK:
         prof["uptimeSec"] = int(900 + (boot_seed % 6300) + max(0, eff_now_s - cold_start_sec))
         prof["requestTimestampMs"] = eff_now_ms
         prof["launchCount"] = int(self._launch_times)
+        if str(prof.get("appVersion") or "").strip() == "48.4.2":
+            prof["hydrateSessionTags"] = True
         if self._sec_device_token:
             prof["secDeviceToken"] = self._sec_device_token
         return prof

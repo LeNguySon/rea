@@ -63,25 +63,31 @@ public final class SessionFixtureHydrator4842 {
         String devId = profile.deviceId == null ? "" : profile.deviceId;
         String iid = profile.installId == null ? "" : profile.installId;
         long effSeq = hydrateF15LaunchCount(fields, profile);
+        long ts = khronosSec >= 10_000_000_000L ? khronosSec / 1000L : khronosSec;
+        long sessionBucket = Math.max(0L, effSeq) / 4L;
+        PbField f14Field = fields.get(14);
+        String f14Hex = (f14Field != null && f14Field.wireType == 2) ? toHex(f14Field.bytesVal) : "";
 
         if (!fields.containsKey(16) || fields.get(16).bytesVal.length == 0) {
             fields.put(16, PbField.ofBytes(token.getBytes(StandardCharsets.UTF_8)));
         }
         fields.put(18, PbField.ofBytes(sha256Prefix("f18|" + devId + "|" + token, 16)));
-        fields.put(19, PbField.ofBytes(sha256Prefix("f19|" + devId + "|" + iid, 32)));
+        fields.put(19, PbField.ofBytes(
+                sha256Prefix("f19|" + devId + "|" + iid + "|" + effSeq + "|" + ts + "|" + f14Hex, 32)));
         fields.put(20, PbField.ofBytes("0".getBytes(StandardCharsets.UTF_8)));
         if (!fields.containsKey(21) || (fields.get(21).varintVal >>> 1) != 369L) {
             fields.put(21, PbField.ofVarint(369L << 1));
         }
-        fields.put(24, PbField.ofBytes(buildF24AsciiToken(devId, token)));
-        long f25Raw = (profile.collectMode == 603 ? 5L : 3L) << 1;
+        fields.put(24, PbField.ofBytes(buildF24AsciiToken(devId, token, sessionBucket)));
+        boolean activeMode = profile.collectMode == 603 || profile.collectMode == 503;
+        long f25Raw = (activeMode ? 5L : 3L) << 1;
         fields.put(25, PbField.ofVarint(f25Raw));
-        fields.put(26, PbField.ofBytes(buildF26Payload(devId, token)));
-        long ts = khronosSec >= 10_000_000_000L ? khronosSec / 1000L : khronosSec;
+        fields.put(26, PbField.ofBytes(buildF26Payload(devId, token, effSeq, ts, f14Hex)));
         applyLifecycleTelemetry(fields, profile, effSeq, ts);
-        fields.put(29, PbField.ofVarint(270088L << 1));
+        long f29Val = profile.collectMode == 5 ? 2L : 270088L;
+        fields.put(29, PbField.ofVarint(f29Val << 1));
         fields.put(30, PbField.ofVarint(3L << 1));
-        fields.put(32, PbField.ofBytes(buildF32HexToken(devId, token)));
+        fields.put(32, PbField.ofBytes(buildF32RawBinaryToken(devId, token, sessionBucket)));
 
         byte[] newPb = encodeProtobuf(fields);
         String reSealed = sealEnvelope(newPb, env.rb);
@@ -102,7 +108,16 @@ public final class SessionFixtureHydrator4842 {
         PbField seqField = f15.get(1);
         long nativeSeq = (seqField != null && seqField.wireType == 0) ? (seqField.varintVal >>> 1) : 0L;
         long effSeq = nativeSeq > 0L ? nativeSeq : Math.max(1L, profile.signSeq);
-        f15.put(6, PbField.ofVarint(((long) profile.effectiveLaunchCount()) << 1));
+        int lc = profile.effectiveLaunchCount();
+        if (profile.collectMode == 603 || profile.collectMode == 503) {
+            f15.put(2, PbField.ofVarint(1L << 1));
+        }
+        long sub5 = 146L + (Math.abs((long) lc) % 12L);
+        f15.put(5, PbField.ofVarint(sub5 << 1));
+        f15.put(6, PbField.ofVarint(((long) lc) << 1));
+        if (effSeq >= 40L) {
+            f15.put(8, PbField.ofVarint(1L << 1));
+        }
         fields.put(15, PbField.ofBytes(encodeProtobuf(f15)));
         return effSeq;
     }
@@ -119,7 +134,11 @@ public final class SessionFixtureHydrator4842 {
             }
         }
         if (profile.signSeq <= 0L || effSeq >= F27_MIN_SIGN_SEQ) {
-            fields.put(27, PbField.ofVarint(ts << 1));
+            long epochTs = ts - (ts % 300L);
+            if (profile.coldStartSec > 0L && epochTs < profile.coldStartSec) {
+                epochTs = profile.coldStartSec;
+            }
+            fields.put(27, PbField.ofVarint(epochTs << 1));
         } else {
             fields.remove(27);
         }
@@ -174,6 +193,15 @@ public final class SessionFixtureHydrator4842 {
         return env != null && parseProtobuf(env.pbBytes).containsKey(tag);
     }
 
+    static byte[] extractRawTagBytes(String argusB64, int tag) {
+        DecodedEnvelope env = decodeEnvelope(argusB64);
+        if (env == null) {
+            return new byte[0];
+        }
+        PbField pf = parseProtobuf(env.pbBytes).get(tag);
+        return (pf != null && pf.wireType == 2 && pf.bytesVal != null) ? pf.bytesVal : new byte[0];
+    }
+
     public static boolean hasHydratedCoreTags(String argusB64) {
         if (argusB64 == null || argusB64.isEmpty()) {
             return false;
@@ -215,38 +243,51 @@ public final class SessionFixtureHydrator4842 {
         return val == 3L ? 5 : (val == 5L ? 603 : fallbackMode);
     }
 
-    private static byte[] buildF24AsciiToken(String devId, String token) {
-        byte[] raw = new byte[98];
-        byte[] d1 = sha256Prefix("f24a|" + devId, 32);
-        byte[] d2 = sha256Prefix("f24b|" + token, 32);
-        byte[] d3 = sha256Prefix("f24c|" + devId + "|" + token, 34);
+    private static byte[] buildF24AsciiToken(String devId, String token, long sessionBucket) {
+        byte[] raw = new byte[99];
+        byte[] d1 = sha256Prefix("f24a|" + devId + "|" + sessionBucket, 32);
+        byte[] d2 = sha256Prefix("f24b|" + token + "|" + sessionBucket, 32);
+        byte[] d3 = sha256Prefix("f24c|" + devId + "|" + token + "|" + sessionBucket, 35);
         System.arraycopy(d1, 0, raw, 0, 32);
         System.arraycopy(d2, 0, raw, 32, 32);
-        System.arraycopy(d3, 0, raw, 64, 34);
-        String b64 = Base64.getEncoder().encodeToString(raw);
-        String out = ("01" + b64).substring(0, 132);
+        System.arraycopy(d3, 0, raw, 64, 35);
+        String b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+        if (b64.startsWith("01")) {
+            b64 = "MD" + b64.substring(2);
+        }
+        String out = b64.substring(0, Math.min(132, b64.length()));
         return out.getBytes(StandardCharsets.US_ASCII);
     }
 
-    private static byte[] buildF26Payload(String devId, String token) {
+    private static byte[] buildF26Payload(
+            String devId, String token, long effSeq, long ts, String f14Hex) {
         byte[] out = new byte[23];
         out[0] = 0x08;
         out[1] = (byte) 0xe0;
         out[2] = 0x0f;
         out[3] = 0x12;
         out[4] = 0x12;
-        byte[] tail = sha256Prefix("f26|" + devId + "|" + token, 18);
+        byte[] tail = sha256Prefix(
+                "f26|" + devId + "|" + token + "|" + effSeq + "|" + ts + "|" + f14Hex, 18);
         System.arraycopy(tail, 0, out, 5, 18);
         return out;
     }
 
-    private static byte[] buildF32HexToken(String devId, String token) {
-        byte[] d = sha256Prefix("f32|" + devId + "|" + token, 13);
-        StringBuilder sb = new StringBuilder(26);
-        for (byte b : d) {
-            sb.append(String.format("%02x", b & 0xFF));
+    private static byte[] buildF32RawBinaryToken(String devId, String token, long sessionBucket) {
+        byte[] out = sha256Prefix("f32|" + devId + "|" + token + "|" + sessionBucket, 25);
+        out[19] = (byte) (0x30 + (out[19] & 0x07));
+        return out;
+    }
+
+    private static String toHex(byte[] data) {
+        if (data == null || data.length == 0) {
+            return "";
         }
-        return sb.substring(0, 25).getBytes(StandardCharsets.US_ASCII);
+        StringBuilder sb = new StringBuilder(data.length * 2);
+        for (byte b : data) {
+            sb.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xFF));
+        }
+        return sb.toString();
     }
 
     private static byte[] sha256Prefix(String seed, int len) {

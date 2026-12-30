@@ -338,9 +338,32 @@ public final class SignContractTest {
             assertTrue(!SessionFixtureHydrator4842.hasTag(argusCm5, 5), "tag 5 omitted on pre-seed collectMode=5");
             assertTrue(!SessionFixtureHydrator4842.hasTag(argusCm5, 27), "tag 27 omitted on pre-seed seq=4");
 
-            // 14. TDD RED: X-Gorgon prefix diversity across consecutive signs + SdiHandshakeManager backend/ASLR/SDK33
+            // 14. X-Gorgon prefix diversity across 40 consecutive signs + deep byte-level Argus v3.1 parity
+            byte[] f32Raw = SessionFixtureHydrator4842.extractRawTagBytes(argus37, 32);
+            assertEquals(25, f32Raw.length, "f32 must be 25 bytes");
+            int nonAsciiF32 = 0;
+            for (byte b : f32Raw) {
+                int ub = b & 0xFF;
+                if (ub >= 0x80 || ub < 0x20) {
+                    nonAsciiF32++;
+                }
+            }
+            assertTrue(nonAsciiF32 >= 6, "f32 must be raw binary bytes, not ASCII hex (nonAscii=" + nonAsciiF32 + ")");
+            byte[] f24Raw = SessionFixtureHydrator4842.extractRawTagBytes(argus37, 24);
+            assertEquals(132, f24Raw.length, "f24 must be 132 ASCII bytes");
+            String f24Str = new String(f24Raw, StandardCharsets.US_ASCII);
+            assertTrue(!f24Str.startsWith("01"), "f24 must not use synthetic '01' prefix: " + f24Str.substring(0, 8));
+            byte[] f15Raw = SessionFixtureHydrator4842.extractRawTagBytes(argus37, 15);
+            assertTrue(f15Raw.length >= 13, "f15 must include nested sub-tags {2,5} (len=" + f15Raw.length + ")");
+            byte[] f19A = SessionFixtureHydrator4842.extractRawTagBytes(argus36, 19);
+            byte[] f19B = SessionFixtureHydrator4842.extractRawTagBytes(argus37, 19);
+            assertTrue(!java.util.Arrays.equals(f19A, f19B), "f19 must vary per request");
+            byte[] f26A = SessionFixtureHydrator4842.extractRawTagBytes(argus36, 26);
+            byte[] f26B = SessionFixtureHydrator4842.extractRawTagBytes(argus37, 26);
+            assertTrue(!java.util.Arrays.equals(f26A, f26B), "f26 must vary per request");
+
             java.util.Set<String> gorgonPrefixes = new java.util.HashSet<>();
-            for (int gi = 0; gi < 20; gi++) {
+            for (int gi = 0; gi < 40; gi++) {
                 var hg = cowEng.signWithProfile(
                         seq37Prof,
                         "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719&_g=" + gi,
@@ -351,8 +374,8 @@ public final class SignContractTest {
                     gorgonPrefixes.add(xg.substring(0, 12));
                 }
             }
-            assertTrue(gorgonPrefixes.size() >= 2,
-                    "Consecutive MetaSecEngine signs must diversify X-Gorgon prefixes (got " + gorgonPrefixes + ")");
+            assertTrue(gorgonPrefixes.size() >= 16,
+                    "40 consecutive MetaSecEngine signs must yield >=16 unique X-Gorgon prefixes (got " + gorgonPrefixes.size() + ")");
         }
 
         assertEquals("dynarmic", SdiHandshakeManager.resolveWorkerBackend("Windows 10", ""),

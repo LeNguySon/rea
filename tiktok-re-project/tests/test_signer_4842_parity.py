@@ -60,6 +60,12 @@ def test_signer_py_4842_argus_and_dynamic_gorgon_parity() -> None:
     )
     dec37 = decode_argus(xa37, apk_version="48.4.2")
     assert dec37["f10_env_flags_hex"] == "0001000000000000"
+    assert dec37["f32_non_ascii_ratio"] >= 0.25
+    assert dec37["f32_entropy"] >= 4.0
+    assert dec37["f24_starts_01"] is False
+    assert dec37["f15_raw_len"] >= 13 and 5 in dec37["f15_sub_tags"]
+    assert dec37["f19_digest_hex"] != dec36["f19_digest_hex"]
+    assert dec37["f26_sub_hex"] != dec36["f26_sub_hex"]
 
     xa_cm5 = signer.argus_sign(
         "aid=1233&device_id=7509040820319667719",
@@ -77,6 +83,7 @@ def test_signer_py_4842_argus_and_dynamic_gorgon_parity() -> None:
     )
     dec_cm5 = decode_argus(xa_cm5, apk_version="48.4.2")
     assert dec_cm5["f25_const"] == 3
+    assert dec_cm5["f29_mode"] == 2
     assert 5 not in set(dec_cm5["raw_tag_keys"])
     assert 27 not in set(dec_cm5["raw_tag_keys"])
 
@@ -92,4 +99,5 @@ def test_sdk_build_signing_device_profile_includes_launch_count(tmp_path: Path) 
     sdk = TikTokSDK(store=store, use_unidbg=False, fallback_python=True)
     prof = sdk.build_signing_device_profile(sign_seq=12)
     assert int(prof.get("launchCount", 0)) >= 1
+    assert prof.get("hydrateSessionTags") is True
     assert json.loads(json.dumps(prof))["launchCount"] == prof["launchCount"]
