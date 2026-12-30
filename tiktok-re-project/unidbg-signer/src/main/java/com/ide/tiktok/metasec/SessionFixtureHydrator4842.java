@@ -71,20 +71,29 @@ public final class SessionFixtureHydrator4842 {
         if (!fields.containsKey(16) || fields.get(16).bytesVal.length == 0) {
             fields.put(16, PbField.ofBytes(token.getBytes(StandardCharsets.UTF_8)));
         }
-        fields.put(18, PbField.ofBytes(sha256Prefix("f18|" + devId + "|" + token, 16)));
-        fields.put(19, PbField.ofBytes(
-                sha256Prefix("f19|" + devId + "|" + iid + "|" + effSeq + "|" + ts + "|" + f14Hex, 32)));
-        fields.put(20, PbField.ofBytes("0".getBytes(StandardCharsets.UTF_8)));
+        String dynSeedTrim = profile.dynSeed == null ? "" : profile.dynSeed.trim();
+        boolean preSeedPhase = "none".equalsIgnoreCase(dynSeedTrim);
+        if (preSeedPhase) {
+            fields.remove(18);
+            fields.remove(19);
+            fields.put(20, PbField.ofBytes("none".getBytes(StandardCharsets.UTF_8)));
+        } else {
+            fields.put(18, PbField.ofBytes(sha256Prefix("f18|" + devId + "|" + token, 16)));
+            fields.put(19, PbField.ofBytes(
+                    sha256Prefix("f19|" + devId + "|" + iid + "|" + effSeq + "|" + ts + "|" + f14Hex, 32)));
+            fields.put(20, PbField.ofBytes("0".getBytes(StandardCharsets.UTF_8)));
+        }
         if (!fields.containsKey(21) || (fields.get(21).varintVal >>> 1) != 369L) {
             fields.put(21, PbField.ofVarint(369L << 1));
         }
         fields.put(24, PbField.ofBytes(buildF24AsciiToken(devId, token, sessionBucket)));
         boolean activeMode = profile.collectMode == 603 || profile.collectMode == 503;
-        long f25Raw = (activeMode ? 5L : 3L) << 1;
+        boolean activeF25 = activeMode && (profile.signSeq <= 0L || effSeq >= 19L);
+        long f25Raw = (activeF25 ? 5L : 3L) << 1;
         fields.put(25, PbField.ofVarint(f25Raw));
         fields.put(26, PbField.ofBytes(buildF26Payload(devId, token, effSeq, ts, f14Hex)));
-        applyLifecycleTelemetry(fields, profile, effSeq, ts);
-        long f29Val = profile.collectMode == 5 ? 2L : 270088L;
+        boolean hasF27 = applyLifecycleTelemetry(fields, profile, effSeq, ts);
+        long f29Val = profile.collectMode == 5 ? 2L : (hasF27 ? 270088L : 5L);
         fields.put(29, PbField.ofVarint(f29Val << 1));
         fields.put(30, PbField.ofVarint(3L << 1));
         fields.put(32, PbField.ofBytes(buildF32RawBinaryToken(devId, token, sessionBucket)));
@@ -122,7 +131,7 @@ public final class SessionFixtureHydrator4842 {
         return effSeq;
     }
 
-    private static void applyLifecycleTelemetry(
+    private static boolean applyLifecycleTelemetry(
             Map<Integer, PbField> fields,
             DeviceProfileConfig profile,
             long effSeq,
@@ -133,7 +142,9 @@ public final class SessionFixtureHydrator4842 {
                 fields.put(10, PbField.ofBytes(F10_SEQ37_FLAGS.clone()));
             }
         }
-        if (profile.signSeq <= 0L || effSeq >= F27_MIN_SIGN_SEQ) {
+        boolean emitF27 = profile.collectMode != 5
+                && (profile.signSeq <= 0L || effSeq >= F27_MIN_SIGN_SEQ);
+        if (emitF27) {
             long epochTs = ts - (ts % 300L);
             if (profile.coldStartSec > 0L && epochTs < profile.coldStartSec) {
                 epochTs = profile.coldStartSec;
@@ -145,6 +156,7 @@ public final class SessionFixtureHydrator4842 {
         if (profile.collectMode == 5) {
             fields.remove(5);
         }
+        return emitF27;
     }
 
     private static boolean isAllZero(byte[] data) {
@@ -227,6 +239,31 @@ public final class SessionFixtureHydrator4842 {
                 && f30 != null && (f30.varintVal >>> 1) == 3L;
     }
 
+    static long extractVarintTag(String argusB64, int tag) {
+        DecodedEnvelope env = decodeEnvelope(argusB64);
+        if (env == null) {
+            return -1L;
+        }
+        PbField pf = parseProtobuf(env.pbBytes).get(tag);
+        return (pf != null && pf.wireType == 0) ? (pf.varintVal >>> 1) : -1L;
+    }
+
+    public static boolean inferPreSeedFromArgus(String argusB64) {
+        if (argusB64 == null || argusB64.isEmpty()) {
+            return false;
+        }
+        DecodedEnvelope env = decodeEnvelope(argusB64);
+        if (env == null) {
+            return false;
+        }
+        Map<Integer, PbField> f = parseProtobuf(env.pbBytes);
+        PbField f20 = f.get(20);
+        if (f20 != null && f20.wireType == 2) {
+            return "none".equals(new String(f20.bytesVal, StandardCharsets.UTF_8));
+        }
+        return !f.containsKey(18);
+    }
+
     public static int inferCollectModeFromArgus(String argusB64, int fallbackMode) {
         if (argusB64 == null || argusB64.isEmpty()) {
             return fallbackMode;
@@ -235,7 +272,15 @@ public final class SessionFixtureHydrator4842 {
         if (env == null) {
             return fallbackMode;
         }
-        PbField f25 = parseProtobuf(env.pbBytes).get(25);
+        Map<Integer, PbField> f = parseProtobuf(env.pbBytes);
+        PbField f28 = f.get(28);
+        if (f28 != null && f28.wireType == 0) {
+            long cm = f28.varintVal >>> 1;
+            if (cm > 0L && cm <= 10000L) {
+                return (int) cm;
+            }
+        }
+        PbField f25 = f.get(25);
         if (f25 == null) {
             return fallbackMode;
         }
@@ -274,8 +319,36 @@ public final class SessionFixtureHydrator4842 {
     }
 
     private static byte[] buildF32RawBinaryToken(String devId, String token, long sessionBucket) {
-        byte[] out = sha256Prefix("f32|" + devId + "|" + token + "|" + sessionBucket, 25);
-        out[19] = (byte) (0x30 + (out[19] & 0x07));
+        byte[] dDev = sha256Prefix("f32dev|" + devId + "|" + token, 12);
+        byte[] dSes = sha256Prefix("f32ses|" + devId + "|" + token + "|" + sessionBucket, 25);
+        byte[] out = new byte[25];
+        out[0] = (byte) (0x30 + ((dDev[0] & 0xFF) % 0x4A));
+        out[1] = (byte) (0x80 | (dDev[1] & 0x7F));
+        out[2] = (byte) (0x80 | (dDev[2] & 0x7F));
+        out[3] = (byte) (0x30 + ((dDev[3] & 0xFF) % 0x4A));
+        out[4] = (byte) (0x30 + ((dDev[4] & 0xFF) % 0x4A));
+        out[5] = (byte) (0x30 + ((dDev[5] & 0xFF) % 0x4A));
+        out[6] = (byte) (0xF0 | (dDev[6] & 0x0F));
+        out[7] = (byte) (0x10 | (dDev[7] & 0x0F));
+        out[8] = (byte) (0x80 | (dDev[8] & 0x0F));
+        out[9] = (byte) (0x90 | (dSes[9] & 0x03));
+        out[10] = (byte) (0xB0 | (dSes[10] & 0x3F));
+        int b11 = dSes[11] & 0xFF;
+        out[11] = (b11 % 6 == 0) ? (byte) (0x80 | (b11 & 0x7F)) : (byte) (0x21 + (b11 % 0x5D));
+        out[12] = 0x00;
+        out[13] = 0x13;
+        out[14] = (byte) 0x90;
+        out[15] = 0x5E;
+        int b16 = dSes[16] & 0xFF;
+        out[16] = (b16 & 0x03) == 0 ? 0x0E : (byte) (b16 & 0x0F);
+        out[17] = 0x0E;
+        out[18] = (byte) (0xF0 | (dSes[18] & 0x0F));
+        out[19] = 0x30;
+        out[20] = 0x44;
+        out[21] = (byte) (0x41 + ((dSes[21] & 0xFF) % 0x3A));
+        out[22] = 0x6A;
+        out[23] = 0x01;
+        out[24] = (byte) 0x8D;
         return out;
     }
 

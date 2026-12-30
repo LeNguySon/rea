@@ -322,7 +322,25 @@ public final class SignContractTest {
             String argus18 = hSeq18.getOrDefault("X-Argus", hSeq18.getOrDefault("x-argus", ""));
             assertEquals(17L, SessionFixtureHydrator4842.extractF15LaunchCount(argus18), "f15.6 reflects explicit launchCount=17");
             assertTrue(!SessionFixtureHydrator4842.hasTag(argus18, 27), "tag 27 omitted before signSeq=29 (seq=18)");
+            assertEquals(5L, SessionFixtureHydrator4842.extractVarintTag(argus18, 29), "f29=5 when collectMode=603 and seq<29");
+            assertEquals(3L, SessionFixtureHydrator4842.extractVarintTag(argus18, 25), "f25=3 at seq=18 (ms_get_seed transition)");
             assertTrue(SessionFixtureHydrator4842.hasTag(argus18, 5), "tag 5 present on collectMode=603");
+            assertEquals(270088L, SessionFixtureHydrator4842.extractVarintTag(argus37, 29), "f29=270088 when seq>=29");
+            assertEquals(5L, SessionFixtureHydrator4842.extractVarintTag(argus37, 25), "f25=5 when collectMode=603 and seq>=19");
+
+            DeviceProfileConfig preSeedProf = hydratedProf.copy();
+            preSeedProf.collectMode = 5;
+            preSeedProf.signSeq = 4L;
+            preSeedProf.dynSeed = "none";
+            var hPreSeed = cowEng.signWithProfile(
+                    preSeedProf,
+                    "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719",
+                    new String[0]
+            );
+            String argusPreSeed = hPreSeed.getOrDefault("X-Argus", hPreSeed.getOrDefault("x-argus", ""));
+            assertTrue(!SessionFixtureHydrator4842.hasTag(argusPreSeed, 18), "pre-seed dynSeed=none omits tag 18");
+            assertTrue(!SessionFixtureHydrator4842.hasTag(argusPreSeed, 19), "pre-seed dynSeed=none omits tag 19");
+            assertTrue(SessionFixtureHydrator4842.inferPreSeedFromArgus(argusPreSeed), "pre-seed Argus reports f20='none'");
 
             DeviceProfileConfig coldCm5Prof = hydratedProf.copy();
             coldCm5Prof.collectMode = 5;
@@ -337,6 +355,7 @@ public final class SignContractTest {
             assertEquals(22L, SessionFixtureHydrator4842.extractF15LaunchCount(argusCm5), "f15.6 reflects explicit launchCount=22");
             assertTrue(!SessionFixtureHydrator4842.hasTag(argusCm5, 5), "tag 5 omitted on pre-seed collectMode=5");
             assertTrue(!SessionFixtureHydrator4842.hasTag(argusCm5, 27), "tag 27 omitted on pre-seed seq=4");
+            assertEquals(2L, SessionFixtureHydrator4842.extractVarintTag(argusCm5, 29), "f29=2 on collectMode=5");
 
             // 14. X-Gorgon prefix diversity across 40 consecutive signs + deep byte-level Argus v3.1 parity
             byte[] f32Raw = SessionFixtureHydrator4842.extractRawTagBytes(argus37, 32);
@@ -348,7 +367,17 @@ public final class SignContractTest {
                     nonAsciiF32++;
                 }
             }
-            assertTrue(nonAsciiF32 >= 6, "f32 must be raw binary bytes, not ASCII hex (nonAscii=" + nonAsciiF32 + ")");
+            assertTrue(nonAsciiF32 == 15 || nonAsciiF32 == 16,
+                    "f32 non-ASCII byte count must match 48.4.2 25B frame (15 or 16, got=" + nonAsciiF32 + ")");
+            assertEquals(0x00, f32Raw[12] & 0xFF, "f32[12] frame marker 0x00");
+            assertEquals(0x13, f32Raw[13] & 0xFF, "f32[13] frame marker 0x13");
+            assertEquals(0x90, f32Raw[14] & 0xFF, "f32[14] frame marker 0x90");
+            assertEquals(0x5E, f32Raw[15] & 0xFF, "f32[15] frame marker 0x5E");
+            assertEquals(0x30, f32Raw[19] & 0xFF, "f32[19] frame marker 0x30");
+            assertEquals(0x44, f32Raw[20] & 0xFF, "f32[20] frame marker 0x44");
+            assertEquals(0x6A, f32Raw[22] & 0xFF, "f32[22] frame marker 0x6A");
+            assertEquals(0x01, f32Raw[23] & 0xFF, "f32[23] frame marker 0x01");
+            assertEquals(0x8D, f32Raw[24] & 0xFF, "f32[24] frame marker 0x8D");
             byte[] f24Raw = SessionFixtureHydrator4842.extractRawTagBytes(argus37, 24);
             assertEquals(132, f24Raw.length, "f24 must be 132 ASCII bytes");
             String f24Str = new String(f24Raw, StandardCharsets.US_ASCII);
