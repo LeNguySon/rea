@@ -117,17 +117,43 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         byte[] challenge = "tiktok-keymint-challenge".getBytes(StandardCharsets.UTF_8);
         byte[] bootKey = new byte[32];
         Arrays.fill(bootKey, (byte) 0xA5);
+        byte[] bootHash = new byte[32];
+        Arrays.fill(bootHash, (byte) 0x5A);
+        try {
+            String seed = p != null ? (p.fingerprint + ":" + p.buildId) : "default";
+            bootHash = MessageDigest.getInstance("SHA-256")
+                    .digest(("vbmeta:" + seed).getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
         byte[] rot = derTlv(0x30, concat(
                 derTlv(0x04, bootKey),
                 derTlv(0x01, new byte[] { (byte) 0xFF }),
-                derTlv(0x0A, new byte[] { 0x00 })));
-        byte[] rotTagged = concat(new byte[] { (byte) 0xBF, (byte) 0x85, 0x40, (byte) rot.length }, rot);
+                derTlv(0x0A, new byte[] { 0x00 }),
+                derTlv(0x04, bootHash)));
+        byte[] rotTagged = derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x85, 0x40 }, rot);
         int patchInt = parseSecurityPatchInt(p != null ? p.securityPatch : "");
         byte[] patchIntBytes = BigInteger.valueOf(patchInt).toByteArray();
         byte[] patchDer = derTlv(0x02, patchIntBytes);
-        byte[] patchTagged = concat(
-                new byte[] { (byte) 0xBF, (byte) 0x85, 0x42, (byte) patchDer.length }, patchDer);
+        byte[] patchTagged = derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x85, 0x42 }, patchDer);
         byte[] hwList = derTlv(0x30, concat(rotTagged, patchTagged));
+
+        // Tag 709 (AttestationApplicationId) in softwareEnforced per Android KeyMint spec
+        String pkg = (p != null && p.packageName != null && !p.packageName.isBlank())
+                ? p.packageName : "com.zhiliaoapp.musically";
+        long verCode = (p != null && p.versionCode > 0) ? p.versionCode : 2024804020L;
+        byte[] sigDigest = new byte[32];
+        Arrays.fill(sigDigest, (byte) 0x3C);
+        byte[] pkgInfo = derTlv(0x30, concat(
+                derTlv(0x04, pkg.getBytes(StandardCharsets.UTF_8)),
+                derTlv(0x02, BigInteger.valueOf(verCode).toByteArray())));
+        byte[] appIdSeq = derTlv(0x30, concat(
+                derTlv(0x31, pkgInfo),
+                derTlv(0x31, derTlv(0x04, sigDigest))));
+        byte[] appIdTagged = derMultiTag(
+                new byte[] { (byte) 0xBF, (byte) 0x85, 0x45 },
+                derTlv(0x04, appIdSeq));
+        byte[] swList = derTlv(0x30, appIdTagged);
+
         byte[] kd = derTlv(0x30, concat(
                 derTlv(0x02, new byte[] { 0x00, (byte) 0xC8 }),
                 derTlv(0x0A, new byte[] { 0x01 }),
@@ -135,12 +161,30 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                 derTlv(0x0A, new byte[] { 0x01 }),
                 derTlv(0x04, challenge),
                 derTlv(0x04, new byte[0]),
-                derTlv(0x30, new byte[0]),
+                swList,
                 hwList));
         // OID 1.3.6.1.4.1.11129.2.1.17 -> 06 0A 2B 06 01 04 01 D6 79 02 01 11
         return derTlv(0x30, concat(
                 derTlv(0x06, new byte[] { 0x2B, 0x06, 0x01, 0x04, 0x01, (byte) 0xD6, 0x79, 0x02, 0x01, 0x11 }),
                 derTlv(0x04, kd)));
+    }
+
+    private static byte[] derMultiTag(byte[] tagBytes, byte[] content) {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(tagBytes.length + content.length + 4);
+        bos.write(tagBytes, 0, tagBytes.length);
+        int len = content.length;
+        if (len < 0x80) {
+            bos.write(len);
+        } else if (len <= 0xFF) {
+            bos.write(0x81);
+            bos.write(len);
+        } else {
+            bos.write(0x82);
+            bos.write((len >>> 8) & 0xFF);
+            bos.write(len & 0xFF);
+        }
+        bos.write(content, 0, len);
+        return bos.toByteArray();
     }
 
     private static int parseSecurityPatchInt(String patch) {

@@ -50,6 +50,8 @@ public final class AndroidSystemPropertyResolver {
             case "ro.boot.verifiedbootstate" -> "green";
             case "ro.boot.flash.locked" -> "1";
             case "ro.boot.vbmeta.device_state" -> "locked";
+            case "ro.boot.vbmeta.digest" -> resolveVbmetaDigest(prof);
+            case "ro.boot.veritymode" -> "enforcing";
             case "ro.oem_unlock_supported" -> "0";
             case "sys.oem_unlock_allowed" -> "0";
             case "debug.atrace.tags.enableflags" -> "0";
@@ -74,6 +76,21 @@ public final class AndroidSystemPropertyResolver {
             return null;
         }
         return clampPropValue(out);
+    }
+
+    private static String resolveVbmetaDigest(DeviceProfileConfig p) {
+        try {
+            String seed = (p.fingerprint != null ? p.fingerprint : "") + ":" + (p.buildId != null ? p.buildId : "");
+            byte[] dig = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(("vbmeta:" + seed).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(64);
+            for (byte b : dig) {
+                sb.append(String.format(Locale.ROOT, "%02x", b));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        }
     }
 
     private static String resolveEglProp(DeviceProfileConfig p) {

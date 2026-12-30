@@ -237,6 +237,7 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             case "/proc/self/mountinfo" -> buildProcSelfMountInfo();
             case "/proc/mounts" -> buildProcMounts();
             case "/proc/net/unix" -> buildProcNetUnix(this.profile);
+            case "/proc/net/tcp", "/proc/net/tcp6" -> buildProcNetTcp();
             case "/proc/uptime" -> String.format(Locale.ROOT, "%.2f %.2f\n",
                     this.profile.effectiveBootUptimeMs() / 1000.0,
                     (this.profile.effectiveBootUptimeMs() / 1000.0) * 2.1).getBytes(StandardCharsets.UTF_8);
@@ -346,11 +347,36 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                 || low.equals("/su")
                 || low.endsWith("/su")
                 || low.endsWith("/busybox")
+                || low.startsWith("/data/adb")
+                || low.startsWith("/data/misc/user/0/cacerts-added")
                 || low.contains("magisk")
+                || low.contains("kernelsu")
+                || low.contains("/dev/ksu")
+                || low.contains("apatch")
+                || low.contains("kpatch")
+                || low.contains("susfs")
+                || low.contains("shamiko")
+                || low.contains("zygisk")
                 || low.contains("xposed")
+                || low.contains("lsposed")
+                || low.contains("riru")
+                || low.contains("dobby")
+                || low.contains("substrate")
                 || low.contains("frida")
+                || low.contains("rootcloak")
+                || low.contains("tricky_store")
+                || low.contains("trickystore")
+                || low.contains("keybox.xml")
+                || low.contains("va.exposed")
+                || low.contains("virtualapp")
+                || low.contains("com.lbe.parallel")
                 || low.contains("autojs")
                 || low.startsWith("/sys/class/net/tun0");
+    }
+
+    private static byte[] buildProcNetTcp() {
+        return "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+                .getBytes(StandardCharsets.UTF_8);
     }
 
     public static byte[] buildProcVersion(DeviceProfileConfig p) {

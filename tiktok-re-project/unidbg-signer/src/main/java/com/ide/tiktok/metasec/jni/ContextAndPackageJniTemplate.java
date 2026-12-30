@@ -316,9 +316,15 @@ public final class ContextAndPackageJniTemplate implements JniMockTemplate {
             return false;
         }
         String low = path.toLowerCase(java.util.Locale.ROOT);
-        if (low.contains("magisk") || low.contains("xposed") || low.contains("frida")
+        if (low.contains("magisk") || low.contains("kernelsu") || low.contains("apatch")
+                || low.contains("susfs") || low.contains("shamiko") || low.contains("zygisk")
+                || low.contains("xposed") || low.contains("lsposed") || low.contains("riru")
+                || low.contains("frida") || low.contains("dobby") || low.contains("rootcloak")
+                || low.contains("tricky_store") || low.contains("trickystore")
+                || low.contains("va.exposed") || low.contains("virtualapp")
                 || low.contains("autojs") || low.contains("supersu") || low.contains("substrate")
-                || low.contains("busybox") || low.startsWith("/su") || low.startsWith("/sbin/")) {
+                || low.contains("busybox") || low.startsWith("/su") || low.startsWith("/sbin/")
+                || low.startsWith("/data/adb") || low.startsWith("/data/misc/user/0/cacerts-added")) {
             return false;
         }
         if (p == null) {
