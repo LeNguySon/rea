@@ -65,7 +65,11 @@ final class EnvV5ProfileMapper {
             if (parts.length >= 1 && !parts[0].isEmpty()) {
                 cfg.language = parts[0].toLowerCase(Locale.ROOT);
             }
-            if (parts.length >= 2 && parts[1].length() == 2) {
+            boolean hasSimIsoProp = props != null && props.isObject()
+                    && (!txt(props, "gsm.sim.operator.iso-country").isEmpty()
+                    || !txt(props, "gsm.operator.iso-country").isEmpty());
+            if (!hasSimIsoProp && (cfg.simOperator == null || !cfg.simOperator.startsWith("452"))
+                    && parts.length >= 2 && parts[1].length() == 2) {
                 cfg.simCountryIso = parts[1].toLowerCase(Locale.ROOT);
             }
         }
@@ -119,8 +123,47 @@ final class EnvV5ProfileMapper {
         long bDate = props.path("ro.build.date.utc").asLong(0L);
         if (bDate > 0L) cfg.buildDateUtc = bDate;
         if (!txt(props, "ro.build.version.security_patch").isEmpty()) cfg.securityPatch = txt(props, "ro.build.version.security_patch");
-        if (!txt(props, "ro.soc.model").isEmpty()) cfg.cpuHardware = "Qualcomm Technologies, Inc " + txt(props, "ro.soc.model");
-        if (!txt(props, "gsm.operator.numeric").isEmpty()) cfg.simOperator = txt(props, "gsm.operator.numeric").split(",")[0].trim();
+        String socModel = txt(props, "ro.soc.model");
+        if (!socModel.isEmpty()) {
+            String socMfr = txt(props, "ro.soc.manufacturer").toLowerCase(Locale.ROOT);
+            String socLow = socModel.toLowerCase(Locale.ROOT);
+            if (socMfr.contains("mediatek") || socMfr.contains("mtk") || socLow.startsWith("mt")) {
+                cfg.cpuHardware = "MT" + socModel.replaceFirst("(?i)^mt", "");
+            } else if (socMfr.contains("samsung") || socLow.startsWith("s5e") || socLow.startsWith("exynos")) {
+                cfg.cpuHardware = socLow.startsWith("exynos") ? socModel : ("Samsung " + socModel);
+            } else if (socMfr.contains("google") || socLow.startsWith("gs") || socLow.contains("tensor")) {
+                cfg.cpuHardware = "Google " + socModel;
+            } else {
+                cfg.cpuHardware = "Qualcomm Technologies, Inc " + socModel;
+            }
+        }
+        String simNum = !txt(props, "gsm.sim.operator.numeric").isEmpty()
+                ? txt(props, "gsm.sim.operator.numeric")
+                : txt(props, "gsm.operator.numeric");
+        if (!simNum.isEmpty()) {
+            cfg.simOperator = simNum.split(",")[0].trim();
+            if (cfg.simOperator.startsWith("452")) {
+                cfg.simCountryIso = "vn";
+            }
+        }
+        String simIso = !txt(props, "gsm.sim.operator.iso-country").isEmpty()
+                ? txt(props, "gsm.sim.operator.iso-country")
+                : txt(props, "gsm.operator.iso-country");
+        if (!simIso.isEmpty()) {
+            String firstIso = simIso.split(",")[0].trim().toLowerCase(Locale.ROOT);
+            if (firstIso.length() == 2) {
+                cfg.simCountryIso = firstIso;
+            }
+        }
+        String simAlpha = !txt(props, "gsm.sim.operator.alpha").isEmpty()
+                ? txt(props, "gsm.sim.operator.alpha")
+                : txt(props, "gsm.operator.alpha");
+        if (!simAlpha.isEmpty()) {
+            String firstAlpha = simAlpha.split(",")[0].trim();
+            if (!firstAlpha.isEmpty()) {
+                cfg.networkOperatorName = firstAlpha;
+            }
+        }
     }
 
     private static void applyDisplayAndHw(DeviceProfileConfig cfg, JsonNode obj) {

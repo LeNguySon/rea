@@ -480,14 +480,16 @@ public final class DeviceProfileConfig {
         if (!hasAnyKey(obj, "buildUser", "build_user")) {
             this.buildUser = "builder";
         }
-        if (!hasAnyKey(obj, "fingerprint", "build_fingerprint")) {
+        if (!hasAnyKey(obj, "fingerprint", "build_fingerprint")
+                && !hasNestedProp(obj, "ro.build.fingerprint")) {
             String bLow = (this.brand == null ? "android" : this.brand).toLowerCase(java.util.Locale.ROOT);
             String pLow = (this.product == null || this.product.isEmpty()) ? this.model : this.product;
             String dLow = (this.device == null || this.device.isEmpty()) ? this.model : this.device;
             this.fingerprint = bLow + "/" + pLow + "/" + dLow + ":" + this.osRelease
                     + "/" + this.buildId + "/" + effectiveIncremental() + ":" + this.buildType + "/" + this.buildTags;
         }
-        if (!hasAnyKey(obj, "cpuHardware", "cpu_hardware")) {
+        if (!hasAnyKey(obj, "cpuHardware", "cpu_hardware")
+                && !hasNestedProp(obj, "ro.soc.model")) {
             String bd = this.board == null ? "" : this.board.toLowerCase(java.util.Locale.ROOT);
             if (bd.startsWith("mt")) {
                 this.cpuHardware = bd.toUpperCase(java.util.Locale.ROOT);
@@ -500,11 +502,28 @@ public final class DeviceProfileConfig {
         if (!hasAnyKey(obj, "imei")) {
             this.imei = "86" + String.format(java.util.Locale.ROOT, "%013d", stableSeed("imei") % 10_000_000_000_000L);
         }
-        if (!hasAnyKey(obj, "simOperator", "mcc_mnc") && !hasAnyKey(obj, "simCountryIso", "region")) {
+        if (!hasAnyKey(obj, "simOperator", "mcc_mnc")
+                && !hasAnyKey(obj, "simCountryIso", "region")
+                && !hasNestedProp(obj, "gsm.sim.operator.numeric", "gsm.operator.numeric",
+                        "gsm.sim.operator.iso-country", "gsm.operator.iso-country")) {
             this.simOperator = "310260";
             this.networkOperatorName = "T-Mobile";
             this.simCountryIso = "us";
         }
+    }
+
+    private static boolean hasNestedProp(JsonNode obj, String... propKeys) {
+        JsonNode props = obj.get("properties");
+        if (props == null || !props.isObject()) {
+            return false;
+        }
+        for (String k : propKeys) {
+            JsonNode n = props.get(k);
+            if (n != null && !n.isNull() && !n.asText("").trim().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean hasAnyKey(JsonNode obj, String... keys) {
