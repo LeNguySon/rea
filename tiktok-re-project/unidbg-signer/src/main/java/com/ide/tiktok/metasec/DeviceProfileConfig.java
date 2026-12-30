@@ -92,6 +92,7 @@ public final class DeviceProfileConfig {
     public String secDeviceToken = "";
     public String dynSeed = "";
     public long signSeq = 0L;
+    public int launchCount = 0;
     public int collectMode = 504;
     public String incremental = "";
     public long buildDateUtc = 0L;
@@ -346,6 +347,19 @@ public final class DeviceProfileConfig {
                     throw new IllegalArgumentException("Unsupported MetaSec collectMode: " + cmNode.asText());
                 }
                 this.collectMode = rawMode;
+            }
+        }
+        if (obj.has("launchCount") || obj.has("launch_count") || obj.has("f15_hdr_cnt")) {
+            String lk = obj.has("launchCount")
+                    ? "launchCount"
+                    : (obj.has("launch_count") ? "launch_count" : "f15_hdr_cnt");
+            JsonNode lcNode = obj.get(lk);
+            if (lcNode != null && !lcNode.isNull()) {
+                int rawLc = intVal(obj, lk, -1);
+                if (rawLc < 0 || rawLc > 100_000) {
+                    throw new IllegalArgumentException("launchCount must be in [0, 100000]: " + lcNode.asText());
+                }
+                this.launchCount = rawLc;
             }
         }
         this.incremental = str(obj, "incremental", "build_incremental", this.incremental);
@@ -939,6 +953,13 @@ public final class DeviceProfileConfig {
         return Math.max(1L, effectiveFirstInstallTimeMs() / 1000L);
     }
 
+    public int effectiveLaunchCount() {
+        if (this.launchCount > 0) {
+            return this.launchCount;
+        }
+        return (int) (12L + (stableSeed("launch_cnt") % 40L));
+    }
+
     public long effectiveInode(String label, long base) {
         return base + (stableSeed("inode:" + label) % 250_000L);
     }
@@ -1029,6 +1050,9 @@ public final class DeviceProfileConfig {
             m.put("dynSeed", this.dynSeed);
         }
         m.put("signSeq", this.signSeq);
+        if (this.launchCount > 0) {
+            m.put("launchCount", this.launchCount);
+        }
         m.put("collectMode", this.collectMode);
         m.put("incremental", this.incremental);
         m.put("buildDateUtc", this.buildDateUtc);

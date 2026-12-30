@@ -282,7 +282,83 @@ public final class SignContractTest {
             assertEquals("FAIL", String.valueOf(dynCntRes.get("status")), "Dynarmic CNTVCT_EL0 gap reported honestly");
             assertEquals("dynarmic", String.valueOf(dynCntRes.get("backend")), "Dynarmic backend recorded");
             assertEquals(600_000_000L, dynCntRes.get("cntfrq_hz"), "Dynarmic CNTFRQ_EL0 reads 600 MHz");
+
+            // 12. 48.4.2 C2ST telemetry parity (f10 seq>=37, f15.6 launchCount, tag 27/5 lifecycle)
+            DeviceProfileConfig seq36Prof = hydratedProf.copy();
+            seq36Prof.collectMode = 603;
+            seq36Prof.signSeq = 36L;
+            seq36Prof.launchCount = 25;
+            var hSeq36 = cowEng.signWithProfile(
+                    seq36Prof,
+                    "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719",
+                    new String[0]
+            );
+            String argus36 = hSeq36.getOrDefault("X-Argus", hSeq36.getOrDefault("x-argus", ""));
+            assertEquals(25L, SessionFixtureHydrator4842.extractF15LaunchCount(argus36), "f15.6 reflects explicit launchCount=25");
+            assertEquals("0000000000000000", SessionFixtureHydrator4842.extractF10Hex(argus36), "f10 stays all-zero at signSeq=36");
+            assertTrue(SessionFixtureHydrator4842.hasTag(argus36, 27), "tag 27 present at signSeq=36 (>=29)");
+            assertTrue(SessionFixtureHydrator4842.hasTag(argus36, 5), "tag 5 present at collectMode=603");
+
+            DeviceProfileConfig seq37Prof = seq36Prof.copy();
+            seq37Prof.signSeq = 37L;
+            var hSeq37 = cowEng.signWithProfile(
+                    seq37Prof,
+                    "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719",
+                    new String[0]
+            );
+            String argus37 = hSeq37.getOrDefault("X-Argus", hSeq37.getOrDefault("x-argus", ""));
+            assertEquals("0001000000000000", SessionFixtureHydrator4842.extractF10Hex(argus37), "f10 activates 0001... at signSeq=37");
+            assertTrue(SessionFixtureHydrator4842.hasHydratedCoreTags(argus37), "seq=37 retains full hydrated core tags");
+
+            DeviceProfileConfig seq18Prof = hydratedProf.copy();
+            seq18Prof.collectMode = 603;
+            seq18Prof.signSeq = 18L;
+            seq18Prof.launchCount = 17;
+            var hSeq18 = cowEng.signWithProfile(
+                    seq18Prof,
+                    "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719",
+                    new String[0]
+            );
+            String argus18 = hSeq18.getOrDefault("X-Argus", hSeq18.getOrDefault("x-argus", ""));
+            assertEquals(17L, SessionFixtureHydrator4842.extractF15LaunchCount(argus18), "f15.6 reflects explicit launchCount=17");
+            assertTrue(!SessionFixtureHydrator4842.hasTag(argus18, 27), "tag 27 omitted before signSeq=29 (seq=18)");
+            assertTrue(SessionFixtureHydrator4842.hasTag(argus18, 5), "tag 5 present on collectMode=603");
+
+            DeviceProfileConfig coldCm5Prof = hydratedProf.copy();
+            coldCm5Prof.collectMode = 5;
+            coldCm5Prof.signSeq = 4L;
+            coldCm5Prof.launchCount = 22;
+            var hCm5 = cowEng.signWithProfile(
+                    coldCm5Prof,
+                    "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id=7509040820319667719",
+                    new String[0]
+            );
+            String argusCm5 = hCm5.getOrDefault("X-Argus", hCm5.getOrDefault("x-argus", ""));
+            assertEquals(22L, SessionFixtureHydrator4842.extractF15LaunchCount(argusCm5), "f15.6 reflects explicit launchCount=22");
+            assertTrue(!SessionFixtureHydrator4842.hasTag(argusCm5, 5), "tag 5 omitted on pre-seed collectMode=5");
+            assertTrue(!SessionFixtureHydrator4842.hasTag(argusCm5, 27), "tag 27 omitted on pre-seed seq=4");
         }
+
+        // 13. DeviceProfileConfig launchCount parsing, copy, bounds & per-device derivation
+        DeviceProfileConfig lcCfg = DeviceProfileConfig.fromJson(SignServer.parseStrictJsonObject(
+                "{\"launch_count\":51}".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(51, lcCfg.launchCount, "launch_count JSON key parsed");
+        assertEquals(51, lcCfg.copy().launchCount, "launchCount preserved in copy()");
+        assertEquals(51, lcCfg.effectiveLaunchCount(), "explicit launchCount returned by effectiveLaunchCount()");
+        DeviceProfileConfig hdrCfg = DeviceProfileConfig.fromJson(SignServer.parseStrictJsonObject(
+                "{\"f15_hdr_cnt\":22}".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(22, hdrCfg.launchCount, "f15_hdr_cnt JSON alias parsed");
+        JsonNode negLc = SignServer.parseStrictJsonObject("{\"launch_count\":-1}".getBytes(StandardCharsets.UTF_8));
+        assertThrows(IllegalArgumentException.class, () -> DeviceProfileConfig.fromJson(negLc),
+                "negative launch_count must be rejected");
+        JsonNode hugeLc = SignServer.parseStrictJsonObject("{\"launch_count\":100001}".getBytes(StandardCharsets.UTF_8));
+        assertThrows(IllegalArgumentException.class, () -> DeviceProfileConfig.fromJson(hugeLc),
+                "launch_count > 100000 must be rejected");
+        int derivedA = profA.effectiveLaunchCount();
+        int derivedB = profB.effectiveLaunchCount();
+        assertTrue(derivedA >= 12 && derivedA < 52, "derived launchCount stays in realistic range [12, 52)");
+        assertTrue(derivedB >= 12 && derivedB < 52, "derived launchCount B stays in realistic range [12, 52)");
+        assertTrue(derivedA != derivedB, "derived launchCount varies across distinct devices");
 
         // 11. TDD RED: Zero-hardcode DefStore seeding (resolveSeedDeviceId, deriveDeviceDynSeed, dynSeed config)
         DeviceProfileConfig emptyDidProf = new DeviceProfileConfig();

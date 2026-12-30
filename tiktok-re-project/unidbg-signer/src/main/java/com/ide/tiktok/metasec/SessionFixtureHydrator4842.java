@@ -33,6 +33,9 @@ public final class SessionFixtureHydrator4842 {
     };
     private static final long SIMON_Z3 = 0x3DC9_4C3A_046D_678BL;
     private static final int[] CORE_TAGS = {16, 18, 19, 24, 26, 27, 32};
+    private static final long F27_MIN_SIGN_SEQ = 29L;
+    private static final long F10_MIN_SIGN_SEQ = 37L;
+    private static final byte[] F10_SEQ37_FLAGS = new byte[] {0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 
     private SessionFixtureHydrator4842() {}
 
@@ -59,6 +62,7 @@ public final class SessionFixtureHydrator4842 {
         Map<Integer, PbField> fields = parseProtobuf(env.pbBytes);
         String devId = profile.deviceId == null ? "" : profile.deviceId;
         String iid = profile.installId == null ? "" : profile.installId;
+        long effSeq = hydrateF15LaunchCount(fields, profile);
 
         if (!fields.containsKey(16) || fields.get(16).bytesVal.length == 0) {
             fields.put(16, PbField.ofBytes(token.getBytes(StandardCharsets.UTF_8)));
@@ -74,7 +78,7 @@ public final class SessionFixtureHydrator4842 {
         fields.put(25, PbField.ofVarint(f25Raw));
         fields.put(26, PbField.ofBytes(buildF26Payload(devId, token)));
         long ts = khronosSec >= 10_000_000_000L ? khronosSec / 1000L : khronosSec;
-        fields.put(27, PbField.ofVarint(ts << 1));
+        applyLifecycleTelemetry(fields, profile, effSeq, ts);
         fields.put(29, PbField.ofVarint(270088L << 1));
         fields.put(30, PbField.ofVarint(3L << 1));
         fields.put(32, PbField.ofBytes(buildF32HexToken(devId, token)));
@@ -87,6 +91,87 @@ public final class SessionFixtureHydrator4842 {
         if (headers.containsKey("x-argus")) {
             headers.put("x-argus", reSealed);
         }
+    }
+
+    private static long hydrateF15LaunchCount(Map<Integer, PbField> fields, DeviceProfileConfig profile) {
+        PbField f15Raw = fields.get(15);
+        if (f15Raw == null || f15Raw.wireType != 2 || f15Raw.bytesVal.length == 0) {
+            return Math.max(1L, profile.signSeq);
+        }
+        Map<Integer, PbField> f15 = parseProtobuf(f15Raw.bytesVal);
+        PbField seqField = f15.get(1);
+        long nativeSeq = (seqField != null && seqField.wireType == 0) ? (seqField.varintVal >>> 1) : 0L;
+        long effSeq = nativeSeq > 0L ? nativeSeq : Math.max(1L, profile.signSeq);
+        f15.put(6, PbField.ofVarint(((long) profile.effectiveLaunchCount()) << 1));
+        fields.put(15, PbField.ofBytes(encodeProtobuf(f15)));
+        return effSeq;
+    }
+
+    private static void applyLifecycleTelemetry(
+            Map<Integer, PbField> fields,
+            DeviceProfileConfig profile,
+            long effSeq,
+            long ts) {
+        if (effSeq >= F10_MIN_SIGN_SEQ) {
+            PbField f10 = fields.get(10);
+            if (f10 == null || f10.wireType != 2 || isAllZero(f10.bytesVal)) {
+                fields.put(10, PbField.ofBytes(F10_SEQ37_FLAGS.clone()));
+            }
+        }
+        if (profile.signSeq <= 0L || effSeq >= F27_MIN_SIGN_SEQ) {
+            fields.put(27, PbField.ofVarint(ts << 1));
+        } else {
+            fields.remove(27);
+        }
+        if (profile.collectMode == 5) {
+            fields.remove(5);
+        }
+    }
+
+    private static boolean isAllZero(byte[] data) {
+        if (data == null || data.length == 0) {
+            return true;
+        }
+        for (byte b : data) {
+            if (b != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static long extractF15LaunchCount(String argusB64) {
+        DecodedEnvelope env = decodeEnvelope(argusB64);
+        if (env == null) {
+            return -1L;
+        }
+        PbField f15Raw = parseProtobuf(env.pbBytes).get(15);
+        if (f15Raw == null || f15Raw.wireType != 2) {
+            return -1L;
+        }
+        PbField f15Launch = parseProtobuf(f15Raw.bytesVal).get(6);
+        return (f15Launch != null && f15Launch.wireType == 0) ? (f15Launch.varintVal >>> 1) : -1L;
+    }
+
+    static String extractF10Hex(String argusB64) {
+        DecodedEnvelope env = decodeEnvelope(argusB64);
+        if (env == null) {
+            return "";
+        }
+        PbField f10 = parseProtobuf(env.pbBytes).get(10);
+        if (f10 == null || f10.wireType != 2) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(f10.bytesVal.length * 2);
+        for (byte b : f10.bytesVal) {
+            sb.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    static boolean hasTag(String argusB64, int tag) {
+        DecodedEnvelope env = decodeEnvelope(argusB64);
+        return env != null && parseProtobuf(env.pbBytes).containsKey(tag);
     }
 
     public static boolean hasHydratedCoreTags(String argusB64) {
