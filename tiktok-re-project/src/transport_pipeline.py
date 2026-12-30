@@ -995,14 +995,14 @@ class VideoPublishHardwareCodecEnricher:
     priority: int = 80
 
     @staticmethod
-    def select_hardware_video_codec(profile: Any) -> str:
+    def select_hardware_video_codec(profile: Any, *, is_hevc: bool = False) -> str:
         hw = str(getattr(profile, "hardware", "") or getattr(profile, "soc_board", "")).lower()
         brand = str(getattr(profile, "device_brand", "")).lower()
         if any(k in hw for k in ("mt", "dimensity", "helio")):
-            return "c2.mtk.avc.encoder"
+            return "c2.mtk.hevc.encoder" if is_hevc else "c2.mtk.avc.encoder"
         if any(k in hw for k in ("exynos", "tensor", "gs101", "gs201", "zuma", "s5e")) or brand == "google":
-            return "c2.exynos.h264.encoder"
-        return "c2.qti.avc.encoder"
+            return "c2.exynos.hevc.encoder" if is_hevc else "c2.exynos.h264.encoder"
+        return "c2.qti.hevc.encoder" if is_hevc else "c2.qti.avc.encoder"
 
     @staticmethod
     def compute_bytebench_device_score(profile: Any) -> str:

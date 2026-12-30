@@ -2077,6 +2077,10 @@ class ExtendedPublishVideoSpec:
     selected_asr_lang: str = "en"
     audio_bitrate: int = 0
     is_hdr: bool = False
+    audio_duration_ms: int = 0
+    video_edit_list_count: int = 1
+    audio_edit_list_count: int = 1
+    bitrate_is_stream: bool = False
 
 
 class TikTokVideoUploadEngine:
@@ -2918,22 +2922,34 @@ class TikTokVideoUploadEngine:
         bitrate_kbps = max(1, int(spec.video_bitrate) // 1000) if int(spec.video_bitrate) > 10000 else max(1, int(spec.video_bitrate))
         dur_6f = f"{dur_ms / 1000.0:.6f}"
         total_bps = max(1, int(spec.video_bitrate))
-        aud_bps = int(spec.audio_bitrate) if int(spec.audio_bitrate) > 0 else min(128000, max(32000, total_bps // 6))
-        vid_bps = max(1, total_bps - aud_bps) if total_bps > aud_bps else total_bps
+        has_probed_audio = int(spec.audio_bitrate) > 0
+        aud_codec_low = str(spec.audio_codec or "").strip().lower()
+        no_audio = aud_codec_low in {"none", "silent"}
+        aud_bps = 0 if no_audio else (
+            int(spec.audio_bitrate) if has_probed_audio else min(128000, max(32000, total_bps // 6))
+        )
+        is_stream_bps = bool(spec.bitrate_is_stream or has_probed_audio or no_audio)
+        vid_bps = total_bps if (is_stream_bps or total_bps <= aud_bps) else max(1, total_bps - aud_bps)
         codec_low = str(spec.video_codec or "").lower()
-        is_h264 = "0" if ("hevc" in codec_low or "265" in codec_low) else "1"
+        is_hevc = any(k in codec_low for k in ("hevc", "265", "hvc1", "hev1"))
+        is_h264 = "0" if is_hevc else "1"
+        is_aac = "0" if (no_audio or (aud_codec_low and "aac" not in aud_codec_low)) else "1"
+        aud_dur_ms = int(spec.audio_duration_ms) if int(spec.audio_duration_ms) > 0 else dur_ms
+        aud_dur_6f = "0.000000" if no_audio else f"{aud_dur_ms / 1000.0:.6f}"
+        vid_elst = str(max(0, int(spec.video_edit_list_count)))
+        aud_elst = "0" if no_audio else str(max(0, int(spec.audio_edit_list_count)))
         risk_info = json.dumps(
             {
                 "is_h264_codec": is_h264,
                 "video_bitrate": str(vid_bps),
                 "audio_bitrate": str(aud_bps),
                 "max_frame_height": str(int(spec.video_height)),
-                "audio_edit_list_count": "1",
-                "audio_duration": dur_6f,
+                "audio_edit_list_count": aud_elst,
+                "audio_duration": aud_dur_6f,
                 "video_duration": dur_6f,
-                "video_edit_list_count": "1",
+                "video_edit_list_count": vid_elst,
                 "max_frame_width": str(int(spec.video_width)),
-                "is_aac_audio": "1",
+                "is_aac_audio": is_aac,
                 "is_hdr": "1" if spec.is_hdr else "0",
             },
             separators=(",", ":"),
@@ -2974,8 +2990,8 @@ class TikTokVideoUploadEngine:
             "shoot_way": spec.shoot_way,
             "creation_id": c_id,
             "music_id": spec.music_id,
-            "original": "1" if spec.is_original_sound else "0",
-            "origin_volume": "50" if spec.is_original_sound else "0",
+            "original": "1" if (spec.is_original_sound and not no_audio) else "0",
+            "origin_volume": "50" if (spec.is_original_sound and not no_audio) else "0",
             "music_volume": "0" if not spec.music_id else "50",
             "music_selected_from": "original" if not spec.music_id else "music_library",
             "music_begin_time": "0",
@@ -3001,14 +3017,14 @@ class TikTokVideoUploadEngine:
             "is_sub_only_video": "0",
             "is_hard_code": "0",
             "content_reuse_permission": "1",
-            "audio_codec": spec.audio_codec,
+            "audio_codec": "" if no_audio else spec.audio_codec,
             "is_hash_tag": str(spec.is_hash_tag),
             "post_mode": spec.post_mode,
             "fast_import": "1",
-            "h264_high_profile": "1",
-            "has_original_audio": "1",
+            "h264_high_profile": "0" if is_hevc else "1",
+            "has_original_audio": "0" if no_audio else "1",
             "has_original_vframe": "2",
-            "encode_hdr_type": "0",
+            "encode_hdr_type": "1" if spec.is_hdr else "0",
             "is_multi_video_upload": "false",
             "is_upload_audio_track": "false",
             "is_composer": "1",

@@ -9066,49 +9066,181 @@ def parse_mp4_box_metadata(video_path_or_bytes: str | Any) -> dict[str, int] | N
             yield btype, pos + hdr, pos + size
             pos += size
 
-    def _parse_video_mdia_fps(mdia_bytes: bytes) -> int:
+    def _parse_track_mdia(mdia_bytes: bytes) -> dict[str, Any]:
         md_timescale = 0
-        is_video = False
+        md_duration = 0
+        handler = b""
         stts_samples = 0
         stts_delta_sum = 0
+        track_bytes = 0
+        codec_name = ""
+        is_hdr = 0
+        has_stsd = False
         for mtype, ms_start, ms_end in _iter_boxes(mdia_bytes, 0, len(mdia_bytes)):
             if mtype == b"mdhd":
                 mbody = mdia_bytes[ms_start:ms_end]
-                if len(mbody) >= 16 and mbody[0] == 0:
-                    md_timescale = struct.unpack(">I", mbody[12:16])[0]
-                elif len(mbody) >= 24 and mbody[0] == 1:
-                    md_timescale = struct.unpack(">I", mbody[20:24])[0]
+                if len(mbody) >= 20 and mbody[0] == 0:
+                    md_timescale, md_duration = struct.unpack(">II", mbody[12:20])
+                elif len(mbody) >= 32 and mbody[0] == 1:
+                    md_timescale, md_duration = struct.unpack(">IQ", mbody[20:32])
             elif mtype == b"hdlr":
                 hbody = mdia_bytes[ms_start:ms_end]
-                if len(hbody) >= 12 and hbody[8:12] == b"vide":
-                    is_video = True
+                if len(hbody) >= 12:
+                    handler = hbody[8:12]
             elif mtype == b"minf":
                 for mint, mi_start, mi_end in _iter_boxes(mdia_bytes, ms_start, ms_end):
                     if mint != b"stbl":
                         continue
                     for stype, st_start, st_end in _iter_boxes(mdia_bytes, mi_start, mi_end):
-                        if stype != b"stts":
-                            continue
                         sbody = mdia_bytes[st_start:st_end]
-                        if len(sbody) < 8:
-                            continue
-                        count = struct.unpack(">I", sbody[4:8])[0]
-                        for idx in range(count):
-                            off = 8 + idx * 8
-                            if off + 8 > len(sbody):
+                        if stype == b"stts" and len(sbody) >= 8:
+                            count = struct.unpack(">I", sbody[4:8])[0]
+                            for idx in range(count):
+                                off = 8 + idx * 8
+                                if off + 8 > len(sbody):
+                                    break
+                                sc, sd = struct.unpack(">II", sbody[off : off + 8])
+                                stts_samples += sc
+                                stts_delta_sum += sc * sd
+                        elif stype == b"stsz" and len(sbody) >= 12:
+                            sample_sz, sample_cnt = struct.unpack(">II", sbody[4:12])
+                            if sample_sz > 0:
+                                track_bytes = sample_sz * sample_cnt
+                            elif 0 < sample_cnt <= 2_000_000 and len(sbody) >= 12 + sample_cnt * 4:
+                                track_bytes = sum(struct.unpack_from(f">{sample_cnt}I", sbody, 12))
+                        elif stype == b"stsd" and len(sbody) >= 16:
+                            has_stsd = True
+                            for se_type, se_start, se_end in _iter_boxes(sbody, 8, len(sbody)):
+                                if se_type in (b"avc1", b"avc3"):
+                                    codec_name = "h264"
+                                elif se_type in (b"hvc1", b"hev1"):
+                                    codec_name = "hevc"
+                                elif se_type == b"vp09":
+                                    codec_name = "vp9"
+                                elif se_type == b"av01":
+                                    codec_name = "av1"
+                                elif se_type in (b"mp4a", b"enca"):
+                                    codec_name = "aac"
+                                elif se_type in (b"Opus", b"opus"):
+                                    codec_name = "opus"
+                                elif se_type in (b".mp3", b"mp3 "):
+                                    codec_name = "mp3"
+                                elif se_type in (b"ac-3", b"ec-3"):
+                                    codec_name = "ac3"
+                                if se_type in (b"mp4a", b"enca") and se_start + 28 < se_end:
+                                    for ctype, cs, ce in _iter_boxes(sbody, se_start + 28, se_end):
+                                        ebody = sbody[cs:ce]
+                                        if ctype == b"esds" and len(ebody) > 8:
+                                            epos = 4
+                                            while epos + 2 < len(ebody):
+                                                dtag = ebody[epos]
+                                                epos += 1
+                                                dlen = 0
+                                                for _ in range(4):
+                                                    if epos >= len(ebody):
+                                                        break
+                                                    b_val = ebody[epos]
+                                                    epos += 1
+                                                    dlen = (dlen << 7) | (b_val & 0x7F)
+                                                    if not (b_val & 0x80):
+                                                        break
+                                                if dtag == 0x03:
+                                                    if epos + 3 <= len(ebody):
+                                                        flags = ebody[epos + 2]
+                                                        epos += 3
+                                                        if flags & 0x80 and epos < len(ebody):
+                                                            epos += 2
+                                                        if flags & 0x40 and epos < len(ebody):
+                                                            epos += 1 + ebody[epos]
+                                                        if flags & 0x20 and epos < len(ebody):
+                                                            epos += 2
+                                                    else:
+                                                        break
+                                                elif dtag == 0x04 and epos < len(ebody):
+                                                    oti = ebody[epos]
+                                                    if oti in (0x69, 0x6B):
+                                                        codec_name = "mp3"
+                                                    elif oti in (0x40, 0x66, 0x67, 0x68):
+                                                        codec_name = "aac"
+                                                    elif oti in (0xA5, 0xA6):
+                                                        codec_name = "ac3"
+                                                    elif oti == 0xAD:
+                                                        codec_name = "opus"
+                                                    break
+                                                else:
+                                                    epos += dlen
+                                if se_start + 78 < se_end and se_type in (b"avc1", b"avc3", b"hvc1", b"hev1", b"vp09", b"av01", b"dvh1", b"dvhe"):
+                                    if se_type in (b"dvh1", b"dvhe"):
+                                        codec_name = "hevc"
+                                        is_hdr = 1
+                                    colr_seen_sdr = False
+                                    colr_seen_hdr = False
+                                    hvcc_vui_hdr = False
+                                    for ctype, cs, ce in _iter_boxes(sbody, se_start + 78, se_end):
+                                        cbody = sbody[cs:ce]
+                                        if ctype in (b"dvcC", b"dvvC", b"dvwC"):
+                                            colr_seen_hdr = True
+                                        elif ctype == b"colr" and len(cbody) >= 10 and cbody[:4] in (b"nclx", b"nclc"):
+                                            _prim, trc, _mtx = struct.unpack(">HHH", cbody[4:10])
+                                            if trc in (16, 18):
+                                                colr_seen_hdr = True
+                                            else:
+                                                colr_seen_sdr = True
+                                        elif ctype == b"hvcC" and len(cbody) >= 23 and cbody[0] == 1:
+                                            prof_idc = cbody[1] & 0x1F
+                                            luma_minus8 = cbody[17] & 0x07
+                                            if prof_idc == 2 and luma_minus8 >= 2:
+                                                rbsp = cbody[22:].replace(b"\x00\x00\x03", b"\x00\x00")
+                                                bit_val = int.from_bytes(rbsp, "big")
+                                                bit_len = len(rbsp) * 8
+                                                hdr_triplets = {
+                                                    (1 << 24) | (9 << 16) | (16 << 8) | 9,
+                                                    (1 << 24) | (9 << 16) | (18 << 8) | 9,
+                                                    (1 << 24) | (9 << 16) | (16 << 8) | 10,
+                                                    (1 << 24) | (9 << 16) | (18 << 8) | 10,
+                                                    (1 << 24) | (9 << 16) | (16 << 8) | 0,
+                                                    (1 << 24) | (9 << 16) | (18 << 8) | 0,
+                                                }
+                                                mask25 = (1 << 25) - 1
+                                                for shift in range(max(0, bit_len - 25 + 1)):
+                                                    if ((bit_val >> shift) & mask25) in hdr_triplets:
+                                                        hvcc_vui_hdr = True
+                                                        break
+                                    if colr_seen_hdr or (hvcc_vui_hdr and not colr_seen_sdr):
+                                        is_hdr = 1
                                 break
-                            sc, sd = struct.unpack(">II", sbody[off : off + 8])
-                            stts_samples += sc
-                            stts_delta_sum += sc * sd
-        if is_video and md_timescale > 0 and stts_samples > 0 and stts_delta_sum > 0:
-            return max(1, int(round((stts_samples * md_timescale) / stts_delta_sum)))
-        return 0
+        fps = 0
+        if handler == b"vide" and md_timescale > 0 and stts_samples > 0 and stts_delta_sum > 0:
+            fps = max(1, int(round((stts_samples * md_timescale) / stts_delta_sum)))
+        dur_ms = 0
+        if md_timescale > 0 and 0 < md_duration < (1 << 62):
+            dur_ms = int(round((md_duration * 1000.0) / md_timescale))
+        return {
+            "handler": handler,
+            "fps": fps,
+            "duration_ms": dur_ms,
+            "track_bytes": track_bytes,
+            "codec_name": codec_name,
+            "is_hdr": is_hdr,
+            "has_stsd": has_stsd,
+        }
 
-    def _parse_moov(moov: bytes, total_file_size: int = 0) -> dict[str, int] | None:
+    def _parse_moov(moov: bytes, total_file_size: int = 0) -> dict[str, Any] | None:
         duration_ms = 0
         width = 0
         height = 0
         fps = 0
+        v_bytes = 0
+        a_bytes = 0
+        v_dur_ms = 0
+        a_dur_ms = 0
+        v_codec = ""
+        a_codec = ""
+        is_hdr = 0
+        v_elst: int | None = None
+        a_elst: int | None = None
+        saw_video_stsd = False
+        saw_audio_track = False
         for btype, body_start, body_end in _iter_boxes(moov, 0, len(moov)):
             if btype == b"mvhd":
                 body = moov[body_start:body_end]
@@ -9124,11 +9256,18 @@ def parse_mp4_box_metadata(video_path_or_bytes: str | Any) -> dict[str, int] | N
                 if timescale > 0 and duration > 0 and duration < (1 << 62):
                     duration_ms = max(duration_ms, int(round((duration * 1000.0) / timescale)))
             elif btype == b"trak":
+                trak_elst: int | None = None
+                trak_mdia: dict[str, Any] = {}
                 for ttype, t_start, t_end in _iter_boxes(moov, body_start, body_end):
+                    if ttype == b"edts":
+                        for etype, es, ee in _iter_boxes(moov, t_start, t_end):
+                            if etype == b"elst" and ee - es >= 8:
+                                trak_elst = int(struct.unpack(">I", moov[es + 4 : es + 8])[0])
+                        continue
                     if ttype == b"mdia":
-                        cand_fps = _parse_video_mdia_fps(moov[t_start:t_end])
-                        if cand_fps > 0:
-                            fps = cand_fps
+                        trak_mdia = _parse_track_mdia(moov[t_start:t_end])
+                        if trak_mdia["fps"] > 0:
+                            fps = trak_mdia["fps"]
                         continue
                     if ttype != b"tkhd":
                         continue
@@ -9150,13 +9289,49 @@ def parse_mp4_box_metadata(video_path_or_bytes: str | Any) -> dict[str, int] | N
                         w_px, h_px = h_px, w_px
                     if w_px * h_px > width * height:
                         width, height = w_px, h_px
-        if width > 0 and height > 0 and duration_ms > 0:
-            eff_dur_ms = max(1000, duration_ms)
-            out = {"width": width, "height": height, "duration_ms": eff_dur_ms}
-            if total_file_size > 0:
+                hdlr = trak_mdia.get("handler", b"")
+                if hdlr == b"vide":
+                    saw_video_stsd = saw_video_stsd or bool(trak_mdia.get("has_stsd"))
+                    v_bytes = max(v_bytes, int(trak_mdia.get("track_bytes") or 0))
+                    v_dur_ms = max(v_dur_ms, int(trak_mdia.get("duration_ms") or 0))
+                    v_codec = v_codec or str(trak_mdia.get("codec_name") or "")
+                    is_hdr = max(is_hdr, int(trak_mdia.get("is_hdr") or 0))
+                    if trak_elst is not None:
+                        v_elst = trak_elst
+                elif hdlr == b"soun":
+                    saw_audio_track = True
+                    a_bytes = max(a_bytes, int(trak_mdia.get("track_bytes") or 0))
+                    a_dur_ms = max(a_dur_ms, int(trak_mdia.get("duration_ms") or 0))
+                    a_codec = a_codec or str(trak_mdia.get("codec_name") or "")
+                    if trak_elst is not None:
+                        a_elst = trak_elst
+        if width > 0 and height > 0 and (duration_ms > 0 or v_dur_ms > 0):
+            eff_dur_ms = max(1000, v_dur_ms if v_dur_ms > 0 else duration_ms)
+            out: dict[str, Any] = {"width": width, "height": height, "duration_ms": eff_dur_ms}
+            if v_bytes > 0:
+                out["bitrate"] = max(1, int(round((v_bytes * 8.0) / (eff_dur_ms / 1000.0))))
+                out["bitrate_is_stream"] = 1
+            elif total_file_size > 0:
                 out["bitrate"] = max(1, int((total_file_size * 8) / (eff_dur_ms / 1000.0)))
+            if a_bytes > 0:
+                eff_a_ms = a_dur_ms if a_dur_ms > 0 else eff_dur_ms
+                out["audio_bitrate"] = max(1, int(round((a_bytes * 8.0) / (eff_a_ms / 1000.0))))
+            if a_dur_ms > 0:
+                out["audio_duration_ms"] = a_dur_ms
             if fps > 0:
                 out["fps"] = fps
+            if v_codec:
+                out["video_codec"] = v_codec
+            if saw_audio_track and a_codec:
+                out["audio_codec"] = a_codec
+            elif saw_video_stsd and not saw_audio_track:
+                out["audio_codec"] = "none"
+            if is_hdr:
+                out["is_hdr"] = 1
+            if v_elst is not None:
+                out["video_edit_list_count"] = v_elst
+            if a_elst is not None:
+                out["audio_edit_list_count"] = a_elst
             return out
         return None
 
@@ -9216,35 +9391,51 @@ def _normalize_local_media_path(video_path: str | Any, *, resolve_fs: bool = Tru
     return raw
 
 
-def probe_video_metadata(video_path_or_bytes: str | Any) -> dict[str, int]:
-    """Return video `width`, `height`, and `duration_ms`, preferring pure-Python MP4 box parsing
-    and falling back to `ffprobe` or portrait 720x1280 / 7000ms defaults (`v3_hybrid_uploader.py:172-218`)."""
+def resolve_ffprobe_binary() -> str | None:
+    """Locate `ffprobe` from `FFPROBE_PATH`/`FFPROBE_BIN`, sibling of `resolve_ffmpeg_binary()`, or `PATH`."""
+    import os
     from pathlib import Path
     import shutil
+
+    for var_name in ("FFPROBE_PATH", "FFPROBE_BIN"):
+        env_path = os.environ.get(var_name, "").strip()
+        if env_path and Path(env_path).is_file():
+            return str(Path(env_path))
+    ffmpeg_p = resolve_ffmpeg_binary()
+    if ffmpeg_p is not None:
+        parent = Path(ffmpeg_p).parent
+        for cand_name in ("ffprobe.exe", "ffprobe"):
+            cand = parent / cand_name
+            if cand.is_file():
+                return str(cand)
+    return shutil.which("ffprobe")
+
+
+def probe_video_metadata(video_path_or_bytes: str | Any) -> dict[str, Any]:
+    """Return video dimensions, durations, stream bitrates, codecs, and HDR flag, combining pure-Python
+    ISO-BMFF box parsing (`moov/trak/mdia/stbl`) with optional `ffprobe` enrichment."""
+    from pathlib import Path
     import subprocess
 
-    default_meta = {"width": 720, "height": 1280, "duration_ms": 7000}
+    default_meta: dict[str, Any] = {"width": 720, "height": 1280, "duration_ms": 7000}
     mp4_meta = parse_mp4_box_metadata(video_path_or_bytes)
-    if mp4_meta:
-        return mp4_meta
+    base_meta: dict[str, Any] = dict(mp4_meta) if mp4_meta else dict(default_meta)
     if isinstance(video_path_or_bytes, (bytes, bytearray, memoryview)):
-        return default_meta
+        return base_meta
     p_str = _normalize_local_media_path(video_path_or_bytes)
     if not Path(p_str).is_file():
-        return default_meta
-    ffprobe_bin = shutil.which("ffprobe")
+        return base_meta
+    ffprobe_bin = resolve_ffprobe_binary()
     if not ffprobe_bin:
-        return default_meta
+        return base_meta
     try:
         proc = subprocess.run(
             [
                 ffprobe_bin,
                 "-v",
                 "error",
-                "-select_streams",
-                "v:0",
                 "-show_entries",
-                "stream=width,height,duration:format=duration",
+                "stream=codec_type,codec_name,width,height,bit_rate,duration,avg_frame_rate,color_transfer,color_primaries:format=duration,bit_rate",
                 "-of",
                 "json",
                 "-i",
@@ -9258,19 +9449,63 @@ def probe_video_metadata(video_path_or_bytes: str | Any) -> dict[str, int]:
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout:
-            return default_meta
+            return base_meta
         info = json.loads(proc.stdout)
         streams = info.get("streams") or []
-        stream0 = streams[0] if streams and isinstance(streams[0], dict) else {}
+        v_stream = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"), {})
+        if not v_stream:
+            return base_meta
+        a_stream = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"), {})
         fmt = info.get("format") if isinstance(info.get("format"), dict) else {}
-        width = int(stream0.get("width") or 0) or default_meta["width"]
-        height = int(stream0.get("height") or 0) or default_meta["height"]
-        raw_dur = stream0.get("duration") or fmt.get("duration") or 0
-        dur_sec = float(raw_dur) if raw_dur else 7.0
-        duration_ms = max(1000, int(round(dur_sec * 1000.0))) if dur_sec > 0 else default_meta["duration_ms"]
-        return {"width": width, "height": height, "duration_ms": duration_ms}
+        out: dict[str, Any] = dict(base_meta)
+        if not mp4_meta:
+            out["width"] = int(v_stream.get("width") or 0) or default_meta["width"]
+            out["height"] = int(v_stream.get("height") or 0) or default_meta["height"]
+            raw_dur = v_stream.get("duration") or fmt.get("duration") or 0
+            dur_sec = float(raw_dur) if raw_dur else 7.0
+            out["duration_ms"] = max(1000, int(round(dur_sec * 1000.0))) if dur_sec > 0 else default_meta["duration_ms"]
+        if not out.get("fps"):
+            afr = str(v_stream.get("avg_frame_rate") or "").strip()
+            if "/" in afr:
+                num_s, _, den_s = afr.partition("/")
+                if num_s.isdigit() and den_s.isdigit() and int(den_s) > 0:
+                    fps_val = int(round(int(num_s) / int(den_s)))
+                    if fps_val > 0:
+                        out["fps"] = fps_val
+        a_bps = int(a_stream.get("bit_rate") or 0) or int(out.get("audio_bitrate") or 0)
+        raw_v_bps = int(v_stream.get("bit_rate") or 0)
+        fmt_bps = int(fmt.get("bit_rate") or 0)
+        if raw_v_bps > 0:
+            out["bitrate"] = raw_v_bps
+            out["bitrate_is_stream"] = 1
+        elif not out.get("bitrate_is_stream") and fmt_bps > 0:
+            out["bitrate"] = max(1, fmt_bps - a_bps) if (a_bps > 0 and fmt_bps > a_bps) else fmt_bps
+            out["bitrate_is_stream"] = 1 if a_bps > 0 else 0
+        if a_bps > 0:
+            out["audio_bitrate"] = a_bps
+        raw_a_dur = a_stream.get("duration")
+        if raw_a_dur:
+            a_dur_sec = float(raw_a_dur)
+            if a_dur_sec > 0:
+                out["audio_duration_ms"] = max(1, int(round(a_dur_sec * 1000.0)))
+        v_codec = str(v_stream.get("codec_name") or "").strip().lower()
+        if v_codec:
+            out["video_codec"] = v_codec
+        if a_stream:
+            a_codec = str(a_stream.get("codec_name") or "").strip().lower()
+            if a_codec:
+                out["audio_codec"] = a_codec
+        else:
+            out["audio_codec"] = "none"
+        ct = str(v_stream.get("color_transfer") or "").lower()
+        cp = str(v_stream.get("color_primaries") or "").lower()
+        if ct in {"smpte2084", "arib-std-b67"} or "bt2020" in cp:
+            out["is_hdr"] = 1
+        elif "is_hdr" not in out:
+            out["is_hdr"] = 0
+        return out
     except Exception:
-        return default_meta
+        return base_meta
 
 
 @dataclass(slots=True)
@@ -9800,7 +10035,21 @@ class TikTokVideoUploadOrchestrator:
         full_text = TikTokVideoUploadEngine._sanitize_unicode_text(task.full_caption)
         spans = self.sdk.advanced_video_manager.parse_caption_text_extra(full_text)
         has_hashtag = 1 if any(s.get("type") == 1 for s in spans) else 0
-        hw_codec = VideoPublishHardwareCodecEnricher.select_hardware_video_codec(self.sdk.profile)
+        raw_v_codec = str(meta.get("video_codec") or "").strip().lower()
+        is_hevc_stream = any(k in raw_v_codec for k in ("hevc", "265", "hvc1", "hev1"))
+        hw_codec = VideoPublishHardwareCodecEnricher.select_hardware_video_codec(
+            self.sdk.profile,
+            is_hevc=is_hevc_stream,
+        )
+        raw_a_codec = str(meta.get("audio_codec") or "").strip().lower()
+        if raw_a_codec in {"none", "silent"}:
+            hw_audio_codec = "none"
+        elif not raw_a_codec or "aac" in raw_a_codec or "mp4a" in raw_a_codec:
+            hw_audio_codec = "c2.android.aac.encoder"
+        elif raw_a_codec.startswith("c2.") or raw_a_codec.startswith("omx."):
+            hw_audio_codec = raw_a_codec
+        else:
+            hw_audio_codec = f"c2.android.{raw_a_codec}.encoder"
         safe_cover_uri = str(video_cover_uri or "").strip()
         if safe_cover_uri and re.search(r"-(?:v|ve|vod)-", safe_cover_uri.split("/")[0]):
             safe_cover_uri = ""
@@ -9831,6 +10080,13 @@ class TikTokVideoUploadOrchestrator:
             video_fps=probed_fps if probed_fps > 0 else 30,
             video_duration_ms=int(meta.get("duration_ms") or 7000),
             video_codec=hw_codec,
+            audio_codec=hw_audio_codec,
+            audio_bitrate=int(meta.get("audio_bitrate") or 0),
+            is_hdr=bool(meta.get("is_hdr", False)),
+            audio_duration_ms=int(meta.get("audio_duration_ms") or 0),
+            video_edit_list_count=int(meta["video_edit_list_count"]) if "video_edit_list_count" in meta else 1,
+            audio_edit_list_count=int(meta["audio_edit_list_count"]) if "audio_edit_list_count" in meta else 1,
+            bitrate_is_stream=bool(meta.get("bitrate_is_stream", False)),
             is_hash_tag=has_hashtag,
             post_mode="1" if task.schedule_time > 0 else "0",
             upload_dur_sec=upload_dur_sec,
