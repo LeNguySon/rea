@@ -2460,7 +2460,7 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
     Android Cronet `libsscronet.so` (`JA4=t13d1516h2_8daaf6152771_e5627efa2ab1`, HTTP/2 `masp`,
     and optional HTTP/3 `v3`), with automatic fallback to `PrimpBoringSSLTransport`."""
 
-    AKAMAI_HTTP2_SETTINGS: Final[str] = "1:65536;2:0;3:1000;4:6291456;6:262144"
+    AKAMAI_HTTP2_SETTINGS: Final[str] = "1:65536;2:0;4:6291456;6:262144"
     AKAMAI_HTTP2_WINDOW_UPDATE: Final[int] = 15_663_105
     AKAMAI_PSEUDO_HEADERS_ORDER: Final[str] = "masp"
     supports_worker_clone: bool = True
@@ -2503,11 +2503,25 @@ class CurlCffiCronetTransport(TikTokTransportAdapter):
             from curl_cffi import requests as cffi_requests  # type: ignore[import-not-found]
 
             proxies = {"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else None
-            sess = cffi_requests.Session(
-                impersonate=self.impersonate,
-                proxies=proxies,
-                default_headers=False,
+            is_h3 = str(self.http_version or "").lower() == "v3"
+            akamai_fp = (
+                None
+                if is_h3
+                else f"{self.AKAMAI_HTTP2_SETTINGS}|{self.AKAMAI_HTTP2_WINDOW_UPDATE}|0|m,a,s,p"
             )
+            try:
+                sess = cffi_requests.Session(
+                    impersonate=self.impersonate,
+                    akamai=akamai_fp,
+                    proxies=proxies,
+                    default_headers=False,
+                )
+            except TypeError:
+                sess = cffi_requests.Session(
+                    impersonate=self.impersonate,
+                    proxies=proxies,
+                    default_headers=False,
+                )
             sess.headers = {}
             sess.impersonate = self.impersonate
             sess.impersonate_os = "android"
@@ -3127,7 +3141,7 @@ class TikTokSDKDoctor:
 
 # Canonical Akamai HTTP/2 Passive Fingerprint for Chromium Cronet / Android BoringSSL (`libsscronet.so`)
 # Verified against `Pagpeter/TrackMe` (`tls.peet.ws`), `lwthiker/curl-impersonate`, and `Danny-Dasilva/CycleTLS`
-CRONET_AKAMAI_H2_FINGERPRINT: Final[str] = "1:65536;2:0;3:1000;4:6291456;6:262144|15663105|0|m,a,s,p"
+CRONET_AKAMAI_H2_FINGERPRINT: Final[str] = "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"
 
 
 def compute_ja4h_fingerprint(method: str, headers: dict[str, str], *, http_version: str = "20") -> str:
@@ -3196,7 +3210,7 @@ def compute_akamai_h2_fingerprint(
     *,
     header_table_size: int = 65536,
     enable_push: int = 0,
-    max_concurrent_streams: int = 1000,
+    max_concurrent_streams: int | None = None,
     initial_window_size: int = 6291456,
     max_header_list_size: int = 262144,
     window_update: int = 15663105,
@@ -3204,11 +3218,11 @@ def compute_akamai_h2_fingerprint(
     pseudo_headers: str = "m,a,s,p",
 ) -> str:
     """Synthesize the canonical Akamai HTTP/2 passive fingerprint (`Pagpeter/TrackMe` / `tls.peet.ws` / `curl-impersonate`)."""
-    settings = (
-        f"1:{header_table_size};2:{enable_push};3:{max_concurrent_streams};"
-        f"4:{initial_window_size};6:{max_header_list_size}"
-    )
-    return f"{settings}|{window_update}|{priority_spec}|{pseudo_headers}"
+    parts = [f"1:{header_table_size}", f"2:{enable_push}"]
+    if max_concurrent_streams is not None:
+        parts.append(f"3:{max_concurrent_streams}")
+    parts.extend([f"4:{initial_window_size}", f"6:{max_header_list_size}"])
+    return f"{';'.join(parts)}|{window_update}|{priority_spec}|{pseudo_headers}"
 
 
 @dataclass(frozen=True, slots=True)

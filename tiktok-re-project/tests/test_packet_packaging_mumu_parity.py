@@ -201,12 +201,17 @@ class TestPacketPackagingMuMuParity(unittest.TestCase):
             compute_akamai_h2_fingerprint,
         )
 
-        expected_h2 = "1:65536;2:0;3:1000;4:6291456;6:262144|15663105|0|m,a,s,p"
+        expected_h2 = "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p"
         self.assertEqual(CRONET_AKAMAI_H2_FINGERPRINT, expected_h2)
         self.assertEqual(compute_akamai_h2_fingerprint(), expected_h2)
         cffi = CurlCffiCronetTransport()
         self.assertEqual(cffi.impersonate, "chrome107")
         self.assertEqual(cffi.wire_fingerprint_spec()["akamai_h2"], expected_h2)
+        if cffi.has_native_curl_cffi:
+            self.assertEqual(getattr(cffi._cffi_session, "akamai", None), expected_h2)
+        cffi_h3 = CurlCffiCronetTransport(http_version="v3")
+        if cffi_h3.has_native_curl_cffi:
+            self.assertIsNone(getattr(cffi_h3._cffi_session, "akamai", None))
 
     def test_delete_video_uses_get_with_delete_type_1_matching_mumu(self) -> None:
         sdk = TikTokSDK(fallback_python=True)
