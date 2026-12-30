@@ -2756,6 +2756,613 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
             self.assertNotIn("device_redirect_info=", alt_sent["url"])
         self.assertEqual(sdk2._device_redirect_info, "keep_on_total_failure")
 
+    def test_parse_auth_resp_never_returns_bare_error_when_description_empty(self) -> None:
+        sdk = self._sdk()
+        resp_code = ApiResponse(
+            status_code=200,
+            url="https://api16-normal-useastred.tiktokv.eu/passport/app/email/code_login/",
+            headers={},
+            body=b'{"message":"error","data":{"error_code":1203,"description":""}}',
+            json_data={"message": "error", "data": {"error_code": 1203, "description": ""}},
+        )
+        parsed = sdk.passport_suite._parse_auth_resp(resp_code, "email_code_login")
+        self.assertFalse(parsed.success)
+        self.assertEqual(parsed.error_code, 1203)
+        self.assertNotEqual(parsed.error_message.strip().lower(), "error")
+        self.assertIn("1203", parsed.error_message)
+        self.assertIn("email_code_login", parsed.error_message)
+
+        resp_prompt = ApiResponse(
+            status_code=200,
+            url="https://api16-normal-useastred.tiktokv.eu/passport/app/email/code_login/",
+            headers={},
+            body=b'{"message":"error","data":{"error_code":1203,"description":"","prompt":"Code expired"}}',
+            json_data={"message": "error", "data": {"error_code": 1203, "description": "", "prompt": "Code expired"}},
+        )
+        parsed_prompt = sdk.passport_suite._parse_auth_resp(resp_prompt, "email_code_login")
+        self.assertEqual(parsed_prompt.error_message, "Code expired")
+
+        resp_bare = ApiResponse(
+            status_code=200,
+            url="https://api16-normal-useastred.tiktokv.eu/passport/app/email/code_login/",
+            headers={},
+            body=b'{"message":"error","data":{}}',
+            json_data={"message": "error", "data": {}},
+        )
+        parsed_bare = sdk.passport_suite._parse_auth_resp(resp_bare, "email_code_login")
+        self.assertFalse(parsed_bare.success)
+        self.assertNotEqual(parsed_bare.error_message.strip().lower(), "error")
+        self.assertIn("email_code_login", parsed_bare.error_message)
+
+    def test_hotmail_2sv_and_reset_failures_do_not_fall_through_to_email_code_login(self) -> None:
+        from unittest.mock import MagicMock
+        from src.feature_suites import (
+            HotmailOtpFetchResult,
+            PassportOperationResult,
+            TikTokCredentialLoginOrchestrator,
+            parse_dual_login_credential,
+        )
+
+        sdk = self._sdk()
+        called_code_login = []
+        sdk.passport_suite.login_with_email_code = MagicMock(side_effect=lambda *a, **kw: called_code_login.append((a, kw)))
+        sdk.passport_suite.login_with_password = MagicMock(
+            side_effect=[
+                PassportOperationResult(
+                    success=False,
+                    step="password_login_failed",
+                    error_code=2046,
+                    verify_ticket_2fa="vt_init",
+                    error_message="2sv required",
+                    raw_response={"data": {"error_code": 2046, "verify_ticket": "vt_init", "not_login_ticket": "nlt_1"}},
+                ),
+                PassportOperationResult(
+                    success=False,
+                    step="password_login_failed",
+                    error_code=1009,
+                    error_message="password_login failed (error_code=1009, http=200)",
+                    raw_response={"message": "error", "data": {"error_code": 1009, "description": ""}},
+                ),
+            ]
+        )
+        sdk.passport_suite.send_otp_code = MagicMock(
+            return_value=PassportOperationResult(success=True, step="send_otp_code")
+        )
+        sdk.passport_suite.check_email_code = MagicMock(
+            return_value=PassportOperationResult(
+                success=True,
+                step="check_code",
+                ticket="vt_verified",
+                verify_ticket_2fa="vt_verified",
+            )
+        )
+        fake_fetcher = MagicMock()
+        fake_fetcher.snapshot_seen_message_ids.return_value = set()
+        fake_fetcher.poll_tiktok_otp.return_value = HotmailOtpFetchResult(
+            success=True,
+            email="demo@hotmail.com",
+            otp_code="654321",
+            message_id="msg_1",
+            provider="GRAPH",
+        )
+        orch = TikTokCredentialLoginOrchestrator(sdk, hotmail_fetcher=fake_fetcher)
+        cred = parse_dual_login_credential("demo_user|Pass1234!|demo@hotmail.com:MailPass1!")
+        res = orch._execute_hotmail_otp_flow(cred, elevate_network=False, issue_api_key=False)
+        self.assertFalse(res.success)
+        self.assertEqual(res.step_completed, "email_2fa_login_failed")
+        self.assertEqual(res.error_code, 1009)
+        self.assertIn("1009", res.error_message)
+        self.assertEqual(called_code_login, [], "2SV continuation failure must never reuse consumed OTP in email code_login")
+
+        sdk2 = self._sdk()
+        called_code_login2 = []
+        sdk2.passport_suite.login_with_email_code = MagicMock(side_effect=lambda *a, **kw: called_code_login2.append((a, kw)))
+        sdk2.passport_suite.login_with_password = MagicMock(
+            return_value=PassportOperationResult(
+                success=False,
+                step="password_login_failed",
+                error_code=1009,
+                error_message="Wrong password",
+                raw_response={"data": {"error_code": 1009}},
+            )
+        )
+        sdk2.passport_suite.send_otp_code = MagicMock(
+            return_value=PassportOperationResult(success=True, step="send_otp_code")
+        )
+        sdk2.passport_suite.check_email_code = MagicMock(
+            return_value=PassportOperationResult(success=True, step="check_code", ticket="rst_tkt_1")
+        )
+        sdk2.passport_suite.reset_password_by_email_ticket = MagicMock(
+            return_value=PassportOperationResult(
+                success=False,
+                step="reset_password_failed",
+                error_code=2015,
+                error_message="reset_password failed (error_code=2015, http=200)",
+            )
+        )
+        orch2 = TikTokCredentialLoginOrchestrator(sdk2, hotmail_fetcher=fake_fetcher)
+        res2 = orch2._execute_hotmail_otp_flow(
+            cred,
+            reset_password_on_otp=True,
+            elevate_network=False,
+            issue_api_key=False,
+        )
+        self.assertFalse(res2.success)
+        self.assertEqual(res2.step_completed, "password_reset_failed")
+        self.assertEqual(res2.error_code, 2015)
+        self.assertEqual(called_code_login2, [], "Failed password reset must never reuse consumed OTP in email code_login")
+
+    def test_email_code_login_2135_handles_idv_header_and_ticket_continuation(self) -> None:
+        from unittest.mock import MagicMock
+        from src.feature_suites import HotmailOtpFetchResult, TikTokCredentialLoginOrchestrator
+
+        fake_fetcher = MagicMock()
+        fake_fetcher.snapshot_seen_message_ids.return_value = set()
+        fake_fetcher.poll_tiktok_otp.return_value = HotmailOtpFetchResult(
+            success=True,
+            email="demo@hotmail.com",
+            otp_code="812345",
+            message_id="msg_2135",
+            provider="GRAPH",
+        )
+
+        # Case 1: code_login returns 2135 + x-tt-verify-idv-decision-conf header -> fail-closed idv_verification_required
+        sdk1 = self._sdk()
+        sdk1._ttp_redirect_host = "https://api16-normal-no1a.tiktokv.eu"
+        tx1 = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 7, "description": "Too many attempts"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/email/send_code/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/app/email/code_login/",
+                    headers={
+                        "x-tt-verify-idv-decision-conf": json.dumps(
+                            {
+                                "code": "idv_email_risk",
+                                "need_replay": True,
+                                "passport_ticket": "pt_secret_hdr_1",
+                                "url": "https://verify.tiktok.com/idv?token=sec_tok_1",
+                                "version": "1",
+                            }
+                        )
+                    },
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {
+                            "error_code": 2135,
+                            "description": "",
+                            "desc_url": "https://verify.tiktok.com/desc",
+                            "passport_ticket": "pt_secret_body_1",
+                            "verify_ticket": "vt_secret_body_1",
+                        },
+                    },
+                ),
+            ]
+        )
+        sdk1.client.transport = tx1
+        orch1 = TikTokCredentialLoginOrchestrator(sdk1, hotmail_fetcher=fake_fetcher)
+        res1 = orch1.login_with_credential(
+            "demo_1|StrongPass1|demo@hotmail.com|mpw|M.ref|cid-123",
+            elevate_network=False,
+            issue_api_key=False,
+        )
+        self.assertFalse(res1.success)
+        self.assertEqual(res1.step_completed, "idv_verification_required")
+        self.assertEqual(res1.error_code, 2135)
+        self.assertEqual(len(tx1.requests), 3)
+        step4_1 = res1.flow_steps["4_email_code_login"]
+        self.assertTrue(step4_1["idv_header_present"])
+        self.assertEqual(step4_1["idv_code"], "idv_email_risk")
+        self.assertTrue(step4_1["idv_need_replay"])
+        self.assertTrue(step4_1["pt_present"])
+        self.assertTrue(step4_1["vt_present"])
+        self.assertTrue(step4_1["desc_url_present"])
+        serialized_1 = json.dumps(res1.flow_steps)
+        self.assertNotIn("pt_secret_hdr_1", serialized_1)
+        self.assertNotIn("pt_secret_body_1", serialized_1)
+        self.assertNotIn("vt_secret_body_1", serialized_1)
+        self.assertNotIn("sec_tok_1", serialized_1)
+
+        # Case 2: code_login returns 2135 + passport_ticket + verify_ticket (no IDV header) ->
+        # available_ways(passport_ticket) -> pwd_verify(verify_ticket) -> login_by_verify_ticket -> LIVE
+        sdk2 = self._sdk()
+        sdk2._ttp_redirect_host = "https://api16-normal-no1a.tiktokv.eu"
+        tx2 = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 7, "description": "Too many attempts"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/email/send_code/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/app/email/code_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {
+                            "error_code": 2135,
+                            "description": "",
+                            "passport_ticket": "pt_2135_ok",
+                            "verify_ticket": "vt_2135_ok",
+                        },
+                    },
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/auth/available_ways/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "success",
+                        "data": {"has_pwd": True, "has_email": True, "has_mobile": False, "email": "d***@hotmail.com"},
+                    },
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/account/verify/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"verify_ticket": "vt_upgraded_2135"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/user/login_by_verify_ticket/",
+                    headers={"x-tt-token": "xtt_2135", "d-ticket": "dt_2135"},
+                    body=b"{}",
+                    json_data={
+                        "message": "success",
+                        "data": {
+                            "user_id_str": "777888",
+                            "sec_user_id": "MS4wLjAB_2135",
+                            "username": "demo_2",
+                            "session_key": "sess_2135",
+                            "app_id": 1233,
+                        },
+                    },
+                ),
+            ]
+        )
+        sdk2.client.transport = tx2
+        orch2 = TikTokCredentialLoginOrchestrator(sdk2, hotmail_fetcher=fake_fetcher)
+        res2 = orch2.login_with_credential(
+            "demo_2|StrongPass1|demo@hotmail.com|mpw|M.ref|cid-123",
+            elevate_network=True,
+            issue_api_key=False,
+        )
+        self.assertTrue(res2.success, res2.error_message)
+        self.assertEqual(res2.step_completed, "hotmail_email_code_2135_completed")
+        self.assertEqual(res2.session_origin, "mobile_native")
+        ways_qs = parse_qs(urlparse(tx2.requests[3]["url"]).query)
+        self.assertEqual(ways_qs.get("passport_ticket"), ["pt_2135_ok"])
+        pwd_form = parse_qs(tx2.requests[4]["body"].decode("utf-8"))
+        self.assertEqual(pwd_form["verify_ticket"][0], "vt_2135_ok")
+        self.assertEqual(xor5_hex_decode(pwd_form["password"][0]), "StrongPass1")
+        vt_login_form = parse_qs(tx2.requests[5]["body"].decode("utf-8"))
+        self.assertEqual(vt_login_form["verify_ticket"][0], "vt_upgraded_2135")
+        serialized_2 = json.dumps(res2.flow_steps)
+        self.assertNotIn("pt_2135_ok", serialized_2)
+        self.assertNotIn("vt_2135_ok", serialized_2)
+        self.assertNotIn("vt_upgraded_2135", serialized_2)
+        self.assertNotIn("d***@hotmail.com", serialized_2)
+
+        # Case 3: code_login returns 2135 + passport_ticket only -> available_ways(has_pwd=False) -> login_by_passport_ticket -> LIVE
+        sdk3 = self._sdk()
+        sdk3._ttp_redirect_host = "https://api16-normal-no1a.tiktokv.eu"
+        tx3 = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 7, "description": "Too many attempts"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/email/send_code/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/app/email/code_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {"error_code": 2135, "description": "", "passport_ticket": "pt_direct_2135", "verify_ticket": ""},
+                    },
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/auth/available_ways/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"has_pwd": False, "has_email": True}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/user/login_by_passport_ticket/",
+                    headers={"x-tt-token": "xtt_pt_2135", "d-ticket": "dt_pt_2135"},
+                    body=b"{}",
+                    json_data={
+                        "message": "success",
+                        "data": {
+                            "user_id_str": "888999",
+                            "sec_user_id": "MS4wLjAB_pt2135",
+                            "username": "demo_3",
+                            "session_key": "sess_pt2135",
+                            "app_id": 1233,
+                        },
+                    },
+                ),
+            ]
+        )
+        sdk3.client.transport = tx3
+        orch3 = TikTokCredentialLoginOrchestrator(sdk3, hotmail_fetcher=fake_fetcher)
+        res3 = orch3.login_with_credential(
+            "demo_3|StrongPass1|demo@hotmail.com|mpw|M.ref|cid-123",
+            elevate_network=True,
+            issue_api_key=False,
+        )
+        self.assertTrue(res3.success, res3.error_message)
+        self.assertEqual(res3.step_completed, "hotmail_email_code_2135_completed")
+        self.assertIn("/passport/user/login_by_passport_ticket/", tx3.requests[4]["url"])
+
+        # Case 4: code_login returns 2135 with empty tickets -> stops cleanly as idv_verification_required
+        sdk4 = self._sdk()
+        sdk4._ttp_redirect_host = "https://api16-normal-no1a.tiktokv.eu"
+        tx4 = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 7, "description": "Too many attempts"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/email/send_code/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/app/email/code_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {"error_code": 2135, "description": "", "passport_ticket": "", "verify_ticket": ""},
+                    },
+                ),
+            ]
+        )
+        sdk4.client.transport = tx4
+        orch4 = TikTokCredentialLoginOrchestrator(sdk4, hotmail_fetcher=fake_fetcher)
+        res4 = orch4.login_with_credential(
+            "demo_4|StrongPass1|demo@hotmail.com|mpw|M.ref|cid-123",
+            elevate_network=False,
+            issue_api_key=False,
+        )
+        self.assertFalse(res4.success)
+        self.assertEqual(res4.step_completed, "idv_verification_required")
+        self.assertEqual(res4.error_code, 2135)
+        self.assertEqual(len(tx4.requests), 3)
+        self.assertFalse(res4.flow_steps["4_email_code_login"]["pt_present"])
+        self.assertFalse(res4.flow_steps["4_email_code_login"]["vt_present"])
+
+    def test_email_code_login_2135_fail_closed_on_continuation_challenge_idv_and_rate_limit(self) -> None:
+        from unittest.mock import MagicMock
+        from src.feature_suites import (
+            HotmailOtpFetchResult,
+            TikTokCredentialLoginOrchestrator,
+            _parse_idv_decision_header,
+        )
+
+        # Duplicate case-variant empty header must not block subsequent populated header
+        parsed_hdr = _parse_idv_decision_header(
+            {
+                "x-tt-verify-idv-decision-conf": "",
+                "X-TT-Verify-IDV-Decision-Conf": json.dumps({"code": "dup_idv", "need_replay": False}),
+            }
+        )
+        self.assertEqual(parsed_hdr.get("code"), "dup_idv")
+
+        fake_fetcher = MagicMock()
+        fake_fetcher.snapshot_seen_message_ids.return_value = set()
+        fake_fetcher.poll_tiktok_otp.return_value = HotmailOtpFetchResult(
+            success=True,
+            email="demo@hotmail.com",
+            otp_code="812345",
+            message_id="msg_fc",
+            provider="GRAPH",
+        )
+
+        # 1) available_ways returns BDTuring challenge (1105) -> stops immediately before pwd_verify/pt_login
+        sdk_ch = self._sdk()
+        sdk_ch._ttp_redirect_host = "https://api16-normal-no1a.tiktokv.eu"
+        tx_ch = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 7, "description": "Too many attempts"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/email/send_code/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/app/email/code_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 2135, "passport_ticket": "pt_ch", "verify_ticket": "vt_ch"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/auth/available_ways/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 1105, "verify_center": {"verify_id": "vc_1"}}},
+                ),
+            ]
+        )
+        sdk_ch.client.transport = tx_ch
+        res_ch = TikTokCredentialLoginOrchestrator(sdk_ch, hotmail_fetcher=fake_fetcher).login_with_credential(
+            "demo_ch|StrongPass1|demo@hotmail.com|mpw|M.ref|cid-123",
+            elevate_network=False,
+            issue_api_key=False,
+        )
+        self.assertFalse(res_ch.success)
+        self.assertEqual(res_ch.step_completed, "challenge_required")
+        self.assertEqual(len(tx_ch.requests), 4)
+
+        # 2) pwd_verify returns IDV header -> fails closed immediately without calling pt_login
+        sdk_idv = self._sdk()
+        sdk_idv._ttp_redirect_host = "https://api16-normal-no1a.tiktokv.eu"
+        tx_idv = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 7, "description": "Too many attempts"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/email/send_code/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/app/email/code_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 2135, "passport_ticket": "pt_idv", "verify_ticket": "vt_idv"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/auth/available_ways/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"has_pwd": True}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/account/verify/",
+                    headers={"x-tt-verify-idv-decision-conf": json.dumps({"code": "idv_pv", "need_replay": True})},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 2135}},
+                ),
+            ]
+        )
+        sdk_idv.client.transport = tx_idv
+        res_idv = TikTokCredentialLoginOrchestrator(sdk_idv, hotmail_fetcher=fake_fetcher).login_with_credential(
+            "demo_idv|StrongPass1|demo@hotmail.com|mpw|M.ref|cid-123",
+            elevate_network=False,
+            issue_api_key=False,
+        )
+        self.assertFalse(res_idv.success)
+        self.assertEqual(res_idv.step_completed, "idv_verification_required")
+        self.assertEqual(res_idv.error_code, 2135)
+        self.assertEqual(len(tx_idv.requests), 5)
+        self.assertTrue(res_idv.flow_steps["4d_2135_pwd_verify"]["idv_header_present"])
+
+        # 3) pwd_verify returns rate-limit (7 / [MAX]) -> propagates error_code=7 without calling pt_login and without leaking secret error_message into flow_steps
+        sdk_rl = self._sdk()
+        sdk_rl._ttp_redirect_host = "https://api16-normal-no1a.tiktokv.eu"
+        tx_rl = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/user/login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 7, "description": "Too many attempts"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/email/send_code/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/app/email/code_login/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "error", "data": {"error_code": 2135, "passport_ticket": "pt_rl", "verify_ticket": "vt_rl"}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/auth/available_ways/",
+                    headers={},
+                    body=b"{}",
+                    json_data={"message": "success", "data": {"has_pwd": True}},
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-no1a.tiktokv.eu/passport/account/verify/",
+                    headers={},
+                    body=b"{}",
+                    json_data={
+                        "message": "error",
+                        "data": {"error_code": 7, "description": "[MAX] Too many attempts for secret@hotmail.com"},
+                    },
+                ),
+            ]
+        )
+        sdk_rl.client.transport = tx_rl
+        res_rl = TikTokCredentialLoginOrchestrator(sdk_rl, hotmail_fetcher=fake_fetcher).login_with_credential(
+            "demo_rl|StrongPass1|demo@hotmail.com|mpw|M.ref|cid-123",
+            elevate_network=False,
+            issue_api_key=False,
+        )
+        self.assertFalse(res_rl.success)
+        self.assertEqual(res_rl.error_code, 7)
+        self.assertIn("[MAX]", res_rl.error_message)
+        self.assertEqual(len(tx_rl.requests), 5)
+        self.assertNotIn("secret@hotmail.com", json.dumps(res_rl.flow_steps))
+
 
 if __name__ == "__main__":
     unittest.main()

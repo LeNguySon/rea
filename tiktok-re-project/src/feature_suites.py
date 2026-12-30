@@ -375,6 +375,33 @@ class AccountOnboardingSpec:
     bdturing_verify_ticket: str = ""
 
 
+def _parse_idv_decision_header(headers: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(headers, dict):
+        return {}
+    raw_val = ""
+    for key, val in headers.items():
+        if str(key).strip().lower() == "x-tt-verify-idv-decision-conf":
+            candidate = str(val or "").strip()
+            if candidate:
+                raw_val = candidate
+                break
+    if not raw_val:
+        return {}
+    try:
+        parsed = json.loads(raw_val)
+    except ValueError:
+        return {"raw_present": True}
+    if not isinstance(parsed, dict):
+        return {"raw_present": True}
+    return {
+        "code": str(parsed.get("code") or "").strip(),
+        "version": str(parsed.get("version") or "").strip(),
+        "need_replay": bool(parsed.get("need_replay")),
+        "has_url": bool(str(parsed.get("url") or "").strip()),
+        "pt_present": bool(str(parsed.get("passport_ticket") or "").strip()),
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class PassportOperationResult:
     """Unified outcome of any Passport login, signup, OTP check, or recovery step."""
@@ -389,6 +416,7 @@ class PassportOperationResult:
     ticket: str = field(default="", repr=False)
     passport_ticket_2fa: str = field(default="", repr=False)
     verify_ticket_2fa: str = field(default="", repr=False)
+    idv_decision_conf: dict[str, Any] = field(default_factory=dict, repr=False)
     challenge: ChallengeInterceptReport | None = None
     diagnostic: PassportDiagnosticVerdict | None = None
     error_code: int = 0
@@ -426,6 +454,7 @@ class TikTokPassportAuthSuite:
 
     def _parse_auth_resp(self, resp: ApiResponse, step: str) -> PassportOperationResult:
         harvested = self.sdk._harvest_response_security_keys(resp)
+        idv_conf = _parse_idv_decision_header(getattr(resp, "headers", None))
         chall = self.turing.inspect_response(resp)
         raw = resp.json_data if isinstance(resp.json_data, dict) else {}
         inner = raw.get("data") if isinstance(raw.get("data"), dict) else {}
@@ -436,13 +465,26 @@ class TikTokPassportAuthSuite:
         elif resp.status_code in (502, 503, 504) and not raw:
             err_desc = f"Proxy hoặc máy chủ TikTok trả lỗi HTTP {resp.status_code} (thân rỗng)"
         else:
-            err_desc = str(
+            detail_msg = str(
                 inner.get("description")
+                or inner.get("prompt")
+                or inner.get("error_msg")
                 or raw.get("description")
-                or raw.get("message")
-                or resp.error
-                or (f"Empty response body (HTTP {resp.status_code})" if not raw else "")
-            )
+                or ""
+            ).strip()
+            raw_msg = str(raw.get("message") or "").strip()
+            if detail_msg:
+                err_desc = detail_msg
+            elif err_code != 0:
+                err_desc = f"{step} failed (error_code={err_code}, http={resp.status_code})"
+            elif raw_msg and raw_msg.lower() != "error":
+                err_desc = raw_msg
+            elif resp.error:
+                err_desc = str(resp.error)
+            elif not raw:
+                err_desc = f"Empty response body (HTTP {resp.status_code})"
+            else:
+                err_desc = f"{step} failed (http={resp.status_code}, message=error)"
         diag_method = "email" if "email" in step else "mobile"
         diag_verdict = TikTokPassportDiagnostics.analyze_response(
             resp.status_code,
@@ -527,6 +569,7 @@ class TikTokPassportAuthSuite:
             ticket=ticket_out,
             passport_ticket_2fa=p_tkt,
             verify_ticket_2fa=v_tkt,
+            idv_decision_conf=idv_conf,
             challenge=chall,
             diagnostic=diag_verdict,
             error_code=err_code or (0 if ok else (resp.status_code if not raw else err_code)),
@@ -4028,6 +4071,22 @@ class TikTokCredentialLoginOrchestrator:
                     issue_api_key=issue_api_key,
                     flow_steps=steps,
                 )
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed="email_2fa_login_failed",
+                otp_code_used=otp_code,
+                hotmail_email=target_email,
+                rotated_refresh_token=otp_fetch.rotated_refresh_token,
+                error_code=cont_res.error_code,
+                error_message=cont_res.error_message
+                or (
+                    f"email_2fa_login_failed (error_code={cont_res.error_code})"
+                    if cont_res.error_code
+                    else "Email 2FA login continuation failed"
+                ),
+                flow_steps=steps,
+            )
 
         # Step 4B: If password reset flow requested (check_code -> reset_by_email_ticket)
         if reset_password_on_otp:
@@ -4075,6 +4134,31 @@ class TikTokCredentialLoginOrchestrator:
                     issue_api_key=issue_api_key,
                     flow_steps=steps,
                 )
+            rst_banned = rst_res.step == "account_banned"
+            rst_chall = bool(rst_res.challenge and rst_res.challenge.is_challenge)
+            rst_step = (
+                "account_banned"
+                if rst_banned
+                else ("challenge_required" if rst_chall else "password_reset_failed")
+            )
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed=rst_step,
+                otp_code_used=otp_code,
+                hotmail_email=target_email,
+                rotated_refresh_token=otp_fetch.rotated_refresh_token,
+                account_banned=rst_banned,
+                challenge=rst_res.challenge,
+                error_code=rst_res.error_code,
+                error_message=rst_res.error_message
+                or (
+                    f"password_reset_failed (error_code={rst_res.error_code})"
+                    if rst_res.error_code
+                    else "Password reset by email ticket failed"
+                ),
+                flow_steps=steps,
+            )
 
         # Step 4C: Direct Email Code Login (/passport/app/email/code_login/ type=13, C1353Tnm.LIZ)
         cl_res = self.sdk.passport_suite.login_with_email_code(
@@ -4082,10 +4166,30 @@ class TikTokCredentialLoginOrchestrator:
             otp_code,
             bdturing_verify_ticket=bdturing_verify_ticket,
         )
+        cl_inner = cl_res.raw_response.get("data") if isinstance(cl_res.raw_response.get("data"), dict) else {}
+        cl_pt = cl_res.passport_ticket_2fa or str(cl_inner.get("passport_ticket") or "").strip()
+        cl_vt = cl_res.verify_ticket_2fa or str(cl_inner.get("verify_ticket") or "").strip()
+        cl_nlt = str(cl_inner.get("not_login_ticket") or "").strip()
+        cl_idv = cl_res.idv_decision_conf if isinstance(cl_res.idv_decision_conf, dict) else {}
+        cl_verify_ways = [
+            str(w.get("verify_way") or w.get("way") or "")
+            for w in (cl_inner.get("verify_ways") or cl_inner.get("two_step_verify_ways") or [])
+            if isinstance(w, dict) and (w.get("verify_way") or w.get("way"))
+        ]
         steps["4_email_code_login"] = {
             "success": cl_res.success,
             "error_code": cl_res.error_code,
-            "has_session_id": bool(cl_res.session_id),
+            "sess_present": bool(cl_res.session_id),
+            "pt_present": bool(cl_pt),
+            "vt_present": bool(cl_vt),
+            "nlt_present": bool(cl_nlt),
+            "desc_url_present": bool(str(cl_inner.get("desc_url") or "").strip()),
+            "idv_header_present": bool(cl_idv),
+            "idv_code": str(cl_idv.get("code") or ""),
+            "idv_need_replay": bool(cl_idv.get("need_replay")),
+            "default_verify_way": str(cl_inner.get("default_verify_way") or ""),
+            "verify_ways": cl_verify_ways,
+            "data_keys": sorted(str(k) for k in cl_inner.keys())[:20],
         }
         if cl_res.success:
             return self._finalize_mobile_elevation(
@@ -4100,18 +4204,296 @@ class TikTokCredentialLoginOrchestrator:
                 flow_steps=steps,
             )
 
-        cl_banned = cl_res.step == "account_banned"
+        if cl_res.step == "account_banned" or (cl_res.challenge and cl_res.challenge.is_challenge):
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed="account_banned" if cl_res.step == "account_banned" else "challenge_required",
+                otp_code_used=otp_code,
+                hotmail_email=target_email,
+                rotated_refresh_token=otp_fetch.rotated_refresh_token,
+                account_banned=(cl_res.step == "account_banned"),
+                challenge=cl_res.challenge,
+                error_code=cl_res.error_code,
+                error_message=cl_res.error_message or "Email OTP code login failed",
+                flow_steps=steps,
+            )
+
+        if cl_res.error_code == 2135:
+            return self._continue_email_code_login_2135(
+                cred=cred,
+                cl_pt=cl_pt,
+                cl_vt=cl_vt,
+                cl_idv=cl_idv,
+                otp_code=otp_code,
+                target_email=target_email,
+                rotated_refresh_token=otp_fetch.rotated_refresh_token,
+                elevate_network=elevate_network,
+                issue_api_key=issue_api_key,
+                steps=steps,
+            )
+
         return DualFormatLoginResult(
             success=False,
             login_mode=cred.login_mode.value,
-            step_completed="account_banned" if cl_banned else "hotmail_otp_login_failed",
+            step_completed="hotmail_otp_login_failed",
             otp_code_used=otp_code,
             hotmail_email=target_email,
             rotated_refresh_token=otp_fetch.rotated_refresh_token,
-            account_banned=cl_banned,
+            account_banned=False,
             challenge=cl_res.challenge,
             error_code=cl_res.error_code,
             error_message=cl_res.error_message or "Email OTP code login failed",
+            flow_steps=steps,
+        )
+
+    def _continue_email_code_login_2135(
+        self,
+        *,
+        cred: ParsedLoginCredential,
+        cl_pt: str,
+        cl_vt: str,
+        cl_idv: dict[str, Any],
+        otp_code: str,
+        target_email: str,
+        rotated_refresh_token: str,
+        elevate_network: bool,
+        issue_api_key: bool,
+        steps: dict[str, Any],
+    ) -> DualFormatLoginResult:
+        def _terminal(res: PassportOperationResult) -> DualFormatLoginResult | None:
+            if res.step == "account_banned" or (res.challenge and res.challenge.is_challenge):
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=cred.login_mode.value,
+                    step_completed="account_banned" if res.step == "account_banned" else "challenge_required",
+                    otp_code_used=otp_code,
+                    hotmail_email=target_email,
+                    rotated_refresh_token=rotated_refresh_token,
+                    account_banned=(res.step == "account_banned"),
+                    challenge=res.challenge,
+                    error_code=res.error_code,
+                    error_message=res.error_message,
+                    flow_steps=steps,
+                )
+            if isinstance(res.idv_decision_conf, dict) and res.idv_decision_conf:
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=cred.login_mode.value,
+                    step_completed="idv_verification_required",
+                    otp_code_used=otp_code,
+                    hotmail_email=target_email,
+                    rotated_refresh_token=rotated_refresh_token,
+                    error_code=2135,
+                    error_message="idv_verification_required (error_code=2135)",
+                    flow_steps=steps,
+                )
+            return None
+
+        def _is_rate_or_transport_stop(res: PassportOperationResult) -> bool:
+            if res.error_code in (7, -407, -408, 407, 502, 503, 504):
+                return True
+            low_msg = str(res.error_message or "").lower()
+            return any(k in low_msg for k in ("[max]", "maximum number of attempts", "too many attempts"))
+
+        if cl_idv or (not cl_pt and not cl_vt):
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed="idv_verification_required",
+                otp_code_used=otp_code,
+                hotmail_email=target_email,
+                rotated_refresh_token=rotated_refresh_token,
+                error_code=2135,
+                error_message="idv_verification_required (error_code=2135)",
+                flow_steps=steps,
+            )
+
+        has_pwd: bool | None = None
+        last_err_res: PassportOperationResult | None = None
+        if cl_pt:
+            ways_resp = self.sdk.passport_suite._execute_passport_with_failover(
+                lambda h: self.sdk.prepare_catalog_request(
+                    "passport_2fa_available_ways",
+                    params={"passport_ticket": cl_pt},
+                    host=h,
+                )
+            )
+            ways_res = self.sdk.passport_suite._parse_auth_resp(ways_resp, "available_ways_2135")
+            ways_raw = ways_res.raw_response if isinstance(ways_res.raw_response, dict) else {}
+            ways_data = ways_raw.get("data") if isinstance(ways_raw.get("data"), dict) else {}
+            if isinstance(ways_data.get("has_pwd"), bool):
+                has_pwd = ways_data["has_pwd"]
+            ways_idv = ways_res.idv_decision_conf if isinstance(ways_res.idv_decision_conf, dict) else {}
+            steps["4d_2135_available_ways"] = {
+                "http": ways_resp.status_code,
+                "error_code": ways_res.error_code,
+                "has_pwd": ways_data.get("has_pwd"),
+                "has_email": ways_data.get("has_email"),
+                "has_mobile": ways_data.get("has_mobile"),
+                "has_oauth": ways_data.get("has_oauth"),
+                "is_most_device": ways_data.get("is_most_device"),
+                "safe": ways_data.get("safe"),
+                "idv_header_present": bool(ways_idv),
+                "idv_code": str(ways_idv.get("code") or ""),
+                "data_keys": sorted(str(k) for k in ways_data.keys())[:15],
+            }
+            term = _terminal(ways_res)
+            if term is not None:
+                return term
+            if not ways_res.success and _is_rate_or_transport_stop(ways_res):
+                return DualFormatLoginResult(
+                    success=False,
+                    login_mode=cred.login_mode.value,
+                    step_completed=ways_res.step or "available_ways_2135_failed",
+                    otp_code_used=otp_code,
+                    hotmail_email=target_email,
+                    rotated_refresh_token=rotated_refresh_token,
+                    error_code=ways_res.error_code,
+                    error_message=ways_res.error_message,
+                    flow_steps=steps,
+                )
+
+        if cl_vt and cred.password and has_pwd is not False:
+            pv_resp = self.sdk.passport_suite._execute_passport_with_failover(
+                lambda h: self.sdk.native_auth.prepare_two_step_verify(
+                    "pwd_verify",
+                    verify_ticket=cl_vt,
+                    password=cred.password,
+                    host=h,
+                )
+            )
+            pv_res = self.sdk.passport_suite._parse_auth_resp(pv_resp, "pwd_verify_2135")
+            upgraded_vt = pv_res.verify_ticket_2fa or pv_res.ticket
+            pv_idv = pv_res.idv_decision_conf if isinstance(pv_res.idv_decision_conf, dict) else {}
+            steps["4d_2135_pwd_verify"] = {
+                "success": pv_res.success,
+                "error_code": pv_res.error_code,
+                "upgraded_vt_present": bool(upgraded_vt),
+                "idv_header_present": bool(pv_idv),
+                "idv_code": str(pv_idv.get("code") or ""),
+            }
+            term = _terminal(pv_res)
+            if term is not None:
+                return term
+            if not pv_res.success:
+                last_err_res = pv_res
+                if _is_rate_or_transport_stop(pv_res):
+                    return DualFormatLoginResult(
+                        success=False,
+                        login_mode=cred.login_mode.value,
+                        step_completed=pv_res.step or "pwd_verify_2135_failed",
+                        otp_code_used=otp_code,
+                        hotmail_email=target_email,
+                        rotated_refresh_token=rotated_refresh_token,
+                        error_code=pv_res.error_code,
+                        error_message=pv_res.error_message,
+                        flow_steps=steps,
+                    )
+            if pv_res.success and (upgraded_vt or cl_vt):
+                vt_resp = self.sdk.passport_suite._execute_passport_with_failover(
+                    lambda h: self.sdk.native_auth.prepare_ticket_login(
+                        upgraded_vt or cl_vt,
+                        kind="verify_ticket",
+                        host=h,
+                    )
+                )
+                vt_res = self.sdk.passport_suite._parse_auth_resp(vt_resp, "verify_ticket_login_2135")
+                vt_idv = vt_res.idv_decision_conf if isinstance(vt_res.idv_decision_conf, dict) else {}
+                steps["4d_2135_vt_login"] = {
+                    "success": vt_res.success,
+                    "error_code": vt_res.error_code,
+                    "idv_header_present": bool(vt_idv),
+                    "idv_code": str(vt_idv.get("code") or ""),
+                }
+                term = _terminal(vt_res)
+                if term is not None:
+                    return term
+                if vt_res.success and vt_res.session_id:
+                    return self._finalize_mobile_elevation(
+                        vt_res,
+                        login_mode=cred.login_mode,
+                        step_completed="hotmail_email_code_2135_completed",
+                        otp_code_used=otp_code,
+                        hotmail_email=target_email,
+                        rotated_refresh_token=rotated_refresh_token,
+                        elevate_network=elevate_network,
+                        issue_api_key=issue_api_key,
+                        flow_steps=steps,
+                    )
+                last_err_res = vt_res
+                if _is_rate_or_transport_stop(vt_res):
+                    return DualFormatLoginResult(
+                        success=False,
+                        login_mode=cred.login_mode.value,
+                        step_completed=vt_res.step or "verify_ticket_login_2135_failed",
+                        otp_code_used=otp_code,
+                        hotmail_email=target_email,
+                        rotated_refresh_token=rotated_refresh_token,
+                        error_code=vt_res.error_code,
+                        error_message=vt_res.error_message,
+                        flow_steps=steps,
+                    )
+
+        if cl_pt:
+            pt_resp = self.sdk.passport_suite._execute_passport_with_failover(
+                lambda h: self.sdk.native_auth.prepare_ticket_login(
+                    cl_pt,
+                    kind="passport_ticket",
+                    host=h,
+                )
+            )
+            pt_res = self.sdk.passport_suite._parse_auth_resp(pt_resp, "passport_ticket_login_2135")
+            pt_idv = pt_res.idv_decision_conf if isinstance(pt_res.idv_decision_conf, dict) else {}
+            steps["4d_2135_pt_login"] = {
+                "success": pt_res.success,
+                "error_code": pt_res.error_code,
+                "idv_header_present": bool(pt_idv),
+                "idv_code": str(pt_idv.get("code") or ""),
+            }
+            term = _terminal(pt_res)
+            if term is not None:
+                return term
+            if pt_res.success and pt_res.session_id:
+                return self._finalize_mobile_elevation(
+                    pt_res,
+                    login_mode=cred.login_mode,
+                    step_completed="hotmail_email_code_2135_completed",
+                    otp_code_used=otp_code,
+                    hotmail_email=target_email,
+                    rotated_refresh_token=rotated_refresh_token,
+                    elevate_network=elevate_network,
+                    issue_api_key=issue_api_key,
+                    flow_steps=steps,
+                )
+            last_err_res = pt_res
+
+        if (
+            last_err_res is not None
+            and last_err_res.error_code not in (0, 2135)
+            and not (isinstance(last_err_res.idv_decision_conf, dict) and last_err_res.idv_decision_conf)
+        ):
+            return DualFormatLoginResult(
+                success=False,
+                login_mode=cred.login_mode.value,
+                step_completed=last_err_res.step or "hotmail_otp_login_failed",
+                otp_code_used=otp_code,
+                hotmail_email=target_email,
+                rotated_refresh_token=rotated_refresh_token,
+                error_code=last_err_res.error_code,
+                error_message=last_err_res.error_message,
+                flow_steps=steps,
+            )
+
+        return DualFormatLoginResult(
+            success=False,
+            login_mode=cred.login_mode.value,
+            step_completed="idv_verification_required",
+            otp_code_used=otp_code,
+            hotmail_email=target_email,
+            rotated_refresh_token=rotated_refresh_token,
+            error_code=2135,
+            error_message="idv_verification_required (error_code=2135)",
             flow_steps=steps,
         )
 
