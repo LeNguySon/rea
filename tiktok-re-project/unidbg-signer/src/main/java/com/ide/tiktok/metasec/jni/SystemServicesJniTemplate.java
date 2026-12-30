@@ -115,34 +115,40 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
 
     public static byte[] buildKeyAttestationExtension(DeviceProfileConfig p) {
         byte[] challenge = "tiktok-keymint-challenge".getBytes(StandardCharsets.UTF_8);
-        byte[] bootKey = new byte[32];
-        Arrays.fill(bootKey, (byte) 0xA5);
-        byte[] bootHash = new byte[32];
-        Arrays.fill(bootHash, (byte) 0x5A);
-        try {
-            String seed = p != null ? (p.fingerprint + ":" + p.buildId) : "default";
-            bootHash = MessageDigest.getInstance("SHA-256")
-                    .digest(("vbmeta:" + seed).getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) {
-        }
+        String seed = p != null ? (p.fingerprint + ":" + p.buildId + ":" + p.deviceId) : "default";
+        byte[] bootKey = sha256Deterministic("vbmeta-key:" + seed, (byte) 0xA5);
+        byte[] bootHash = sha256Deterministic("vbmeta:" + seed, (byte) 0x5A);
+        byte[] moduleHash = sha256Deterministic("apex-module-hash:" + seed, (byte) 0x7E);
         byte[] rot = derTlv(0x30, concat(
                 derTlv(0x04, bootKey),
                 derTlv(0x01, new byte[] { (byte) 0xFF }),
                 derTlv(0x0A, new byte[] { 0x00 }),
                 derTlv(0x04, bootHash)));
-        byte[] rotTagged = derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x85, 0x40 }, rot);
+
+        int osVersionInt = parseOsVersionInt(p != null ? p.osRelease : "", p != null ? p.sdkInt : 33);
         int patchInt = parseSecurityPatchInt(p != null ? p.securityPatch : "");
-        byte[] patchIntBytes = BigInteger.valueOf(patchInt).toByteArray();
-        byte[] patchDer = derTlv(0x02, patchIntBytes);
-        byte[] patchTagged = derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x85, 0x42 }, patchDer);
-        byte[] hwList = derTlv(0x30, concat(rotTagged, patchTagged));
+        int patchFullInt = parseSecurityPatchFullInt(p != null ? p.securityPatch : "");
+
+        ByteArrayOutputStream hwBos = new ByteArrayOutputStream(384);
+        writeBytes(hwBos, derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x82, 0x2F }, derTlv(0x05, new byte[0])));
+        writeBytes(hwBos, derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x85, 0x40 }, rot));
+        writeBytes(hwBos, derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x85, 0x41 }, derTlv(0x02, BigInteger.valueOf(osVersionInt).toByteArray())));
+        writeBytes(hwBos, derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x85, 0x42 }, derTlv(0x02, BigInteger.valueOf(patchInt).toByteArray())));
+        appendAttestationIdTag(hwBos, (byte) 0x46, p != null ? p.brand : "");
+        appendAttestationIdTag(hwBos, (byte) 0x47, p != null ? p.device : "");
+        appendAttestationIdTag(hwBos, (byte) 0x48, p != null ? p.product : "");
+        appendAttestationIdTag(hwBos, (byte) 0x4C, p != null ? p.manufacturer : "");
+        appendAttestationIdTag(hwBos, (byte) 0x4D, p != null ? p.model : "");
+        writeBytes(hwBos, derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x85, 0x4E }, derTlv(0x02, BigInteger.valueOf(patchFullInt).toByteArray())));
+        writeBytes(hwBos, derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x85, 0x4F }, derTlv(0x02, BigInteger.valueOf(patchFullInt).toByteArray())));
+        writeBytes(hwBos, derMultiTag(new byte[] { (byte) 0xBF, (byte) 0x85, 0x54 }, derTlv(0x04, moduleHash)));
+        byte[] hwList = derTlv(0x30, hwBos.toByteArray());
 
         // Tag 709 (AttestationApplicationId) in softwareEnforced per Android KeyMint spec
         String pkg = (p != null && p.packageName != null && !p.packageName.isBlank())
                 ? p.packageName : "com.zhiliaoapp.musically";
         long verCode = (p != null && p.versionCode > 0) ? p.versionCode : 2024804020L;
-        byte[] sigDigest = new byte[32];
-        Arrays.fill(sigDigest, (byte) 0x3C);
+        byte[] sigDigest = computeApkCertSha256(p);
         byte[] pkgInfo = derTlv(0x30, concat(
                 derTlv(0x04, pkg.getBytes(StandardCharsets.UTF_8)),
                 derTlv(0x02, BigInteger.valueOf(verCode).toByteArray())));
@@ -154,10 +160,12 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                 derTlv(0x04, appIdSeq));
         byte[] swList = derTlv(0x30, appIdTagged);
 
+        int kmVersion = (p == null || p.sdkInt >= 33) ? 300 : 200;
+        byte[] kmVerBytes = BigInteger.valueOf(kmVersion).toByteArray();
         byte[] kd = derTlv(0x30, concat(
-                derTlv(0x02, new byte[] { 0x00, (byte) 0xC8 }),
+                derTlv(0x02, kmVerBytes),
                 derTlv(0x0A, new byte[] { 0x01 }),
-                derTlv(0x02, new byte[] { 0x00, (byte) 0xC8 }),
+                derTlv(0x02, kmVerBytes),
                 derTlv(0x0A, new byte[] { 0x01 }),
                 derTlv(0x04, challenge),
                 derTlv(0x04, new byte[0]),
@@ -167,6 +175,72 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         return derTlv(0x30, concat(
                 derTlv(0x06, new byte[] { 0x2B, 0x06, 0x01, 0x04, 0x01, (byte) 0xD6, 0x79, 0x02, 0x01, 0x11 }),
                 derTlv(0x04, kd)));
+    }
+
+    private static byte[] sha256Deterministic(String input, byte fallbackByte) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+            byte[] out = new byte[32];
+            Arrays.fill(out, fallbackByte);
+            return out;
+        }
+    }
+
+    private static byte[] computeApkCertSha256(DeviceProfileConfig p) {
+        String hex = (p != null && p.apkSignatureHex != null && !p.apkSignatureHex.isBlank())
+                ? p.apkSignatureHex.trim()
+                : DeviceProfileConfig.CERT_MUSICAL_LY_907B_HEX;
+        try {
+            int n = hex.length() / 2;
+            byte[] raw = new byte[n];
+            for (int i = 0; i < n; i++) {
+                raw[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+            }
+            return MessageDigest.getInstance("SHA-256").digest(raw);
+        } catch (Exception ignored) {
+            return sha256Deterministic("apk-sig:" + hex, (byte) 0x3C);
+        }
+    }
+
+    private static void appendAttestationIdTag(ByteArrayOutputStream bos, byte lowTagByte, String value) {
+        if (value == null || value.isBlank()) {
+            return;
+        }
+        writeBytes(bos, derMultiTag(
+                new byte[] { (byte) 0xBF, (byte) 0x85, lowTagByte },
+                derTlv(0x04, value.trim().getBytes(StandardCharsets.UTF_8))));
+    }
+
+    private static void writeBytes(ByteArrayOutputStream bos, byte[] data) {
+        bos.write(data, 0, data.length);
+    }
+
+    private static int parseOsVersionInt(String osRelease, int sdkInt) {
+        if (osRelease != null && !osRelease.isBlank()) {
+            String[] parts = osRelease.trim().split("\\.");
+            try {
+                int major = Integer.parseInt(parts[0].replaceAll("[^0-9]", ""));
+                int minor = parts.length > 1 ? Integer.parseInt(parts[1].replaceAll("[^0-9]", "")) : 0;
+                return major * 10000 + minor * 100;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return (sdkInt >= 34 ? 14 : (sdkInt == 33 ? 13 : 12)) * 10000;
+    }
+
+    private static int parseSecurityPatchFullInt(String patch) {
+        if (patch == null || patch.isBlank()) {
+            return 20260901;
+        }
+        String digits = patch.replaceAll("[^0-9]", "");
+        if (digits.length() >= 8) {
+            try {
+                return Integer.parseInt(digits.substring(0, 8));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return parseSecurityPatchInt(patch) * 100 + 1;
     }
 
     private static byte[] derMultiTag(byte[] tagBytes, byte[] content) {
@@ -228,7 +302,11 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
                     derTlv(0x06, new byte[] { 0x55, 0x1D, 0x13 }),
                     derTlv(0x01, new byte[] { (byte) 0xFF }),
                     derTlv(0x04, derTlv(0x30, derTlv(0x01, new byte[] { (byte) 0xFF })))));
-            byte[] extensions = derTlv(0xA3, derTlv(0x30, bcExt));
+            byte[] caKuExt = derTlv(0x30, concat(
+                    derTlv(0x06, new byte[] { 0x55, 0x1D, 0x0F }),
+                    derTlv(0x01, new byte[] { (byte) 0xFF }),
+                    derTlv(0x04, derTlv(0x03, new byte[] { 0x01, 0x06 }))));
+            byte[] extensions = derTlv(0xA3, derTlv(0x30, concat(bcExt, caKuExt)));
             byte[] tbs = derTlv(0x30, concat(version, serial, ECDSA_SHA256_ALG_DER, name, validity, name, caKp.getPublic().getEncoded(), extensions));
             Signature sig = Signature.getInstance("SHA256withECDSA");
             sig.initSign(caKp.getPrivate());
