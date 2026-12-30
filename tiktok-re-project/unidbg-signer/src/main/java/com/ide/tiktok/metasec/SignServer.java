@@ -185,9 +185,12 @@ public final class SignServer {
         final Map<String, UnidbgWorkerPool<MetaSecWorker>> metaSecPools = new LinkedHashMap<>();
         for (String ver : verifiedVersions) {
             final String poolVer = ver;
+            final int verMinIdle = ApkVersionSignatureSpec.DEFAULT_APK_VERSION.equals(poolVer)
+                    ? Math.max(1, minIdle)
+                    : 0;
             UnidbgWorkerPool<MetaSecWorker> versionPool = new UnidbgWorkerPool<>(
                     "metasec-ov-" + poolVer,
-                    minIdle,
+                    verMinIdle,
                     maxActive,
                     borrowTimeoutMs,
                     () -> {
@@ -217,10 +220,13 @@ public final class SignServer {
         final Map<String, UnidbgWorkerPool<EncryptorEngine>> encryptorPools = new LinkedHashMap<>();
         for (String ver : verifiedVersions) {
             final String poolVer = ver;
+            final int verEncMinIdle = ApkVersionSignatureSpec.DEFAULT_APK_VERSION.equals(poolVer)
+                    ? Math.max(1, Math.min(minIdle, 2))
+                    : 0;
             try {
                 UnidbgWorkerPool<EncryptorEngine> verEncPool = new UnidbgWorkerPool<>(
                         "libencryptor-" + poolVer,
-                        minIdle,
+                        verEncMinIdle,
                         maxActive,
                         borrowTimeoutMs,
                         () -> {
@@ -355,11 +361,12 @@ public final class SignServer {
         body.put("ok", true);
         body.put("ready", readyAll || cachedReady);
         body.put("contract_version", CONTRACT_VERSION);
+        body.put("default_apk_version", ApkVersionSignatureSpec.DEFAULT_APK_VERSION);
         body.put("supported_apk_versions", ApkVersionSignatureSpec.supportedVerifiedVersions());
         body.put("ready_by_version", new LinkedHashMap<>(READY_BY_VERSION));
         if (checkInternalSecret(ex)) {
-            UnidbgWorkerPool<MetaSecWorker> defaultMetaPool = metaSecPools.get("36.5.4");
-            UnidbgWorkerPool<EncryptorEngine> defaultEncPool = encPools != null ? encPools.get("36.5.4") : null;
+            UnidbgWorkerPool<MetaSecWorker> defaultMetaPool = metaSecPools.get(ApkVersionSignatureSpec.DEFAULT_APK_VERSION);
+            UnidbgWorkerPool<EncryptorEngine> defaultEncPool = encPools != null ? encPools.get(ApkVersionSignatureSpec.DEFAULT_APK_VERSION) : null;
             LinkedHashMap<String, Object> metaPoolStats = new LinkedHashMap<>();
             for (Map.Entry<String, UnidbgWorkerPool<MetaSecWorker>> e : metaSecPools.entrySet()) {
                 metaPoolStats.put(e.getKey(), e.getValue().stats());
@@ -481,7 +488,9 @@ public final class SignServer {
             Map<String, UnidbgWorkerPool<MetaSecWorker>> pools
     ) throws IOException {
         var verDeque = ex.getQueryParameters().get("apk_version");
-        String reqVer = (verDeque != null && !verDeque.isEmpty()) ? verDeque.peekFirst() : "36.5.4";
+        String reqVer = (verDeque != null && !verDeque.isEmpty())
+                ? verDeque.peekFirst()
+                : ApkVersionSignatureSpec.DEFAULT_APK_VERSION;
         UnidbgWorkerPool<MetaSecWorker> pool;
         try {
             pool = metaSecPoolFor(pools, reqVer);
@@ -841,7 +850,7 @@ public final class SignServer {
             ParsedSignRequest item = parsedItems.get(i);
             String ver = (item.reqProfile != null && item.reqProfile.appVersion != null)
                     ? item.reqProfile.appVersion
-                    : "36.5.4";
+                    : ApkVersionSignatureSpec.DEFAULT_APK_VERSION;
             String key = ver + "::" + MetaSecEngine.computeSessionIdentityKey(item.reqProfile, item.did, item.iid);
             groups.computeIfAbsent(key, unused -> new ArrayList<>()).add(i);
         }
@@ -1505,6 +1514,41 @@ public final class SignServer {
         return true;
     }
 
+    private static String extractQueryVersionName(String rawQuery) {
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return null;
+        }
+        String q = rawQuery.trim();
+        int qIdx = q.indexOf('?');
+        if (qIdx >= 0) {
+            q = q.substring(qIdx + 1);
+        }
+        int hashIdx = q.indexOf('#');
+        if (hashIdx >= 0) {
+            q = q.substring(0, hashIdx);
+        }
+        String found = null;
+        for (String pair : q.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            String k = pair.substring(0, eq).trim();
+            if (!"version_name".equals(k)) {
+                continue;
+            }
+            String v = pair.substring(eq + 1).trim();
+            if (v.isEmpty()) {
+                continue;
+            }
+            if (found != null && !found.equals(v)) {
+                throw new ApkVersionConflictException("Conflicting version_name query declarations");
+            }
+            found = v;
+        }
+        return found;
+    }
+
     static String resolveAndValidateApkVersion(JsonNode req) {
         String rootVer = textOrNull(req, "apk_version");
         String resolved = (rootVer != null && !rootVer.trim().isEmpty()) ? rootVer.trim() : null;
@@ -1522,6 +1566,21 @@ public final class SignServer {
                 }
                 resolved = trimmed;
             }
+        }
+        for (String qField : List.of("url", "params")) {
+            String rawQ = textOrNull(req, qField);
+            if (rawQ == null || rawQ.isBlank()) {
+                continue;
+            }
+            String qVer = extractQueryVersionName(rawQ);
+            if (qVer == null || qVer.isEmpty()) {
+                continue;
+            }
+            if (resolved != null && !resolved.equals(qVer)) {
+                throw new ApkVersionConflictException(
+                        "Conflicting apk_version and url/params version_name declarations");
+            }
+            resolved = qVer;
         }
         ApkVersionSignatureSpec.Spec spec = ApkVersionSignatureSpec.forVersion(resolved == null ? "" : resolved);
         return spec.appVersion();

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 import uuid
 
+from .apk_spec import DEFAULT_APP_VERSION
 from .api_catalog import (
     VERIFIED_HIDDEN_CAMPAIGNS,
     AppealReasonType,
@@ -2526,7 +2527,7 @@ def fetch_video_covers_cli(
     transport = getattr(getattr(sdk, "client", None), "transport", None)
     if transport is None or not hasattr(transport, "execute_prepared"):
         return {"ok": False, "message": "Transport không sẵn sàng", "downloaded": [], "failed": []}
-    ua = str(getattr(getattr(sdk, "profile", None), "user_agent", "") or "TikTok/36.5.4")
+    ua = str(getattr(getattr(sdk, "profile", None), "user_agent", "") or f"TikTok/{DEFAULT_APP_VERSION}")
     downloaded: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     valid_tasks: list[tuple[str, str]] = []

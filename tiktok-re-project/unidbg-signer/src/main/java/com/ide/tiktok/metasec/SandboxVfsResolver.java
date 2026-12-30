@@ -232,7 +232,7 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             case "/proc/self/wchan" -> "0\n".getBytes(StandardCharsets.UTF_8);
             case "/proc/version" -> buildProcVersion(this.profile);
             case "/proc/meminfo" -> buildProcMeminfo(this.profile);
-            case "/proc/self/auxv" -> buildProcSelfAuxv();
+            case "/proc/self/auxv" -> buildProcSelfAuxv(this.npthDlModule != null ? this.npthDlModule.getLinkerBase() : 0L);
             case "/proc/self/stat" -> buildProcStatForProfile(this.profile);
             case "/proc/self/mountinfo" -> buildProcSelfMountInfo();
             case "/proc/mounts" -> buildProcMounts();
@@ -529,6 +529,9 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
     ) {
         if (linkerBase > 0L && segStart >= linkerBase && segEnd <= linkerEnd) {
             long off = segStart - linkerBase;
+            if (off >= NpthDlVirtualModule.ELF_RX_SIZE) {
+                return "00000000 00:00 0                                  [anon:.bss]";
+            }
             return String.format(Locale.ROOT, "%08x 07:38 %d                             /system/bin/linker64", off, p.effectiveInode("linker64", 110L));
         }
         if (stackBottom > 0L && segStart >= stackBottom && segEnd <= stackTop) {
@@ -555,10 +558,15 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
     }
 
     public static byte[] buildProcSelfAuxv() {
+        return buildProcSelfAuxv(0L);
+    }
+
+    public static byte[] buildProcSelfAuxv(long linkerBase) {
+        long atBase = linkerBase > 0L ? linkerBase : 0x0000_0075_4000_0000L;
         ByteBuffer buf = ByteBuffer.allocate(13 * 16).order(ByteOrder.LITTLE_ENDIAN);
         buf.putLong(3L).putLong(0x0000_0055_0000_0040L); // AT_PHDR
         buf.putLong(6L).putLong(4096L); // AT_PAGESZ
-        buf.putLong(7L).putLong(0x0000_0075_4000_0000L); // AT_BASE
+        buf.putLong(7L).putLong(atBase); // AT_BASE
         buf.putLong(9L).putLong(0x0000_0055_0001_0000L); // AT_ENTRY
         buf.putLong(15L).putLong(0x0000_007f_e4b0_0100L); // AT_PLATFORM
         buf.putLong(16L).putLong(0x119fffL); // AT_HWCAP

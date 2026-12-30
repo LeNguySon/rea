@@ -16,7 +16,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Any, Final
 
-from .apk_spec import get_apk_version_spec
+from .apk_spec import get_apk_version_spec, resolve_spec_release_build
 from .hardware_dna import resolve_physical_screen_metrics
 
 if TYPE_CHECKING:
@@ -195,7 +195,10 @@ def _enrich_applog_locale_and_sdk_header(header: dict[str, Any], profile: Device
             "package": "com.zhiliaoapp.musically",
             "platform": "Android",
             "region": profile.region,
-            "release_build": profile.release_build,
+            "release_build": resolve_spec_release_build(
+                getattr(profile, "app_version", None),
+                profile.release_build,
+            ),
             "resolution": profile.resolution_hxw,
             "resolution_v2": profile.resolution_v2_hxw,
             "rom": profile.rom,

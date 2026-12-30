@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
-DEFAULT_APP_VERSION: Final[str] = "36.5.4"
+DEFAULT_APP_VERSION: Final[str] = "48.4.2"
 DEFAULT_CHANNEL: Final[str] = "googleplay"
 DEFAULT_PACKAGE_NAME: Final[str] = "com.zhiliaoapp.musically"
 DEFAULT_APP_ID: Final[int] = 1233
@@ -158,3 +158,22 @@ def get_apk_version_spec(
 def get_verified_apk_version_spec(app_version: str | None = None) -> ApkVersionSignatureSpec:
     """Resolve only RE-verified APK metadata (fail-closed, zero silent fallback)."""
     return get_apk_version_spec(app_version, require_verified=True)
+
+
+_KNOWN_SPEC_RELEASE_BUILDS: Final[frozenset[str]] = frozenset(
+    spec.release_build
+    for spec in APK_VERSION_SPECS.values()
+    if spec.release_build and spec.release_build != "PENDING_RE"
+)
+
+
+def resolve_spec_release_build(app_version: str | None = None, stored_release_build: str = "") -> str:
+    spec = get_apk_version_spec(app_version)
+    stored = str(stored_release_build or "").strip()
+    if spec.release_build and spec.release_build != "PENDING_RE":
+        if not stored or stored == "PENDING_RE" or stored in _KNOWN_SPEC_RELEASE_BUILDS:
+            return spec.release_build
+        return stored
+    if stored and stored != "PENDING_RE" and stored not in _KNOWN_SPEC_RELEASE_BUILDS:
+        return stored
+    return ""

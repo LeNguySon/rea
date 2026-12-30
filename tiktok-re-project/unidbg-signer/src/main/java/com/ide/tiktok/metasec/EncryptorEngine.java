@@ -50,11 +50,11 @@ public final class EncryptorEngine implements AutoCloseable {
     private volatile boolean ready;
 
     public EncryptorEngine() throws Exception {
-        this(resolveDefaultBackend(), "36.5.4");
+        this(resolveDefaultBackend(), ApkVersionSignatureSpec.DEFAULT_APK_VERSION);
     }
 
     public EncryptorEngine(String requestedBackend) throws Exception {
-        this(requestedBackend, "36.5.4");
+        this(requestedBackend, ApkVersionSignatureSpec.DEFAULT_APK_VERSION);
     }
 
     public EncryptorEngine(String requestedBackend, String targetApkVersion) throws Exception {

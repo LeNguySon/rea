@@ -71,9 +71,11 @@ public final class SignContractTest {
         assertThrows(ApkVersionSignatureSpec.UnsupportedApkVersionException.class,
                 () -> ApkVersionSignatureSpec.forVersion("99.9.9"), "99.9.9 unknown rejected");
 
-        // Blank/null keeps legacy default compatibility
-        assertEquals("36.5.4", ApkVersionSignatureSpec.forVersion("").appVersion(), "blank default");
-        assertEquals("36.5.4", ApkVersionSignatureSpec.forVersion(null).appVersion(), "null default");
+        // Blank/null resolves to LAW-022 default 48.4.2
+        assertEquals("48.4.2", ApkVersionSignatureSpec.forVersion("").appVersion(), "blank default");
+        assertEquals("48.4.2", ApkVersionSignatureSpec.forVersion(null).appVersion(), "null default");
+        JsonNode emptyReq = SignServer.parseStrictJsonObject("{}".getBytes(StandardCharsets.UTF_8));
+        assertEquals("48.4.2", SignServer.resolveAndValidateApkVersion(emptyReq), "empty payload default 48.4.2");
 
         // 3. ADR-0001 contract_version validation
         SignServer.validateContractVersion("1.0", "1.0");
@@ -115,6 +117,22 @@ public final class SignContractTest {
                         .getBytes(StandardCharsets.UTF_8));
         assertThrows(ApkVersionSignatureSpec.UnsupportedApkVersionException.class,
                 () -> SignServer.resolveAndValidateApkVersion(unsupReq), "unverified 47.1.1 rejected");
+
+        JsonNode urlOnly36 = SignServer.parseStrictJsonObject(
+                "{\"url\":\"https://api16-normal-no1a.tiktokv.eu/aweme/v1/feed/?aid=1233&version_name=36.5.4\"}"
+                        .getBytes(StandardCharsets.UTF_8));
+        assertEquals("36.5.4", SignServer.resolveAndValidateApkVersion(urlOnly36), "url-only 36.5.4 routes to 36.5.4");
+
+        JsonNode paramsOnly40 = SignServer.parseStrictJsonObject(
+                "{\"params\":\"aid=1233&version_name=40.1.4\"}"
+                        .getBytes(StandardCharsets.UTF_8));
+        assertEquals("40.1.4", SignServer.resolveAndValidateApkVersion(paramsOnly40), "params-only 40.1.4 routes to 40.1.4");
+
+        JsonNode urlConflict = SignServer.parseStrictJsonObject(
+                "{\"apk_version\":\"48.4.2\",\"url\":\"https://api16-normal-no1a.tiktokv.eu/aweme/v1/feed/?aid=1233&version_name=36.5.4\"}"
+                        .getBytes(StandardCharsets.UTF_8));
+        assertThrows(SignServer.ApkVersionConflictException.class,
+                () -> SignServer.resolveAndValidateApkVersion(urlConflict), "apk_version vs url version_name conflict rejected");
 
         // 5. SEC-13 duplicate JSON key rejection
         boolean caughtDup = false;
@@ -187,6 +205,9 @@ public final class SignContractTest {
         assertTrue(hasTag706, "KeyMint extension includes tag 706 (osPatchLevel)");
         byte[] auxv = SandboxVfsResolver.buildProcSelfAuxv();
         assertEquals(13 * 16, auxv.length, "/proc/self/auxv contains 13 entries");
+        byte[] auxvCustom = SandboxVfsResolver.buildProcSelfAuxv(0x12000000L);
+        long atBaseVal = java.nio.ByteBuffer.wrap(auxvCustom).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(2 * 16 + 8);
+        assertEquals(0x12000000L, atBaseVal, "/proc/self/auxv AT_BASE tracks live linkerBase");
         String procStatus = new String(SandboxVfsResolver.buildProcSelfStatus(envCfg), StandardCharsets.UTF_8);
         assertTrue(procStatus.contains("CapEff:") && procStatus.contains("NoNewPrivs:") && procStatus.contains("VmRSS:"),
                 "/proc/self/status contains required security/memory fields");

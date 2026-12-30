@@ -47,6 +47,8 @@ import time
 from typing import Any, Final
 import zlib
 
+from .apk_spec import DEFAULT_APP_VERSION
+
 # ============================================================================
 # 1. REGIONAL GATEWAY CLUSTERS, IDC ROUTING & WAF CIRCUIT BREAKER
 # ============================================================================
@@ -886,7 +888,7 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
         ApiEndpointSpec("commerce_music_choices", "music", "GET", Endpoints.COMMERCE_MUSIC_CHOICES, "api", None, False, False, False, 1, default_params={"cursor": "0", "count": "20"}, dex_sources=("classes18.dex",), description="List commercial royalty-free music tracks"),
         ApiEndpointSpec("notice_count", "notification", "GET", Endpoints.NOTICE_COUNT, "api", None, False, True, False, 1, default_params={"notice_group_type": "0"}, dex_sources=("classes6.dex", "classes12.dex"), description="Fetch unread notification counts across categories"),
         ApiEndpointSpec("notice_multi", "notification", "GET", Endpoints.NOTICE_MULTI, "api", None, False, True, False, 1, default_params={"count": "20", "max_time": "0", "min_time": "0"}, dex_sources=("classes18.dex",), description="Fetch multi-category activity notifications"),
-        ApiEndpointSpec("notice_janus_multi", "social", "GET", Endpoints.NOTICE_JANUS_MULTI, "api", None, False, True, False, 1, default_params={"live_entrance": "5", "req_from": "tiktok_message", "is_draw": "0", "content_type": "3", "channel_id": "81", "count": "0", "scenario": "2", "has_shown_following_popup": "false", "clean_count_type": "1", "disable_live": "1", "webcast_language": "en", "webcast_locale": "en", "webcast_sdk_version": "3560", "webcast_client_version": "36.5.4", "Ecommercemsgexpversion": "2"}, description="Fetch inbox multi-stream notice summary (real phone Janus route)"),
+        ApiEndpointSpec("notice_janus_multi", "social", "GET", Endpoints.NOTICE_JANUS_MULTI, "api", None, False, True, False, 1, default_params={"live_entrance": "5", "req_from": "tiktok_message", "is_draw": "0", "content_type": "3", "channel_id": "81", "count": "0", "scenario": "2", "has_shown_following_popup": "false", "clean_count_type": "1", "disable_live": "1", "webcast_language": "en", "webcast_locale": "en", "webcast_sdk_version": "3560", "webcast_client_version": DEFAULT_APP_VERSION, "Ecommercemsgexpversion": "2"}, description="Fetch inbox multi-stream notice summary (real phone Janus route)"),
         ApiEndpointSpec(
             "notice_skylight_v1",
             "social",
@@ -901,7 +903,11 @@ def _build_catalog() -> dict[str, ApiEndpointSpec]:
             default_params={
                 "group": '{"group":10000,"count":2147483647}',
                 "experiment_params": '[{"key":"inbox_skylight_friends_list_strategy","value":"0"},{"key":"creation_inbox_topcell_on_this_day_entrance","value":"0"},{"key":"creation_inbox_topcell_on_this_day_quit","value":"0"},{"key":"alias_consumption_switch","value":"1"}]',
-                "biz_params": r'[{"parameter":"{\"webcast_language\":\"en\",\"webcast_locale\":\"en\",\"webcast_sdk_version\":\"3560\",\"webcast_client_version\":\"36.5.4\",\"live_entrance\":\"5\",\"req_from\":\"tiktok_message\",\"is_draw\":\"0\",\"content_type\":\"3\",\"channel_id\":\"81\",\"scenario\":\"2\",\"has_shown_following_popup\":\"false\"}","biz_type":3},{"parameter":"[{\"key\":\"on_this_day_support_recall_multiple_post\",\"value\":\"0\"},{\"key\":\"on_this_day_support_recall_story\",\"value\":\"0\"},{\"key\":\"on_this_day_retain_skylight_after_publish\",\"value\":\"0\"}]","biz_type":4},{"parameter":"{\"celebration_material_ready\":[],\"celebration_exit\":[],\"celebration_today\":[],\"celebration_material_number\":{}}","biz_type":7}]',
+                "biz_params": (
+                    r'[{"parameter":"{\"webcast_language\":\"en\",\"webcast_locale\":\"en\",\"webcast_sdk_version\":\"3560\",\"webcast_client_version\":\"'
+                    + DEFAULT_APP_VERSION
+                    + r'\",\"live_entrance\":\"5\",\"req_from\":\"tiktok_message\",\"is_draw\":\"0\",\"content_type\":\"3\",\"channel_id\":\"81\",\"scenario\":\"2\",\"has_shown_following_popup\":\"false\"}","biz_type":3},{"parameter":"[{\"key\":\"on_this_day_support_recall_multiple_post\",\"value\":\"0\"},{\"key\":\"on_this_day_support_recall_story\",\"value\":\"0\"},{\"key\":\"on_this_day_retain_skylight_after_publish\",\"value\":\"0\"}]","biz_type":4},{"parameter":"{\"celebration_material_ready\":[],\"celebration_exit\":[],\"celebration_today\":[],\"celebration_material_number\":{}}","biz_type":7}]'
+                ),
             },
             description="Fetch inbox active skylight / top notices strip",
         ),

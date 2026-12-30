@@ -22,8 +22,8 @@ public final class AndroidApkStubBuilder {
                 : "com.zhiliaoapp.musically";
         String verName = (p != null && p.appVersion != null && !p.appVersion.isEmpty())
                 ? p.appVersion
-                : "36.5.4";
-        long verCode = p != null && p.versionCode > 0L ? p.versionCode : 2023605040L;
+                : ApkVersionSignatureSpec.DEFAULT_APK_VERSION;
+        long verCode = p != null && p.versionCode > 0L ? p.versionCode : 2024804020L;
         String sigHex = p != null && p.apkSignatureHex != null ? p.apkSignatureHex : "";
         String key = pkg + "|" + verName + "|" + verCode + "|" + sigHex.length() + "|" + sigHex.hashCode();
         return CACHE.computeIfAbsent(key, ignored -> createZip(pkg, verName, verCode, p != null ? p.apkSignatureBytes() : new byte[0]));

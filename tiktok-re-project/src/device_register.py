@@ -25,7 +25,7 @@ from .applog_heartbeat import build_applog_payload
 from .signer import DEFAULT_UNIDBG_URL, sign_request
 from .ttencrypt import compute_x_ss_stub, encode_dd6_tt_info_url, maybe_encrypt_body, tt_decrypt
 from .client import TikTokClient
-from .apk_spec import get_apk_version_spec
+from .apk_spec import get_apk_version_spec, resolve_spec_release_build
 from .hardware_dna import (
     AUTHENTIC_OEM_SPECS,
     _SOC_HARDWARE_PROFILES,
@@ -44,7 +44,7 @@ from .hardware_dna import (
 from .oem_catalog import pick_retail_sku, select_oem_for_region, soc_cpu_cores
 
 OFFICIAL_TIKTOK_SIG_HASH = "194326e82c84a639a52e5c023116f12a"
-APK_RELEASE_BUILD = "39de0f2_20240913"
+APK_RELEASE_BUILD = get_apk_version_spec(None).release_build
 _EMULATOR_ANDROID_ID = "9774d56d682e549c"
 DEFAULT_LOG_HOST = "https://log-va.tiktokv.com"
 DEFAULT_US_LOG_HOST = "https://api16-normal-useast5.tiktokv.us"
@@ -859,7 +859,10 @@ class TikTokDeviceRegistrar:
             "channel": "googleplay",
             "not_request_sender": profile.not_request_sender,
             "aid": self.client.aid,
-            "release_build": profile.release_build,
+            "release_build": resolve_spec_release_build(
+                getattr(profile, "app_version", "") or None,
+                profile.release_build,
+            ),
             "custom": custom_bundle,
             "package": (reg_spec := get_apk_version_spec(getattr(profile, "app_version", "") or None)).package_name,
             "app_version": reg_spec.app_version,

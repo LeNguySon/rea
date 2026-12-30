@@ -75,8 +75,8 @@ public final class UnidbgWorkerPool<T extends AutoCloseable> implements AutoClos
             Function<T, String> sessionKeyExtractor
     ) throws Exception {
         this.poolName = poolName;
-        this.minIdle = Math.max(1, minIdle);
-        this.maxActive = Math.max(this.minIdle, maxActive);
+        this.minIdle = Math.max(0, minIdle);
+        this.maxActive = Math.max(1, Math.max(this.minIdle, maxActive));
         this.borrowTimeoutMs = Math.max(1000L, borrowTimeoutMs);
         this.factory = factory;
         this.resetHook = resetHook;

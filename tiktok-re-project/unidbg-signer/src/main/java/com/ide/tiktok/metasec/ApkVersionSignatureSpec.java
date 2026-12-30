@@ -14,6 +14,7 @@ public final class ApkVersionSignatureSpec {
             "Zs81WLZ0TYDnPHhokfrih9f2UVKMYsD6ygiN+al3YbsQTM5dSPr+VANPNr2yt/6QZ3JuYhSmDYBLiuwMS3cvrr+1/8cAwLDSGF69eSzBCn1V3+2mBLMP7NPqp1q3bRDYgEewnEm4DNlPCPW5U2nedHmDVvrEKzBMl8RWBPCnBmvNXNMcPonBLsZYQk+XnBO5ZUm5rFr56W5sezAigX8gmCIS9kaPMASRFaEb65F/f8pFvVlEWoxkWkVeUf8Z9pPT0ZaRrezEtk4JvuNwLu0lL1UHdxpc+feECCxfrESn8hKSFDyzg1zQ0YNT+ILxVw34ElmJ30SP74RN/dhjNJ5pDBtlu+RNtU1ebPwnGxtu79WacDkiCJjsmdrzGrGwbQ4nBl8bugOKsWV4FF/60FPwpZ8iZ+M=";
     public static final String DEFAULT_MS_SETTINGS_ANDROID =
             "5d3a57922d5da57e49f3625d79d0d4669632612f6582c496d8487843468bbb85fcbe5f71fde92348b08d9efdd9971c3040dcbab55c2b2843";
+    public static final String DEFAULT_APK_VERSION = "48.4.2";
     public static final String DEFAULT_APK_SIG_MD5 = "194326e82c84a639a52e5c023116f12a";
 
     public static final class UnsupportedApkVersionException extends IllegalArgumentException {
@@ -203,7 +204,7 @@ public final class ApkVersionSignatureSpec {
 
     public static Spec forVersion(String appVersion) {
         if (appVersion == null || appVersion.isBlank()) {
-            return V36_5_4;
+            return V48_4_2;
         }
         String trimmed = appVersion.trim();
         Spec spec = SPECS.get(trimmed);
@@ -221,7 +222,7 @@ public final class ApkVersionSignatureSpec {
     }
 
     public static Spec bundledSoSpec() {
-        return V36_5_4;
+        return V48_4_2;
     }
 
     public static ElfRwWindow parseElfRwWindow(Path soPath, long fallbackVaddr, long moduleSize) {

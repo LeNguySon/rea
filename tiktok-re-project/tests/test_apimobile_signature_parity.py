@@ -398,13 +398,13 @@ public class WorkerIsolationProbe {
         try (MetaSecEngine worker = new MetaSecEngine(() -> base, "unicorn2")) {
             DeviceProfileConfig devA = DeviceProfileConfig.fromJson(mapper.readTree(
                 "{\\"deviceId\\":\\"7711111111111111111\\",\\"installId\\":\\"7711111111111111112\\","
-                + "\\"model\\":\\"M2102K1G\\",\\"appVersion\\":\\"36.5.4\\","
+                + "\\"model\\":\\"M2102K1G\\",\\"appVersion\\":\\"48.4.2\\","
                 + "\\"secDeviceToken\\":\\"1_MS_SEC_TOK_DEV_A_111_OK\\",\\"signSeq\\":12,"
                 + "\\"firstInstallTimeMs\\":1780000000000}"
             ));
             worker.applyStatelessRequestProfile(devA, devA.deviceId, devA.installId);
             Map<String, String> outA = worker.sign(
-                "https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233&device_id=7711111111111111111&version_name=36.5.4",
+                "https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233&device_id=7711111111111111111&version_name=48.4.2",
                 new String[] { "cookie", "sessionid=aaa" }
             );
             System.out.println("OUT_A=" + outA.getOrDefault("X-Argus", outA.getOrDefault("x-argus", "")));
@@ -413,13 +413,13 @@ public class WorkerIsolationProbe {
 
             DeviceProfileConfig devB = DeviceProfileConfig.fromJson(mapper.readTree(
                 "{\\"deviceId\\":\\"7722222222222222222\\",\\"installId\\":\\"7722222222222222223\\","
-                + "\\"model\\":\\"23049PCD8G\\",\\"appVersion\\":\\"40.1.4\\","
+                + "\\"model\\":\\"23049PCD8G\\",\\"appVersion\\":\\"48.4.2\\","
                 + "\\"secDeviceToken\\":\\"1_MS_SEC_TOK_DEV_B_222_OK\\",\\"signSeq\\":37,"
                 + "\\"firstInstallTimeMs\\":1785000000000}"
             ));
             worker.applyStatelessRequestProfile(devB, devB.deviceId, devB.installId);
             Map<String, String> outB = worker.sign(
-                "https://api16-normal-useast5.tiktokv.us/aweme/v1/create/aweme/?aid=1233&device_id=7722222222222222222&version_name=40.1.4",
+                "https://api16-normal-useast5.tiktokv.us/aweme/v1/create/aweme/?aid=1233&device_id=7722222222222222222&version_name=48.4.2",
                 new String[] { "cookie", "sessionid=bbb", "x-ss-stub", "D41D8CD98F00B204E9800998ECF8427E" }
             );
             System.out.println("OUT_B=" + outB.getOrDefault("X-Argus", outB.getOrDefault("x-argus", "")));
@@ -428,13 +428,13 @@ public class WorkerIsolationProbe {
 
             DeviceProfileConfig devC = DeviceProfileConfig.fromJson(mapper.readTree(
                 "{\\"deviceId\\":\\"7733333333333333333\\",\\"installId\\":\\"7733333333333333334\\","
-                + "\\"model\\":\\"SM-S928B\\",\\"appVersion\\":\\"36.5.4\\","
+                + "\\"model\\":\\"SM-S928B\\",\\"appVersion\\":\\"48.4.2\\","
                 + "\\"secDeviceToken\\":\\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\",\\"signSeq\\":1,"
                 + "\\"firstInstallTimeMs\\":1782000000000}"
             ));
             worker.applyStatelessRequestProfile(devC, devC.deviceId, devC.installId);
             Map<String, String> outC = worker.sign(
-                "https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233&device_id=7733333333333333333&version_name=36.5.4",
+                "https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/?aid=1233&device_id=7733333333333333333&version_name=48.4.2",
                 new String[] { "cookie", "sessionid=ccc" }
             );
             System.out.println("OUT_C=" + outC.getOrDefault("X-Argus", outC.getOrDefault("x-argus", "")));
@@ -473,8 +473,8 @@ public class WorkerIsolationProbe {
 
             pb_a = decrypt_argus_protobuf(tokens["OUT_A"])
             self.assertEqual(pb_a[5][0][1], b"7711111111111111111")
-            self.assertEqual(pb_a[7][0][1], b"36.5.4")
-            self.assertEqual(pb_a[8][0][1], b"v05.02.09-ov-android")
+            self.assertEqual(pb_a[7][0][1], b"48.4.2")
+            self.assertEqual(pb_a[8][0][1], b"v05.03.05-ov-android")
             self.assertEqual(pb_a[16][0][1], b"1_MS_SEC_TOK_DEV_A_111_OK")
             f23_a = decode_pb(pb_a[23][0][1])  # type: ignore[arg-type]
             self.assertEqual(f23_a[1][0][1], b"M2102K1G")
@@ -484,7 +484,7 @@ public class WorkerIsolationProbe {
 
             pb_b = decrypt_argus_protobuf(tokens["OUT_B"])
             self.assertEqual(pb_b[5][0][1], b"7722222222222222222")
-            self.assertEqual(pb_b[7][0][1], b"40.1.4")
+            self.assertEqual(pb_b[7][0][1], b"48.4.2")
             self.assertEqual(pb_b[16][0][1], b"1_MS_SEC_TOK_DEV_B_222_OK")
             f23_b = decode_pb(pb_b[23][0][1])  # type: ignore[arg-type]
             self.assertEqual(f23_b[1][0][1], b"23049PCD8G")
@@ -1329,7 +1329,7 @@ public class PoolGrowthProbe {
                     "deviceId": "7710009000000000101",
                     "installId": "7720008000000000101",
                     "model": "23127PN0CG",
-                    "appVersion": "36.5.4",
+                    "appVersion": "48.4.2",
                     "osRelease": "14",
                     "sdkInt": 34,
                     "secDeviceToken": "1_MS_SEC_TOK_BATCH_111_OK",
@@ -1341,7 +1341,7 @@ public class PoolGrowthProbe {
                     "deviceId": "7710009000123456102",
                     "installId": "7720008000198765102",
                     "model": "SM-S931B",
-                    "appVersion": "36.5.4",
+                    "appVersion": "48.4.2",
                     "osRelease": "15",
                     "sdkInt": 35,
                     "secDeviceToken": "",

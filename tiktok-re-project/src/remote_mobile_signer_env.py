@@ -9,7 +9,6 @@ import sys
 from typing import Any
 
 from tiktok_signing_sdk.config import SignRoutingPolicy
-from tiktok_signing_sdk.constants import DEFAULT_APP_VERSION
 from tiktok_signing_sdk.errors import SigningError, ValidationError
 from tiktok_signing_sdk.redaction import redact_text
 from tiktok_signing_sdk.registry import ApkVersionRegistry
@@ -18,6 +17,8 @@ from tiktok_signing_sdk.validation import (
     sanitize_sec_device_token as _sdk_sanitize_sec_device_token,
     sanitize_sign_headers as _sdk_sanitize_sign_headers,
 )
+
+from .apk_spec import DEFAULT_APP_VERSION
 
 _REGISTRY = ApkVersionRegistry.default()
 

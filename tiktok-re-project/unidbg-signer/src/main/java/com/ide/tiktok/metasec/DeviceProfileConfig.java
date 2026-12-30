@@ -39,11 +39,11 @@ public final class DeviceProfileConfig {
     public String packageName = "com.zhiliaoapp.musically";
     public String appId = "1233";
     public String appName = "musical_ly";
-    public String appVersion = "36.5.4";
-    public long versionCode = 2023605040L;
-    public int manifestVersionCode = 2023605040;
+    public String appVersion = ApkVersionSignatureSpec.DEFAULT_APK_VERSION;
+    public long versionCode = 2024804020L;
+    public int manifestVersionCode = 2024804020;
     public String channel = "googleplay";
-    public String sdkVersionStr = "v05.02.09-alpha.3";
+    public String sdkVersionStr = "v05.03.05-alpha.2";
     public String apkSigHashMd5 = "194326e82c84a639a52e5c023116f12a";
     public String apkSignatureHex = CERT_MUSICAL_LY_907B_HEX;
 

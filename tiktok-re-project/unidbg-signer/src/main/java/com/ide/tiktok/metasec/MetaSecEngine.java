@@ -133,14 +133,14 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     private volatile String activeSessionScopeKey = "boot";
     private volatile boolean ready;
     private volatile boolean sdkInitialized;
-    private String sdkVersionStr = "v05.02.09-alpha.3";
+    private String sdkVersionStr = "v05.03.05-alpha.2";
     private String deviceId;
     private String installId;
     private volatile String boundSessionIdentityKey = "";
     private boolean bootstrappingSdk = false;
 
     public MetaSecEngine() throws Exception {
-        this(DeviceProfileConfig::loadDefault, resolveDefaultBackend(), "36.5.4");
+        this(DeviceProfileConfig::loadDefault, resolveDefaultBackend(), ApkVersionSignatureSpec.DEFAULT_APK_VERSION);
     }
 
     public MetaSecEngine(DeviceProfileConfig initialProfile) throws Exception {
@@ -170,7 +170,9 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         DeviceProfileConfig base = initial != null ? initial.copy() : DeviceProfileConfig.loadDefault();
         String effVersion = (targetApkVersion != null && !targetApkVersion.isBlank())
                 ? targetApkVersion.trim()
-                : (base.appVersion != null && !base.appVersion.isBlank() ? base.appVersion.trim() : "36.5.4");
+                : (base.appVersion != null && !base.appVersion.isBlank()
+                        ? base.appVersion.trim()
+                        : ApkVersionSignatureSpec.DEFAULT_APK_VERSION);
         this.soSpec = ApkVersionSignatureSpec.forVersion(effVersion);
         if (!this.soSpec.appVersion().equals(base.appVersion)) {
             base.appVersion = this.soSpec.appVersion();

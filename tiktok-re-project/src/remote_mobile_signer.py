@@ -13,10 +13,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from tiktok_signing_sdk.config import SigningConfig, resolve_lease_from_file
-from tiktok_signing_sdk.constants import CONTRACT_VERSION, DEFAULT_APP_VERSION, MAX_RESPONSE_BYTES
+from tiktok_signing_sdk.constants import CONTRACT_VERSION, MAX_RESPONSE_BYTES
 from tiktok_signing_sdk.errors import AuthError, ConfigError, SigningError
 from tiktok_signing_sdk.session_tracker import SessionTelemetryTracker
 from tiktok_signing_sdk.transport.cloud import CloudTransportAdapter
+
+from .apk_spec import DEFAULT_APP_VERSION
 
 from .remote_mobile_signer_env import (
     allow_plain_http as _allow_plain_http,
