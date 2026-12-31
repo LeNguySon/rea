@@ -3414,6 +3414,73 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
         self.assertTrue(res_bad.success)
         self.assertFalse(any("evil.example.com" in r["url"] for r in tx_bad.requests))
 
+    def test_passport_failover_follows_protocol_relative_307_and_alt_host_redirect(self) -> None:
+        from src.api_catalog import Endpoints
+        from src.feature_suites import AccountOnboardingSpec
+
+        self.assertEqual(Endpoints.PASSPORT_USER_CHECK_EMAIL_REGISTERED, "/passport/user/check_email_registered")
+
+        sdk = self._sdk()
+        tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-useast1a.tiktokv.com/passport/email/send_code/",
+                    headers={"tt_orcas_res": "1"},
+                    body=b"",
+                    json_data=None,
+                ),
+                ApiResponse(
+                    status_code=307,
+                    url="https://api16-normal-c-useast2a.tiktokv.com/passport/email/send_code/",
+                    headers={"Location": "//api16-normal-c-alisg.tiktokv.com/passport/email/send_code/?aid=1233"},
+                    body=b"",
+                    json_data=None,
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-c-alisg.tiktokv.com/passport/email/send_code/",
+                    headers={},
+                    body=b'{"message":"success","data":{}}',
+                    json_data={"message": "success", "data": {}},
+                ),
+            ]
+        )
+        sdk.client.transport = tx
+        spec = AccountOnboardingSpec(identifier="demo@hotmail.com", password="", scene_code="27")
+        res = sdk.passport_suite.send_otp_code(spec, send_applog_warmup=False)
+        self.assertTrue(res.success, res.error_message)
+        self.assertEqual(len(tx.requests), 3)
+        self.assertIn("api16-normal-c-alisg.tiktokv.com", tx.requests[2]["url"])
+
+    def test_prepare_register_verify_login_omits_birthday_type_unless_explicitly_set(self) -> None:
+        from src.feature_suites import AccountOnboardingSpec
+
+        sdk = self._sdk()
+        spec_default = AccountOnboardingSpec(
+            identifier="demo@hotmail.com",
+            verification_code="123456",
+            registration_method="email",
+            scene_code="27",
+            birthday="1999-05-18",
+        )
+        req_default = sdk.passport_suite.prepare_register_verify_login(spec_default, ts=1795654563)
+        form_default = parse_qs(req_default["body"].decode("utf-8"))
+        self.assertEqual(form_default["birthday"][0], "1999-05-18")
+        self.assertNotIn("birthday_type", form_default)
+
+        spec_year_only = AccountOnboardingSpec(
+            identifier="demo@hotmail.com",
+            verification_code="123456",
+            registration_method="email",
+            scene_code="27",
+            birthday="1999-05-18",
+            birthday_type="1",
+        )
+        req_year = sdk.passport_suite.prepare_register_verify_login(spec_year_only, ts=1795654563)
+        form_year = parse_qs(req_year["body"].decode("utf-8"))
+        self.assertEqual(form_year["birthday_type"][0], "1")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -373,6 +373,7 @@ class AccountOnboardingSpec:
     desired_username: str = ""
     scene_code: str = ""
     bdturing_verify_ticket: str = ""
+    birthday_type: str = ""
 
 
 def _parse_idv_decision_header(headers: dict[str, Any] | None) -> dict[str, Any]:
@@ -596,6 +597,8 @@ class TikTokPassportAuthSuite:
                     break
             if not raw_loc:
                 return None
+            if raw_loc.startswith("//"):
+                raw_loc = f"https:{raw_loc}"
             try:
                 raw_pu = urlparse(raw_loc)
                 if raw_pu.scheme.lower() != "https" or not raw_pu.netloc or raw_pu.username or raw_pu.password:
@@ -610,17 +613,22 @@ class TikTokPassportAuthSuite:
                 return None
             return None
 
+        def _follow_trusted_redirects(initial_resp: ApiResponse) -> ApiResponse:
+            cur = initial_resp
+            for _ in range(2):
+                redir_host = _extract_trusted_redirect_host(cur)
+                if not redir_host:
+                    break
+                self.sdk._device_redirect_info = ""
+                redir_req = prepare_fn(redir_host)
+                cur = self.sdk.client.execute(redir_req)
+                self.sdk._harvest_response_security_keys(cur)
+            return cur
+
         req = prepare_fn(None)
         resp = self.sdk.client.execute(req)
         self.sdk._harvest_response_security_keys(resp)
-        for _ in range(2):
-            redir_host = _extract_trusted_redirect_host(resp)
-            if not redir_host:
-                break
-            self.sdk._device_redirect_info = ""
-            req = prepare_fn(redir_host)
-            resp = self.sdk.client.execute(req)
-            self.sdk._harvest_response_security_keys(resp)
+        resp = _follow_trusted_redirects(resp)
 
         is_redirect_empty = resp.status_code in (301, 302, 307, 308) and not resp.body
         if (resp.status_code != 200 and not is_redirect_empty) or resp.body:
@@ -637,6 +645,7 @@ class TikTokPassportAuthSuite:
                 alt_req = prepare_fn(alt_host)
                 alt_resp = self.sdk.client.execute(alt_req)
                 self.sdk._harvest_response_security_keys(alt_resp)
+                alt_resp = _follow_trusted_redirects(alt_resp)
                 if alt_resp.body or (alt_resp.status_code != 200 and alt_resp.status_code not in (301, 302, 307, 308)):
                     succeeded_alt = bool(alt_resp.body)
                     return alt_resp
@@ -965,7 +974,8 @@ class TikTokPassportAuthSuite:
         }
         if spec.birthday:
             e_payload["birthday"] = spec.birthday
-            e_payload["birthday_type"] = "1"
+        if spec.birthday_type:
+            e_payload["birthday_type"] = spec.birthday_type
         return self.sdk.prepare_catalog_request(
             "passport_email_register_verify_login",
             payload=e_payload,
