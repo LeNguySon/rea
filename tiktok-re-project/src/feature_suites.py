@@ -983,6 +983,45 @@ class TikTokPassportAuthSuite:
             ts=ts,
         )
 
+    def prepare_sms_login_continue(
+        self,
+        spec: AccountOnboardingSpec,
+        sms_code_key: str,
+        *,
+        host: str | None = None,
+        ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Build /passport/mobile/sms_login_continue/ request per X/C75690Tmv + X/C75804Tol.LJFF."""
+        formatted_mobile = format_mobile_for_bytecode(spec.identifier, spec.country_calling_code)
+        payload: dict[str, Any] = {
+            "mobile": xor5_hex_encode(formatted_mobile),
+            "sms_code_key": xor5_hex_encode(sms_code_key),
+            "mix_mode": "1",
+            "multi_signup": "0",
+        }
+        if spec.birthday:
+            payload["birthday"] = spec.birthday
+        if spec.birthday_type:
+            payload["birthday_type"] = spec.birthday_type
+        return self.sdk.prepare_catalog_request(
+            "passport_mobile_sms_login_continue",
+            payload=payload,
+            host=host,
+            bdturing_verify_ticket=spec.bdturing_verify_ticket,
+            ts=ts,
+        )
+
+    def sms_login_continue(
+        self,
+        spec: AccountOnboardingSpec,
+        sms_code_key: str,
+    ) -> PassportOperationResult:
+        """Complete new phone signup after /passport/mobile/sms_login_only/ returns 1011 + sms_code_key."""
+        resp = self._execute_passport_with_failover(
+            lambda h: self.prepare_sms_login_continue(spec, sms_code_key, host=h)
+        )
+        return self._parse_auth_resp(resp, "sms_login_continue")
+
     def register_verify_login(
         self,
         spec: AccountOnboardingSpec,
@@ -991,7 +1030,17 @@ class TikTokPassportAuthSuite:
     ) -> PassportOperationResult:
         req = self.prepare_register_verify_login(spec, ticket=ticket)
         resp = self.sdk.client.execute(req)
-        return self._parse_auth_resp(resp, "registered")
+        result = self._parse_auth_resp(resp, "registered")
+        if (
+            not result.success
+            and spec.registration_method.lower() == "mobile"
+            and result.error_code == 1011
+        ):
+            raw_data = result.raw_response.get("data") if isinstance(result.raw_response, dict) else {}
+            sms_code_key = str((raw_data or {}).get("sms_code_key") or "").strip()
+            if sms_code_key:
+                return self.sms_login_continue(spec, sms_code_key)
+        return result
 
     # --- Password Reset by Email Ticket (C1403Toa.LIZ: XOR-5 password + RAW ticket) ---
 

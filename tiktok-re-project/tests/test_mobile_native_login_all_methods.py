@@ -3481,6 +3481,65 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
         form_year = parse_qs(req_year["body"].decode("utf-8"))
         self.assertEqual(form_year["birthday_type"][0], "1")
 
+    def test_register_verify_login_mobile_1011_continues_via_sms_login_continue(self) -> None:
+        from src.api_catalog import xor5_hex_encode
+        from src.feature_suites import AccountOnboardingSpec
+
+        sdk = self._sdk()
+        tx = _DummyTransport(
+            [
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/mobile/sms_login_only/",
+                    headers={},
+                    body=b'{"message":"error","data":{"error_code":1011,"description":"Account doesn\'t exist","sms_code_key":"sms_key_abc_123"}}',
+                    json_data={
+                        "message": "error",
+                        "data": {
+                            "error_code": 1011,
+                            "description": "Account doesn't exist",
+                            "sms_code_key": "sms_key_abc_123",
+                        },
+                    },
+                ),
+                ApiResponse(
+                    status_code=200,
+                    url="https://api16-normal-useast5.tiktokv.us/passport/mobile/sms_login_continue/",
+                    headers={"set-cookie": "sessionid=new_phone_sid_999; Path=/"},
+                    body=b'{"message":"success","data":{"user_id":778899,"sec_user_id":"MS4wLjAB_new","session_key":"new_phone_sid_999"}}',
+                    json_data={
+                        "message": "success",
+                        "data": {
+                            "user_id": 778899,
+                            "sec_user_id": "MS4wLjAB_new",
+                            "session_key": "new_phone_sid_999",
+                        },
+                    },
+                ),
+            ]
+        )
+        sdk.client.transport = tx
+        spec = AccountOnboardingSpec(
+            identifier="+17145550129",
+            password="StrongPassword!1",
+            registration_method="mobile",
+            country_calling_code="1",
+            verification_code="123456",
+            birthday="1999-05-18",
+        )
+        res = sdk.passport_suite.register_verify_login(spec)
+        self.assertTrue(res.success, res.error_message)
+        self.assertEqual(res.user_id, "778899")
+        self.assertEqual(res.session_id, "new_phone_sid_999")
+        self.assertEqual(len(tx.requests), 2)
+        self.assertIn("/passport/mobile/sms_login_continue/", tx.requests[1]["url"])
+        cont_form = parse_qs(tx.requests[1]["body"].decode("utf-8"))
+        self.assertEqual(cont_form["mobile"][0], xor5_hex_encode("+1 7145550129"))
+        self.assertEqual(cont_form["sms_code_key"][0], xor5_hex_encode("sms_key_abc_123"))
+        self.assertEqual(cont_form["birthday"][0], "1999-05-18")
+        self.assertEqual(cont_form["multi_signup"][0], "0")
+        self.assertNotIn("birthday_type", cont_form)
+
 
 if __name__ == "__main__":
     unittest.main()
