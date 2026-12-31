@@ -147,6 +147,13 @@ class RiskMonitor:
         parsed_path = urllib.parse.urlparse(raw_target).path.rstrip("/")
         if code == 403 and parsed_path.endswith("/service/2/dsign"):
             return triggered
+        if (
+            code == 403
+            and parsed_path.endswith("/service/2/log_settings")
+            and isinstance(getattr(resp, "json_data", None), dict)
+            and resp.json_data.get("code") == 40006
+        ):
+            return triggered
         flag_map = {403: "http_403", 401: "http_401", 429: "http_429"}
         if code in flag_map:
             sig = _SIGNAL_BY_FLAG[flag_map[code]]

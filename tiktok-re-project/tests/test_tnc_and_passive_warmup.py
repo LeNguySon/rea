@@ -344,6 +344,83 @@ class TestTncAndPassiveWarmup(unittest.TestCase):
             self.assertEqual(len(log_urls), 1)
             self.assertTrue(log_urls[0].startswith(sdk.effective_log_host))
 
+    def test_extract_safe_tnc_hosts_skips_core_and_unregional_hosts(self) -> None:
+        payload = {
+            "data": {
+                "ttnet_dispatch_actions": [
+                    {
+                        "param": {
+                            "strategy_info": {
+                                "api22-core-c-alisg.tiktokv.com": "api16-core-c-alisg.tiktokv.com",
+                                "api22-normal.tiktokv.com": "api16-normal.tiktokv.com",
+                                "i.sgsnssdk.com": "api.tiktokv.com",
+                                "log.byteoversea.com": "log.tiktokv.com",
+                                "mssdk-va.tiktokv.com": "mssdk22-normal.tiktokv.com",
+                            }
+                        }
+                    },
+                    {
+                        "param": {
+                            "strategy_info": {
+                                "api-sg.tiktokv.com": "api16-normal-c-alisg.tiktokv.com",
+                                "log-sg.tiktokv.com": "log16-normal-c-alisg.tiktokv.com",
+                            }
+                        }
+                    },
+                ]
+            }
+        }
+        discovered = TikTokSDK._extract_safe_tnc_hosts(payload)
+        self.assertEqual(
+            discovered,
+            {
+                "mssdk": "https://mssdk22-normal.tiktokv.com",
+                "api": "https://api16-normal-c-alisg.tiktokv.com",
+                "log": "https://log16-normal-c-alisg.tiktokv.com",
+            },
+        )
+
+    def test_bootstrap_clears_sdi_degraded_when_later_step_populates_sec_device_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeviceStore(Path(tmp) / "boot_sdi.sqlite")
+            prof = generate_realistic_device(region="US", seed="boot_sdi_seed")
+            reg = DeviceRegistrationResult(
+                device_id="7497000000000000501",
+                install_id="7497000000000000502",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+                store_idc="useast5",
+                store_country="us",
+            )
+            store.save(prof, reg)
+            sdk = TikTokSDK.from_store(
+                region="US",
+                db_path=Path(tmp) / "boot_sdi.sqlite",
+                device_id=reg.device_id,
+                use_unidbg=False,
+                fallback_python=True,
+            )
+            ok_resp = ApiResponse(status_code=200, url="https://api16-normal-useast5.tiktokv.us", headers={}, body=b"{}", json_data={})
+
+            def _stats_populates_sdt() -> ApiResponse:
+                sdk._sec_device_token = "ms_tok_from_stats_116"
+                return ok_resp
+
+            with (
+                patch("src.remote_mobile_signer.is_cloud_mobile_signing_enabled", return_value=True),
+                patch.object(sdk.ticket_guard, "export_public_key_x962_b64", return_value="BB_mock_pub_key"),
+                patch.object(sdk, "discover_tnc_domains", return_value={"status_code": 200}),
+                patch.object(sdk, "fetch_sec_device_token", side_effect=RuntimeError("Upstream error (502)")),
+                patch.object(sdk, "call_catalog", return_value=ok_resp),
+                patch.object(sdk, "log_settings", return_value=ok_resp),
+                patch.object(sdk, "compliance_settings", return_value=ok_resp),
+                patch.object(sdk, "send_device_sdk_stats", side_effect=_stats_populates_sdt),
+                patch.object(sdk, "send_browsing_precondition", return_value=ok_resp),
+            ):
+                boot = sdk.bootstrap_initial_trust()
+            self.assertTrue(boot["steps"]["sdi_get_token"])
+            self.assertNotIn("sdi_get_token", boot.get("degraded_steps", []))
+
 
 if __name__ == "__main__":
     unittest.main()

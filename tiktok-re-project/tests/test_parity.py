@@ -1027,6 +1027,12 @@ class TikTokParityTests(unittest.TestCase):
         sdk.store = SimpleNamespace(get=lambda _: SimpleNamespace(warmup_stage=2))  # type: ignore[assignment]
         self.assertFalse(sdk.ensure_session_trust_ready(send_applog=True))
         self.assertEqual(calls, ["applog"])
+        # US enclave device with empty pre-login cmpl_token must not re-run bootstrap_initial_trust
+        calls.clear()
+        sdk._cmpl_token = ""
+        sdk._store_idc = "useast5"
+        self.assertFalse(sdk.ensure_session_trust_ready(send_applog=True))
+        self.assertEqual(calls, ["applog"])
 
     def test_dm_frontier_live_webcast_shop_audio_health_funnel_and_gateway(self) -> None:
         """Verify DM Frontier 0xFEED, Live Webcast, TikTok Shop OEC, Audio/Health, Organic Funnel & Multi-Tenant Gateway."""

@@ -64,6 +64,7 @@ from .api_catalog import (
     _EMEA_COUNTRIES,
     _EU_IDCS,
     _EU_WEBCAST_MIGRATED_IDCS,
+    _US_ENCLAVE_REGIONS,
     calculate_ttreq_token,
     generate_tiktok_trace_id,
     get_api_spec,
@@ -1453,6 +1454,10 @@ class TikTokSDK:
         r_app = self.send_browsing_precondition()
         summary["steps"]["app_log_precondition"] = r_app.status_code
 
+        if "sdi_get_token" in degraded_steps and self._sec_device_token:
+            degraded_steps.remove("sdi_get_token")
+            summary["steps"]["sdi_get_token"] = True
+
         if degraded_steps:
             summary["degraded_steps"] = degraded_steps
 
@@ -1482,7 +1487,11 @@ class TikTokSDK:
         if not self.device_id:
             return False
         dev = self.store.get(self.device_id) if self.store is not None else None
-        if dev is None or dev.warmup_stage < 2 or not self._cmpl_token or not self._store_idc:
+        cur_idc = (self._store_idc or "").strip().lower()
+        cur_reg = (self.profile.region or "").strip().lower()
+        requires_cmpl = cur_idc in _EU_IDCS or (not cur_idc and cur_reg in _EMEA_COUNTRIES)
+        missing_cmpl = requires_cmpl and not self._cmpl_token
+        if dev is None or dev.warmup_stage < 2 or missing_cmpl or not self._store_idc:
             self.bootstrap_initial_trust(dwell_sec=dwell_sec)
             return True
         if send_applog:
@@ -1641,6 +1650,17 @@ class TikTokSDK:
                 except Exception:
                     discovered = {}
             if discovered:
+                cur_idc = (self._store_idc or "").strip().lower()
+                cur_reg = (self.profile.region or "").strip().lower()
+                is_us_enclave = cur_idc in ("useast5", "useast8") or (
+                    not cur_idc and cur_reg in _US_ENCLAVE_REGIONS
+                )
+                if (
+                    is_us_enclave
+                    and "mssdk" in discovered
+                    and not discovered["mssdk"].endswith(".tiktokv.us")
+                ):
+                    discovered = {k: v for k, v in discovered.items() if k != "mssdk"}
                 self._tnc_host_map.update(discovered)
         return {
             "status_code": status_code,
@@ -1754,9 +1774,12 @@ class TikTokSDK:
 
     @property
     def effective_log_host(self) -> str:
-        """Resolve regional log gateway (`log16-normal-no1a.tiktokv.eu` for EU Clover `no1a`/EMEA, `api16-normal-useast5.tiktokv.us` for US TDS, `log-va.tiktokv.com` for APAC/Global) to prevent `HTTP 403 tt_block=2022` cross-perimeter blocks."""
+        """Resolve regional log gateway (`log16-normal-no1a.tiktokv.eu` for EU Clover `no1a`/EMEA, `log16-normal-useast5.tiktokv.us` for US TDS, `log-va.tiktokv.com` for APAC/Global) to prevent `HTTP 403 tt_block=2022` cross-perimeter blocks."""
         if self.log_host and self.log_host != DEFAULT_LOG_HOST.rstrip("/"):
             return self.log_host
+        tnc_log = self._tnc_host_map.get("log", "")
+        if tnc_log:
+            return tnc_log
         cookies = {**self.client.export_cookies(), **self.cookie_jar.export_dict()}
         idc = self._store_idc or cookies.get("store-idc", "")
         return resolve_regional_host(region=self.profile.region, store_idc=idc, host_type="log")

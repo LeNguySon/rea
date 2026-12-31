@@ -140,6 +140,77 @@ class TestUpstreamProxyDeviceSync(unittest.TestCase):
             HOST_AMER_USEAST1A,
         )
 
+    def test_us_enclave5_log_host_tnc_mssdk_guard_and_log_settings_40006(self) -> None:
+        from unittest.mock import patch
+        from src.api_catalog import HOST_LOG_US_ENCLAVE5, HOST_MSSDK_AMER_USEAST5, resolve_regional_host
+        from src.device_register import DeviceRegistrationResult, generate_realistic_device
+        from src.device_store import DeviceStore
+        from src.protocols import ApiResponse
+        from src.risk_monitor import RiskMonitor
+        from src.sdk import TikTokSDK
+
+        self.assertEqual(HOST_LOG_US_ENCLAVE5, "https://log16-normal-useast5.tiktokv.us")
+        self.assertEqual(resolve_regional_host(region="US", store_idc="useast5", host_type="log"), HOST_LOG_US_ENCLAVE5)
+        self.assertEqual(resolve_regional_host(region="US", store_idc="useast8", host_type="log"), HOST_LOG_US_ENCLAVE5)
+        self.assertEqual(resolve_regional_host(region="US", store_idc="", host_type="log"), HOST_LOG_US_ENCLAVE5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "us5.sqlite"
+            store = DeviceStore(db)
+            prof = generate_realistic_device(region="US", seed="us5_log_tnc")
+            reg = DeviceRegistrationResult(
+                device_id="7497000000000000901",
+                install_id="7497000000000000902",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+                store_idc="useast5",
+                store_country="us",
+            )
+            store.save(prof, reg)
+            sdk = TikTokSDK.from_store(
+                region="US",
+                db_path=db,
+                device_id=reg.device_id,
+                use_unidbg=False,
+                fallback_python=True,
+            )
+            self.assertEqual(sdk.effective_log_host, HOST_LOG_US_ENCLAVE5)
+            tnc_resp = ApiResponse(
+                status_code=200,
+                url="https://tnc16-normal-useast5.tiktokv.us/get_domains/v5/",
+                headers={"x-ss-etag": "etag-us5", "x-tt-tnc-config": "epoch:1"},
+                body=b"",
+                json_data={
+                    "data": {
+                        "ttnet_dispatch_actions": [
+                            {
+                                "param": {
+                                    "strategy_info": {
+                                        "api-va.tiktokv.com": "api16-normal-useast5.tiktokv.us",
+                                        "log-va.tiktokv.com": "log16-normal-useast5.tiktokv.us",
+                                        "mssdk-va.tiktokv.com": "mssdk22-normal.tiktokv.com",
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                },
+            )
+            with patch.object(sdk, "call_catalog", return_value=tnc_resp):
+                sdk.discover_tnc_domains()
+            self.assertEqual(sdk.effective_log_host, "https://log16-normal-useast5.tiktokv.us")
+            self.assertEqual(sdk.effective_mssdk_host, HOST_MSSDK_AMER_USEAST5)
+
+            mon = RiskMonitor(store)
+            log_403 = ApiResponse(
+                status_code=403,
+                url="https://log16-normal-useast5.tiktokv.us/service/2/log_settings/",
+                headers={},
+                body=b'{"code":40006,"message":"no schema found"}',
+                json_data={"code": 40006, "message": "no schema found"},
+            )
+            self.assertEqual(mon.check_response(log_403, reg.device_id, endpoint="/service/2/log_settings/"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

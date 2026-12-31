@@ -64,6 +64,7 @@ HOST_PASSPORT_API: Final[str] = "https://api.tiktokv.com"
 HOST_PASSPORT_VA: Final[str] = "https://api-va.tiktokv.com"
 HOST_LOG_VA: Final[str] = "https://log-va.tiktokv.com"
 HOST_LOG_USEAST2A: Final[str] = "https://log16-normal-c-useast2a.tiktokv.com"
+HOST_LOG_US_ENCLAVE5: Final[str] = "https://log16-normal-useast5.tiktokv.us"
 HOST_LOG_EU_CLOVER_NO1A: Final[str] = "https://log16-normal-no1a.tiktokv.eu"
 HOST_WEBCAST_USEAST1A: Final[str] = "https://webcast16-normal-c-useast1a.tiktokv.com"
 HOST_WEBCAST_EU_NO1A: Final[str] = "https://webcast16-normal-no1a.tiktokv.eu"
@@ -115,12 +116,14 @@ def resolve_regional_host(region: str = "US", store_idc: str = "", host_type: st
             return HOST_LOG_EU_CLOVER_NO1A
         if idc in _US_EAST2_IDCS:
             return HOST_LOG_USEAST2A
+        if idc in ("useast5", "useast8"):
+            return HOST_LOG_US_ENCLAVE5
         if idc in _US_ENCLAVE_IDCS:
-            return HOST_US_ENCLAVE5
+            return HOST_LOG_VA
         if not idc and reg in _EMEA_COUNTRIES:
             return HOST_LOG_EU_CLOVER_NO1A
         if not idc and reg in _US_ENCLAVE_REGIONS:
-            return HOST_US_ENCLAVE5
+            return HOST_LOG_US_ENCLAVE5
         return HOST_LOG_VA
     if ht == "search":
         if idc in _EU_IDCS or (not idc and reg in _EMEA_COUNTRIES):
