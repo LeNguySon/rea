@@ -2966,6 +2966,7 @@ class UnidbgDaemonSupervisor:
                 "-XX:InitiatingHeapOccupancyPercent=45",
                 "-Dmetasec.pool.minIdle=2",
                 "-Dmetasec.pool.maxActive=4",
+                "-Dmetasec.sdi.backend=unicorn2",
                 "-jar",
                 str(self.jar_path),
                 str(self.port),

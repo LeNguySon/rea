@@ -228,8 +228,9 @@ public final class SdiHandshakeManager implements AutoCloseable {
         if ("dynarmic".equals(cfg) || "unicorn2".equals(cfg)) {
             return cfg;
         }
-        String normOs = osName == null ? "" : osName.toLowerCase(java.util.Locale.ROOT);
-        return normOs.contains("win") ? "dynarmic" : "unicorn2";
+        // Windows dynarmic backend aborts in dynarmic.cpp:481 on SdiHandshakeManager thread stack;
+        // default to unicorn2 across platforms so /ms/get_seed and /sdi/get_token run reliably.
+        return "unicorn2";
     }
 
     static int resolveWorkerSdk(DeviceProfileConfig profile) {
@@ -364,19 +365,22 @@ public final class SdiHandshakeManager implements AutoCloseable {
                 String workerBackend = resolveWorkerBackend(
                         System.getProperty("os.name", ""),
                         System.getProperty("metasec.sdi.backend", ""));
-                ProcessBuilder pb = new ProcessBuilder(
-                        javaExe,
-                        "-Xmx256m",
-                        "-XX:-CreateCoredumpOnCrash",
-                        "-XX:ErrorFile=" + workDir.resolve("hs_err_sdi.log"),
-                        "-Dmetasec.sdi.backend=" + workerBackend,
-                        "-Djava.io.tmpdir=" + workTmp,
-                        "-Djna.tmpdir=" + workTmp,
-                        "-cp",
-                        cp,
-                        SdiHandshakeManager.class.getName(),
-                        "--worker"
-                );
+                List<String> cmdArgs = new java.util.ArrayList<>();
+                cmdArgs.add(javaExe);
+                if (Runtime.version().feature() >= 21) {
+                    cmdArgs.add("--enable-native-access=ALL-UNNAMED");
+                }
+                cmdArgs.add("-Xmx256m");
+                cmdArgs.add("-XX:-CreateCoredumpOnCrash");
+                cmdArgs.add("-XX:ErrorFile=" + workDir.resolve("hs_err_sdi.log"));
+                cmdArgs.add("-Dmetasec.sdi.backend=" + workerBackend);
+                cmdArgs.add("-Djava.io.tmpdir=" + workTmp);
+                cmdArgs.add("-Djna.tmpdir=" + workTmp);
+                cmdArgs.add("-cp");
+                cmdArgs.add(cp);
+                cmdArgs.add(SdiHandshakeManager.class.getName());
+                cmdArgs.add("--worker");
+                ProcessBuilder pb = new ProcessBuilder(cmdArgs);
                 pb.redirectErrorStream(true);
                 Map<String, String> env = pb.environment();
                 env.remove("METASEC_INTERNAL_SECRET");
@@ -427,6 +431,10 @@ public final class SdiHandshakeManager implements AutoCloseable {
                 String line;
                 while (!cancelled.get() && (line = br.readLine()) != null) {
                     if (!line.startsWith(WORKER_EVENT_PREFIX)) {
+                        if (line.contains("MemoryWrite") || line.contains("FATAL")
+                                || line.contains("EXCEPTION") || line.contains("Error")) {
+                            System.err.println("[sdi-worker] " + line);
+                        }
                         continue;
                     }
                     JsonNode evt = JSON.readTree(line.substring(WORKER_EVENT_PREFIX.length()));
