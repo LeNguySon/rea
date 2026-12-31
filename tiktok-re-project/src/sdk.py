@@ -268,7 +268,24 @@ from .proxy_manager import (
     ProxyRecord,
     align_profile_with_proxy,
     redact_proxy_url,
+    validate_proxy_url,
 )
+
+
+def _proxy_urls_differ(proxy_a: str | None, proxy_b: str | None) -> bool:
+    raw_a = (proxy_a or "").strip()
+    raw_b = (proxy_b or "").strip()
+    if not raw_a and not raw_b:
+        return False
+    try:
+        norm_a = validate_proxy_url(raw_a) if raw_a else ""
+    except ValueError:
+        norm_a = raw_a
+    try:
+        norm_b = validate_proxy_url(raw_b) if raw_b else ""
+    except ValueError:
+        norm_b = raw_b
+    return norm_a != norm_b
 from .remote_mobile_signer import redact_lease_tokens
 from .risk_monitor import RiskMonitor
 from .legacy_cli_compat import (
@@ -623,6 +640,7 @@ class TikTokSDK:
         self._bd_kmsv = ""
         self._aweme_detail_cache: dict[str, dict[str, Any]] = {}
         self._user_unique_id_cache: dict[str, str] = {}
+        self._proxy_geo_aligned: bool = False
         raw_last_seen = str(persisted_state.last_seen_aweme_id if persisted_state else "").strip()
         self._last_seen_aweme_id: str = "" if raw_last_seen == "7290123456789012345" else raw_last_seen
         self.packet_pipeline = PolymorphicPacketPipeline(include_defaults=True)
@@ -690,7 +708,7 @@ class TikTokSDK:
         )
         if persisted is not None:
             ecdsa_hex = store.ensure_ecdsa_key(persisted.registration.device_id)
-            return cls(
+            sdk = cls(
                 profile=persisted.profile,
                 registration=persisted.registration,
                 store=store,
@@ -702,6 +720,13 @@ class TikTokSDK:
                 ecdsa_private_key_hex=ecdsa_hex,
                 persisted_state=persisted,
             )
+            if proxy and _proxy_urls_differ(proxy, persisted.proxy):
+                auto_probe_reused = bool(
+                    auto_register
+                    and not MobileCarrierProxySynchronizer.proxy_url_has_explicit_region_or_carrier_hint(proxy)
+                )
+                sdk.sync_proxy_hardware(proxy, probe_live=auto_probe_reused, persist=True)
+            return sdk
 
         target_region = extract_region_from_proxy_url(proxy, default_region=region) if proxy else region
         effective_seed = (seed or "").strip() or ((device_id or "").strip() or None)
@@ -801,7 +826,7 @@ class TikTokSDK:
         request_tag = str(req_obj.get("request_tag") or "").strip()
         body_b64 = str(req_obj.get("body_b64") or "")
         parsed = urllib.parse.urlsplit(raw_url)
-        allowed_paths = ("/ms/get_seed", "/sdi/get_token", "/common_config/v1/info", "/ri/report")
+        allowed_paths = ("/ms/get_seed", "/sdi/get_token", "/common_config/v1/info", "/ms/dyn/task", "/ms/dyn/report", "/ri/report")
         if (
             parsed.scheme.lower() != "https"
             or not is_allowed_tiktok_hostname(parsed.hostname or "", allow_loopback=False)
@@ -825,8 +850,8 @@ class TikTokSDK:
         *,
         force: bool = False,
         include_ri_report: bool = True,
-        timeout: float = 15.0,
-        max_steps: int = 6,
+        timeout: float = 25.0,
+        max_steps: int = 10,
     ) -> str:
         if not force and self._sec_device_token:
             return self._sec_device_token
@@ -847,6 +872,7 @@ class TikTokSDK:
         )
         handshake_token = str(res.get("handshake_token") or res.get("handshake_id") or "").strip()
         endpoint_url = str(res.get("endpoint_url") or "").strip()
+        last_worker_err = str(res.get("error") or "").strip()
         for _ in range(max(1, int(max_steps))):
             self._persist_valid_sec_device_token(res.get("sec_device_token"))
             if res.get("done"):
@@ -858,7 +884,7 @@ class TikTokSDK:
             status_code = int(resp.status_code or 0)
             if not (100 <= status_code <= 599):
                 break
-            raw_resp = bytes(resp.body or b"")[:65_536]
+            raw_resp = bytes(resp.body or b"")[:262_144]
             res = sdi_handshake_continue(
                 handshake_token=handshake_token,
                 status_code=status_code,
@@ -869,7 +895,14 @@ class TikTokSDK:
             )
             handshake_token = str(res.get("handshake_token") or res.get("handshake_id") or handshake_token).strip()
             endpoint_url = str(res.get("endpoint_url") or endpoint_url).strip()
+            if res.get("error"):
+                last_worker_err = str(res.get("error")).strip()
         self._persist_valid_sec_device_token(res.get("sec_device_token"))
+        if not self._sec_device_token and last_worker_err:
+            logging.getLogger(__name__).warning(
+                "SDI handshake worker error: %s",
+                redact_lease_tokens(redact_proxy_url(last_worker_err)),
+            )
         return self._sec_device_token
 
     @property
@@ -1328,6 +1361,7 @@ class TikTokSDK:
         6. `POST /service/2/app_log/` (cold-start `launch` with 6-DoF gravity tilt + `feed_show` -> `video_play` -> `play_time` -> `slide_slip`)
         """
         summary: dict[str, Any] = {"device_id": self.device_id, "steps": {}}
+        degraded_steps: list[str] = []
         try:
             tnc_res = self.discover_tnc_domains()
             summary["steps"]["tnc_get_domains_v5"] = tnc_res.get("status_code", 0)
@@ -1348,13 +1382,18 @@ class TikTokSDK:
             try:
                 tok = self.fetch_sec_device_token()
                 summary["steps"]["sdi_get_token"] = bool(tok)
+                if not tok:
+                    logging.getLogger(__name__).warning(
+                        "sdi_get_token returned empty sec_device_token during bootstrap"
+                    )
+                    degraded_steps.append("sdi_get_token")
             except Exception as exc:
-                logging.getLogger(__name__).debug(
-                    "fetch_sec_device_token skipped during bootstrap: %s",
+                logging.getLogger(__name__).warning(
+                    "fetch_sec_device_token degraded during bootstrap: %s",
                     redact_lease_tokens(redact_proxy_url(str(exc))),
                 )
                 summary["steps"]["sdi_get_token"] = False
-        degraded_steps: list[str] = []
+                degraded_steps.append("sdi_get_token")
         r_set: ApiResponse | None = None
         for attempt in range(2):
             try:
@@ -1384,14 +1423,18 @@ class TikTokSDK:
                 degraded_steps.append("settings_v3")
                 break
         summary["steps"]["settings_v3"] = r_set.status_code if r_set is not None else 0
-        if degraded_steps:
-            summary["degraded_steps"] = degraded_steps
 
         r_log = self.log_settings()
         summary["steps"]["log_settings"] = r_log.status_code
 
         r_cmpl = self.compliance_settings()
         summary["steps"]["cmpl_settings"] = r_cmpl.status_code
+        if int(r_cmpl.status_code or 0) != 200:
+            logging.getLogger(__name__).warning(
+                "cmpl_settings degraded during bootstrap: status=%s",
+                r_cmpl.status_code,
+            )
+            degraded_steps.append("cmpl_settings")
 
         if sanitize_real_device_token(
             self._device_token,
@@ -1409,6 +1452,9 @@ class TikTokSDK:
 
         r_app = self.send_browsing_precondition()
         summary["steps"]["app_log_precondition"] = r_app.status_code
+
+        if degraded_steps:
+            summary["degraded_steps"] = degraded_steps
 
         if self.store is not None and self.device_id:
             new_score = self.store.update_trust(
@@ -1505,11 +1551,11 @@ class TikTokSDK:
                 return
             if not host.endswith((".tiktokv.com", ".tiktokv.eu", ".tiktokv.us")):
                 return
-            if host.startswith("mssdk"):
+            if host.startswith("mssdk") and "-normal" in host:
                 role = "mssdk"
-            elif host.startswith("log"):
+            elif host.startswith("log") and "-normal-" in host:
                 role = "log"
-            elif host.startswith("api"):
+            elif host.startswith("api") and "-normal-" in host:
                 role = "api"
             else:
                 return
@@ -1894,9 +1940,17 @@ class TikTokSDK:
             host=self.effective_log_host,
         )
 
-    def reinstall_clear(self, *, encrypt_body: bool = True) -> DeviceRegistrationResult:
+    def reinstall_clear(
+        self,
+        *,
+        encrypt_body: bool = True,
+        probe_live: bool = False,
+    ) -> DeviceRegistrationResult:
         """Simulate Android pm clear / reinstall: preserve openudid + hardware, rotate cdid + clientudid, re-register."""
+        persisted_proxy = ""
         if self.store is not None and self.device_id:
+            persisted = self.store.get(self.device_id)
+            persisted_proxy = (persisted.proxy if persisted is not None else "") or ""
             self.profile = self.store.prepare_reinstall(self.device_id)
         else:
             from dataclasses import replace
@@ -1906,6 +1960,8 @@ class TikTokSDK:
                 cdid=str(uuid.uuid4()),
                 clientudid=str(uuid.uuid4()),
             )
+        if self.proxy and (probe_live or _proxy_urls_differ(self.proxy, persisted_proxy)):
+            self.sync_proxy_hardware(self.proxy, probe_live=probe_live, persist=False)
         self.client.device_id = ""
         self.client.iid = ""
         return self.register(activate=True, encrypt_body=encrypt_body, persist=True)
@@ -2603,6 +2659,7 @@ class TikTokSDK:
                 carrier_hint=carrier_hint or self.profile.carrier,
                 probe_live=False,
             )
+        self._proxy_geo_aligned = bool(probe_live or getattr(net_prof, "egress_ip", ""))
         return net_prof
 
     def align_proxy_and_warn_geo(self, proxy_url: str) -> ProxyNetworkProfile:
@@ -2612,6 +2669,7 @@ class TikTokSDK:
         region, since the proxy still masks the real IP."""
         intended = (self.profile.region or "").upper()
         net_prof = self.sync_proxy_hardware(proxy_url, probe_live=True, persist=True)
+        self._proxy_geo_aligned = True
         egress = (net_prof.region or "").upper()
         if net_prof.egress_ip and egress and intended and egress != intended:
             logging.getLogger("tiktok_sdk.credential_login").warning(
@@ -4537,6 +4595,7 @@ class TikTokSDK:
             and not (spec.requires_auth and str(low_resp_hdrs.get("tt_orcas_res") or "").strip() == "1")
             and (
                 resp.status_code in (502, 503, 504)
+                or (resp.status_code == 403 and str(low_resp_hdrs.get("tt_block") or "").strip() == "2022")
                 or (spec.host_type == "search" and resp.status_code == 403)
                 or (
                     resp.status_code == 200

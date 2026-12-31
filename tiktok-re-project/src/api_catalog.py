@@ -165,6 +165,8 @@ def resolve_regional_host(region: str = "US", store_idc: str = "", host_type: st
         return HOST_APAC_ALISG
     if idc in _US_EAST2_IDCS:
         return HOST_AMER_USEAST2A
+    if idc in ("useast5", "useast8"):
+        return HOST_US_ENCLAVE5
     if idc in _US_ENCLAVE_IDCS:
         return HOST_AMER_USEAST1A
     if reg in _APAC_COUNTRIES:
@@ -388,7 +390,7 @@ class Endpoints:
     PASSPORT_EMAIL_BIND = "/passport/email/bind/"
     PASSPORT_EMAIL_CHANGE = "/passport/email/change/"
     PASSPORT_EMAIL_VERIFY = "/passport/email/verify/"
-    PASSPORT_USER_CHECK_EMAIL_REGISTERED = "/passport/user/check_email_registered/"
+    PASSPORT_USER_CHECK_EMAIL_REGISTERED = "/passport/user/check_email_registered"
     PASSPORT_PASSWORD_RESET_BY_EMAIL_TICKET = "/passport/password/reset_by_email_ticket/"
     PASSPORT_PASSWORD_RESET_BY_TICKET = "/passport/password/reset_by_ticket/"
     PASSPORT_PASSWORD_FORCED_RESET_BY_EMAIL_TICKET = "/passport/password/forced_reset_by_email_ticket/"
