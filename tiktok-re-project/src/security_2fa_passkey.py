@@ -846,6 +846,7 @@ def run_account_security_action(
                     code_reg,
                 ),
             }
+        _ensure_sdk_ticket_guard(sdk)
         totp_code = generate_totp_code(totp_secret)
         resp_bind = sdk.call_catalog(
             "passport_totp_bind_verify",

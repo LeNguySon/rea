@@ -248,6 +248,10 @@ def test_real_phone_poco_f5_wire_parity_for_2fa_and_fido2() -> None:
 
     assert "/passport/shark/safe_verify/verification_manage" in TOKEN_GUARD_CONFIG_PATHS
     assert "/passport/totp/register/v2" in TOKEN_GUARD_CONFIG_PATHS
+    assert "/passport/totp/bind_verify" in TOKEN_GUARD_CONFIG_PATHS
+    assert "/passport/totp/verify" in TOKEN_GUARD_CONFIG_PATHS
+    assert "/passport/totp/status" in TOKEN_GUARD_CONFIG_PATHS
+    assert "/passport/totp/update" in TOKEN_GUARD_CONFIG_PATHS
 
     sdk = TikTokSDK(use_unidbg=False, fallback_python=True)
     sdk._sync_identity(
@@ -414,6 +418,8 @@ def test_real_phone_poco_f5_wire_parity_for_2fa_and_fido2() -> None:
         bind_form = parse_qs(bind_req["body"].decode("utf-8"))
         assert bind_form["aid"] == ["1233"]
         assert len(bind_form["code"][0]) == 6 and bind_form["code"][0].isdigit()
+        assert bind_req["headers"].get("tt-ticket-guard-version") == "3"
+        assert bind_req["headers"].get("tt-ticket-guard-client-data")
         assert "mix_mode" not in bind_form
         assert "verify_ticket" not in bind_form
 
