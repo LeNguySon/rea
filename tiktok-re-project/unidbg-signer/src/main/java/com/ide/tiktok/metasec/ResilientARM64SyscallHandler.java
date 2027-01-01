@@ -76,6 +76,7 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
     private final Map<Integer, String> threadNames = new ConcurrentHashMap<>();
     private volatile long requestJitterUs = 0L;
     private volatile DeviceProfileConfig profile;
+    private volatile UnidbgAuditTraceLogger auditLogger;
 
     public ResilientARM64SyscallHandler(SvcMemory svcMemory, DeviceProfileConfig initialProfile) {
         super(svcMemory);
@@ -85,6 +86,10 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
 
     public ResilientARM64SyscallHandler(SvcMemory svcMemory) {
         this(svcMemory, DeviceProfileConfig.loadDefault());
+    }
+
+    public void setAuditLogger(UnidbgAuditTraceLogger logger) {
+        this.auditLogger = logger;
     }
 
     public void setProfile(DeviceProfileConfig updated) {
@@ -170,6 +175,10 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
             }
             if (clkId == 0 || clkId == 5) {
                 long[] secUs = resolveWallSecAndMicros(p);
+                UnidbgAuditTraceLogger log = this.auditLogger;
+                if (log != null) {
+                    log.emitSyscall("clock_gettime", Map.of("clk_id", clkId, "emu_epoch_sec", secUs[0]));
+                }
                 return writeTimeSpecNs(backend, tp, secUs[0], secUs[1] * 1_000L);
             }
             return false;
@@ -178,6 +187,10 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
             UnidbgPointer tv = ctx.getPointerArg(0);
             if (tv != null) {
                 long[] secUs = resolveWallSecAndMicros(p);
+                UnidbgAuditTraceLogger log = this.auditLogger;
+                if (log != null) {
+                    log.emitSyscall("gettimeofday", Map.of("emu_epoch_sec", secUs[0]));
+                }
                 ByteBuffer bb = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
                 bb.putLong(secUs[0]).putLong(secUs[1]);
                 tv.write(0, bb.array(), 0, 16);
@@ -487,15 +500,20 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
             return -1;
         }
         DeviceProfileConfig p = currentProfile();
+        String kernelRelease = p.kernelVersion != null && !p.kernelVersion.isEmpty()
+                ? p.kernelVersion
+                : "6.1.57-android14-11-g8d713f9e-ab11428910";
         writeUtsField(buf, 0, "Linux");
         writeUtsField(buf, 1, "localhost");
-        writeUtsField(buf, 2, p.kernelVersion != null && !p.kernelVersion.isEmpty()
-                ? p.kernelVersion
-                : "6.1.57-android14-11-g8d713f9e-ab11428910");
+        writeUtsField(buf, 2, kernelRelease);
         writeUtsField(buf, 3, formatKernelVersionHeader(p));
         writeUtsField(buf, 4, p.cpuArch != null && !p.cpuArch.isEmpty() ? p.cpuArch : "aarch64");
         writeUtsField(buf, 5, "localdomain");
         this.unameInterceptCount.incrementAndGet();
+        UnidbgAuditTraceLogger log = this.auditLogger;
+        if (log != null) {
+            log.emitSyscall("uname", Map.of("release", kernelRelease));
+        }
         return 0;
     }
 
@@ -520,10 +538,12 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
     protected long ptrace(Emulator<?> emulator) {
         this.ptraceInterceptCount.incrementAndGet();
         int request = emulator.getContext().getIntArg(0);
-        if (request == 0) {
-            return tracemeCalled.compareAndSet(false, true) ? 0L : -1L;
+        long ret = (request == 0) ? (tracemeCalled.compareAndSet(false, true) ? 0L : -1L) : -1L;
+        UnidbgAuditTraceLogger log = this.auditLogger;
+        if (log != null) {
+            log.emitSyscall("ptrace", Map.of("request", request, "handled", true, "ret", ret));
         }
-        return -1L;
+        return ret;
     }
 
     @Override

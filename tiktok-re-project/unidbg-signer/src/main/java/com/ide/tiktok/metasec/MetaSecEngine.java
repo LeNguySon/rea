@@ -119,6 +119,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     private final NativeMemoryGuard memoryGuard;
     private final NpthDlVirtualModule npthDlModule;
     private final ModularJniRouter jniRouter;
+    private final UnidbgAuditTraceLogger auditLogger;
     private final ApkVersionSignatureSpec.Spec soSpec;
     private final ApkVersionSignatureSpec.ElfRwWindow rwWindow;
     private final AtomicLong invocationCount = new AtomicLong(0);
@@ -223,6 +224,8 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         this.unicornActive = !dynarmicAttached;
         this.unicornBackend = IS_WINDOWS && !dynarmicAttached;
         this.lockUnicorn();
+        boolean initOk = false;
+        UnidbgAuditTraceLogger createdLogger = null;
         try {
             builder.setProcessName(this.activeProfile.packageName);
             this.emulator = builder.build();
@@ -233,7 +236,21 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     (LibraryResolver) new AslrRuntimeSupport.SdkAlignedAndroidResolver(this.libraryResolverSdk));
 
             // Phase 3.2: Install Virtual File System IOResolver & SystemPropertyHook
+            createdLogger = UnidbgAuditTraceLogger.fromSystemProperty(
+                    () -> this.activeSessionScopeKey,
+                    () -> {
+                        String override = System.getProperty("metasec.audit.profile_id", "").trim();
+                        if (!override.isEmpty()) {
+                            return override;
+                        }
+                        return this.activeProfile != null ? this.activeProfile.model : "";
+                    });
+            this.auditLogger = createdLogger;
+            if (this.syscallHandler != null) {
+                this.syscallHandler.setAuditLogger(this.auditLogger);
+            }
             this.vfsResolver = new SandboxVfsResolver(this.activeProfile);
+            this.vfsResolver.setAuditLogger(this.auditLogger);
             this.emulator.getSyscallHandler().addIOResolver(
                     SandboxVfsResolver.createAndroidFilesIoResolver(
                             this.workDir,
@@ -269,6 +286,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     .install(new SystemServicesJniTemplate())
                     .install(new HardwareSensorsAndDisplayJniTemplate())
                     .install(new MetaSecBridgeJniTemplate());
+            this.jniRouter.setAuditLogger(this.auditLogger);
             this.vm.setJni(this.jniRouter);
             this.vm.setVerbose(Boolean.getBoolean("metasec.verbose"));
 
@@ -366,7 +384,11 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                 throw new IllegalStateException("initial worker CoW arena reset failed");
             }
             this.invocationCount.set(0L);
+            initOk = true;
         } finally {
+            if (!initOk && createdLogger != null) {
+                createdLogger.close();
+            }
             this.unlockUnicorn();
         }
     }
@@ -1606,6 +1628,9 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                 try {
                     this.emulator.close();
                 } catch (Exception ignored) {
+                }
+                if (this.auditLogger != null) {
+                    this.auditLogger.close();
                 }
             }
         } finally {

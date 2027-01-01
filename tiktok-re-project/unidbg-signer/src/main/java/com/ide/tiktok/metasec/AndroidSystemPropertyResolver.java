@@ -63,6 +63,9 @@ public final class AndroidSystemPropertyResolver {
             case "gsm.sim.operator.numeric", "gsm.operator.numeric" -> prof.simOperator;
             case "gsm.sim.operator.alpha", "gsm.operator.alpha" -> prof.networkOperatorName;
             case "gsm.sim.operator.iso-country", "gsm.operator.iso-country" -> prof.simCountryIso;
+            case "net.dns1" -> "8.8.8.8";
+            case "net.dns2" -> "1.1.1.1";
+            case "http.proxyHost", "http.proxyPort", "https.proxyHost", "https.proxyPort" -> null;
             case "ro.serialno", "ro.boot.serialno" -> prof.effectiveHardwareSerial();
             case "ro.mediatek.platform" -> (prof.board != null && prof.board.toLowerCase(Locale.ROOT).startsWith("mt")) ? prof.board : "";
             case "ro.arch" -> SocHardwareSpec.exynosArchProp(prof);

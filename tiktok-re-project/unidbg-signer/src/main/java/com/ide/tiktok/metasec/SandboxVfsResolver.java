@@ -45,6 +45,7 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
     private volatile long loadedModuleSize = 0x204000L;
     private volatile Emulator<?> boundEmulator;
     private volatile NpthDlVirtualModule npthDlModule;
+    private volatile UnidbgAuditTraceLogger auditLogger;
     private final AtomicLong interceptedReadCount = new AtomicLong(0);
     private final Map<String, Long> pathHitCounts = new ConcurrentHashMap<>();
     private final Map<String, MemoryBlock> propSlots = new ConcurrentHashMap<>();
@@ -64,6 +65,10 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
 
     public void setNpthDlModule(NpthDlVirtualModule npth) {
         this.npthDlModule = npth;
+    }
+
+    public void setAuditLogger(UnidbgAuditTraceLogger logger) {
+        this.auditLogger = logger;
     }
 
     public long getLoadedModuleBase() {
@@ -178,6 +183,10 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             cleanProc = "/";
         }
         if (isBlockedAntiVmPath(cleanProc)) {
+            UnidbgAuditTraceLogger log = this.auditLogger;
+            if (log != null) {
+                log.emitIo(cleanProc, oflags, false, null);
+            }
             return FileResult.failed(2);
         }
         FileResult<AndroidFileIO> dirHit = resolveVirtualDirectory(cleanProc, oflags);
@@ -238,6 +247,8 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             case "/proc/mounts" -> buildProcMounts();
             case "/proc/net/unix" -> buildProcNetUnix(this.profile);
             case "/proc/net/tcp", "/proc/net/tcp6" -> buildProcNetTcp();
+            case "/proc/net/route" -> buildProcNetRoute();
+            case "/proc/net/dev" -> buildProcNetDev();
             case "/proc/uptime" -> String.format(Locale.ROOT, "%.2f %.2f\n",
                     this.profile.effectiveBootUptimeMs() / 1000.0,
                     (this.profile.effectiveBootUptimeMs() / 1000.0) * 2.1).getBytes(StandardCharsets.UTF_8);
@@ -260,9 +271,26 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
         if (content != null) {
             this.interceptedReadCount.incrementAndGet();
             this.pathHitCounts.merge(norm, 1L, Long::sum);
+            UnidbgAuditTraceLogger log = this.auditLogger;
+            if (log != null) {
+                String preview = shouldPreviewAuditPath(norm)
+                        ? new String(content, StandardCharsets.UTF_8) : null;
+                log.emitIo(norm, oflags, true, preview);
+            }
             return FileResult.success(new ByteArrayFileIO(oflags, norm, content));
         }
         return null;
+    }
+
+    private static boolean shouldPreviewAuditPath(String norm) {
+        return "/proc/self/maps".equals(norm)
+                || "/proc/self/task/maps".equals(norm)
+                || "/proc/self/status".equals(norm)
+                || "/proc/self/mountinfo".equals(norm)
+                || "/proc/mounts".equals(norm)
+                || "/proc/net/route".equals(norm)
+                || "/proc/net/dev".equals(norm)
+                || "/sys/fs/selinux/enforce".equals(norm);
     }
 
     private FileResult<AndroidFileIO> resolveVirtualDirectory(String cleanProc, int oflags) {
@@ -379,6 +407,21 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                 .getBytes(StandardCharsets.UTF_8);
     }
 
+    private static byte[] buildProcNetRoute() {
+        return ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+                + "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n"
+                + "wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n")
+                .getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static byte[] buildProcNetDev() {
+        return ("Inter-|   Receive                                                |  Transmit\n"
+                + " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+                + "    lo:  102400     512    0    0    0     0          0         0   102400     512    0    0    0     0       0          0\n"
+                + " wlan0: 9841200    8420    0    0    0     0          0        12  2418900    4110    0    0    0     0       0          0\n")
+                .getBytes(StandardCharsets.UTF_8);
+    }
+
     public static byte[] buildProcVersion(DeviceProfileConfig p) {
         String kVer = (p.kernelVersion == null || p.kernelVersion.isEmpty())
                 ? "6.1.57-android14-11-g8d713f9e-ab11428910"
@@ -404,7 +447,12 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
 
     @Override
     public String getProperty(String key) {
-        return AndroidSystemPropertyResolver.resolve(this.profile, key, "");
+        String val = AndroidSystemPropertyResolver.resolve(this.profile, key, "");
+        UnidbgAuditTraceLogger log = this.auditLogger;
+        if (log != null) {
+            log.emitProperty(key, val);
+        }
+        return val;
     }
 
     public static byte[] buildProcMeminfo(DeviceProfileConfig p) {

@@ -8,7 +8,10 @@ import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.VM;
 import com.github.unidbg.linux.android.dvm.VaList;
 import com.github.unidbg.linux.android.dvm.VarArg;
+import com.ide.tiktok.metasec.UnidbgAuditTraceLogger;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -58,6 +61,7 @@ public final class ModularJniRouter extends AbstractJni {
     private final AtomicLong superDelegatedCount = new AtomicLong(0);
     private final AtomicLong unhandledErrorCount = new AtomicLong(0);
     private final List<String> unhandledSignatures = new CopyOnWriteArrayList<>();
+    private volatile UnidbgAuditTraceLogger auditLogger;
 
     private final Map<String, NamedHandler<StaticFieldHandler<DvmObject<?>>>> staticObjFields = new LinkedHashMap<>();
     private final Map<String, NamedHandler<StaticFieldHandler<Integer>>> staticIntFields = new LinkedHashMap<>();
@@ -94,6 +98,82 @@ public final class ModularJniRouter extends AbstractJni {
         return this;
     }
 
+    public void setAuditLogger(UnidbgAuditTraceLogger logger) {
+        this.auditLogger = logger;
+    }
+
+    private static Object safeJniValue(DvmObject<?> obj) {
+        if (obj == null) {
+            return null;
+        }
+        Object v = obj.getValue();
+        if (v == null || v instanceof Boolean || v instanceof Number) {
+            return v;
+        }
+        if (v instanceof String s) {
+            return s;
+        }
+        return obj.getObjectType() != null ? obj.getObjectType().getClassName() : v.getClass().getSimpleName();
+    }
+
+    private void emitJniIfEnabled(String op, String signature, Integer arg0, Object value, String error) {
+        emitJniIfEnabled(op, signature, arg0, null, value, error);
+    }
+
+    private void emitJniIfEnabled(
+            String op, String signature, Integer arg0, Map<String, Object> extra, Object value, String error) {
+        UnidbgAuditTraceLogger log = this.auditLogger;
+        if (log != null) {
+            log.emitJni(op, signature, arg0, extra, value, error);
+        }
+    }
+
+    private Map<String, Object> extractSettingsKeyExtra(String signature, VarArg args) {
+        if (this.auditLogger == null || args == null || signature == null) {
+            return null;
+        }
+        if (!signature.contains("Settings$") || !signature.contains("->getInt(")
+                || !signature.contains("Ljava/lang/String;")) {
+            return null;
+        }
+        try {
+            DvmObject<?> keyObj = args.getObjectArg(1);
+            if (keyObj != null && keyObj.getValue() instanceof String key && !key.isEmpty()) {
+                return Map.of("arg1", key);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private Map<String, Object> extractPackageCertShaExtra(String signature) {
+        if (this.auditLogger == null || signature == null || !signature.contains("getPackageInfo")) {
+            return null;
+        }
+        try {
+            String hex = this.ctx.profile().apkSignatureHex;
+            if (hex != null && !hex.isBlank()) {
+                byte[] der = HexFormat.of().parseHex(hex.trim());
+                byte[] digest = MessageDigest.getInstance("SHA-256").digest(der);
+                return Map.of("cert_sha256", HexFormat.of().formatHex(digest));
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private Integer extractTransportArg0(String signature, VarArg args) {
+        if (this.auditLogger == null || args == null || signature == null
+                || !signature.contains("hasTransport(I)")) {
+            return null;
+        }
+        try {
+            return args.getIntArg(0);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private void recordHit(String templateName) {
         this.totalHits.incrementAndGet();
         this.hitsByTemplate.computeIfAbsent(templateName, k -> new AtomicLong(0)).incrementAndGet();
@@ -104,6 +184,7 @@ public final class ModularJniRouter extends AbstractJni {
         if (signature != null && this.unhandledSignatures.size() < MAX_RECORDED_UNHANDLED && !this.unhandledSignatures.contains(signature)) {
             this.unhandledSignatures.add(signature);
         }
+        emitJniIfEnabled("unhandled", signature, null, null, "UnsupportedOperationException: unhandled");
     }
 
     private <R> R delegateToSuper(String signature, Supplier<R> call) {
@@ -388,6 +469,7 @@ public final class ModularJniRouter extends AbstractJni {
             JniDispatchResult<DvmObject<?>> res = nh.handler().handle(vm, dvmClass, signature, args);
             if (res.isHandled()) {
                 this.recordHit(nh.templateName());
+                emitJniIfEnabled("callStaticObjectMethod", signature, null, safeJniValue(res.getValue()), null);
                 return res;
             }
         }
@@ -396,6 +478,7 @@ public final class ModularJniRouter extends AbstractJni {
                 JniDispatchResult<DvmObject<?>> res = ph.handler().handle(vm, dvmClass, signature, args);
                 if (res.isHandled()) {
                     this.recordHit(ph.templateName());
+                    emitJniIfEnabled("callStaticObjectMethod", signature, null, safeJniValue(res.getValue()), null);
                     return res;
                 }
             }
@@ -422,11 +505,13 @@ public final class ModularJniRouter extends AbstractJni {
     }
 
     private JniDispatchResult<Integer> dispatchStaticInt(BaseVM vm, DvmClass dvmClass, String signature, VarArg args) {
+        Map<String, Object> extra = extractSettingsKeyExtra(signature, args);
         NamedHandler<StaticMethodHandler<Integer>> nh = this.staticIntMethods.get(signature);
         if (nh != null) {
             JniDispatchResult<Integer> res = nh.handler().handle(vm, dvmClass, signature, args);
             if (res.isHandled()) {
                 this.recordHit(nh.templateName());
+                emitJniIfEnabled("callStaticIntMethod", signature, null, extra, res.getValue(), null);
                 return res;
             }
         }
@@ -435,6 +520,7 @@ public final class ModularJniRouter extends AbstractJni {
                 JniDispatchResult<Integer> res = ph.handler().handle(vm, dvmClass, signature, args);
                 if (res.isHandled()) {
                     this.recordHit(ph.templateName());
+                    emitJniIfEnabled("callStaticIntMethod", signature, null, extra, res.getValue(), null);
                     return res;
                 }
             }
@@ -513,11 +599,13 @@ public final class ModularJniRouter extends AbstractJni {
     }
 
     private JniDispatchResult<DvmObject<?>> dispatchObjectMethod(BaseVM vm, DvmObject<?> dvmObject, String signature, VarArg args) {
+        Map<String, Object> extra = extractPackageCertShaExtra(signature);
         NamedHandler<InstanceMethodHandler<DvmObject<?>>> nh = this.objMethods.get(signature);
         if (nh != null) {
             JniDispatchResult<DvmObject<?>> res = nh.handler().handle(vm, dvmObject, signature, args);
             if (res.isHandled()) {
                 this.recordHit(nh.templateName());
+                emitJniIfEnabled("callObjectMethod", signature, null, extra, safeJniValue(res.getValue()), null);
                 return res;
             }
         }
@@ -526,6 +614,7 @@ public final class ModularJniRouter extends AbstractJni {
                 JniDispatchResult<DvmObject<?>> res = ph.handler().handle(vm, dvmObject, signature, args);
                 if (res.isHandled()) {
                     this.recordHit(ph.templateName());
+                    emitJniIfEnabled("callObjectMethod", signature, null, extra, safeJniValue(res.getValue()), null);
                     return res;
                 }
             }
@@ -617,11 +706,13 @@ public final class ModularJniRouter extends AbstractJni {
     }
 
     private JniDispatchResult<Boolean> dispatchBoolMethod(BaseVM vm, DvmObject<?> dvmObject, String signature, VarArg args) {
+        Integer arg0 = extractTransportArg0(signature, args);
         NamedHandler<InstanceMethodHandler<Boolean>> nh = this.boolMethods.get(signature);
         if (nh != null) {
             JniDispatchResult<Boolean> res = nh.handler().handle(vm, dvmObject, signature, args);
             if (res.isHandled()) {
                 this.recordHit(nh.templateName());
+                emitJniIfEnabled("callBooleanMethod", signature, arg0, res.getValue(), null);
                 return res;
             }
         }
@@ -630,6 +721,7 @@ public final class ModularJniRouter extends AbstractJni {
                 JniDispatchResult<Boolean> res = ph.handler().handle(vm, dvmObject, signature, args);
                 if (res.isHandled()) {
                     this.recordHit(ph.templateName());
+                    emitJniIfEnabled("callBooleanMethod", signature, arg0, res.getValue(), null);
                     return res;
                 }
             }
