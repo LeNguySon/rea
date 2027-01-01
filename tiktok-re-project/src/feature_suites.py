@@ -397,9 +397,13 @@ def _parse_idv_decision_header(headers: dict[str, Any] | None) -> dict[str, Any]
     return {
         "code": str(parsed.get("code") or "").strip(),
         "version": str(parsed.get("version") or "").strip(),
+        "type": str(parsed.get("type") or "").strip(),
+        "scene": str(parsed.get("scene") or "").strip(),
         "need_replay": bool(parsed.get("need_replay")),
         "has_url": bool(str(parsed.get("url") or "").strip()),
         "pt_present": bool(str(parsed.get("passport_ticket") or "").strip()),
+        "vt_present": bool(str(parsed.get("verify_ticket") or "").strip()),
+        "keys": sorted(str(k) for k in parsed.keys())[:20],
     }
 
 
@@ -3880,6 +3884,7 @@ class TikTokCredentialLoginOrchestrator:
             v_ticket = pwd_res.verify_ticket_2fa or str(inner.get("verify_ticket") or "").strip()
             nl_ticket = str(inner.get("not_login_ticket") or "").strip()
             is_true_2sv = int(pwd_res.error_code or 0) in TWO_STEP_ERROR_CODES
+            pwd_idv = pwd_res.idv_decision_conf if isinstance(pwd_res.idv_decision_conf, dict) else {}
             steps["1_password_login"] = {
                 "success": pwd_res.success,
                 "step": pwd_res.step,
@@ -3891,6 +3896,11 @@ class TikTokCredentialLoginOrchestrator:
                 "has_passport_ticket": bool(p_ticket),
                 "has_not_login_ticket": bool(nl_ticket),
                 "default_verify_way": str(inner.get("default_verify_way") or ""),
+                "idv_header_present": bool(pwd_idv),
+                "idv_code": str(pwd_idv.get("code") or ""),
+                "idv_need_replay": bool(pwd_idv.get("need_replay")),
+                "idv_type": str(pwd_idv.get("type") or ""),
+                "idv_keys": list(pwd_idv.get("keys") or []),
                 "data_keys": sorted(str(k) for k in inner.keys())[:20],
             }
             if pwd_res.challenge and pwd_res.challenge.is_challenge:
@@ -4281,6 +4291,9 @@ class TikTokCredentialLoginOrchestrator:
             "idv_header_present": bool(cl_idv),
             "idv_code": str(cl_idv.get("code") or ""),
             "idv_need_replay": bool(cl_idv.get("need_replay")),
+            "idv_type": str(cl_idv.get("type") or ""),
+            "idv_scene": str(cl_idv.get("scene") or ""),
+            "idv_keys": list(cl_idv.get("keys") or []),
             "default_verify_way": str(cl_inner.get("default_verify_way") or ""),
             "verify_ways": cl_verify_ways,
             "data_keys": sorted(str(k) for k in cl_inner.keys())[:20],

@@ -2933,7 +2933,10 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
                             {
                                 "code": "idv_email_risk",
                                 "need_replay": True,
+                                "type": "email_verify",
+                                "scene": "login_idv",
                                 "passport_ticket": "pt_secret_hdr_1",
+                                "verify_ticket": "vt_secret_hdr_1",
                                 "url": "https://verify.tiktok.com/idv?token=sec_tok_1",
                                 "version": "1",
                             }
@@ -2968,11 +2971,18 @@ class MobileNativeLoginAllMethodsTests(unittest.TestCase):
         self.assertTrue(step4_1["idv_header_present"])
         self.assertEqual(step4_1["idv_code"], "idv_email_risk")
         self.assertTrue(step4_1["idv_need_replay"])
+        self.assertEqual(step4_1["idv_type"], "email_verify")
+        self.assertEqual(step4_1["idv_scene"], "login_idv")
+        self.assertEqual(
+            step4_1["idv_keys"],
+            ["code", "need_replay", "passport_ticket", "scene", "type", "url", "verify_ticket", "version"],
+        )
         self.assertTrue(step4_1["pt_present"])
         self.assertTrue(step4_1["vt_present"])
         self.assertTrue(step4_1["desc_url_present"])
         serialized_1 = json.dumps(res1.flow_steps)
         self.assertNotIn("pt_secret_hdr_1", serialized_1)
+        self.assertNotIn("vt_secret_hdr_1", serialized_1)
         self.assertNotIn("pt_secret_body_1", serialized_1)
         self.assertNotIn("vt_secret_body_1", serialized_1)
         self.assertNotIn("sec_tok_1", serialized_1)
