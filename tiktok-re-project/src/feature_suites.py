@@ -9308,8 +9308,8 @@ def parse_mp4_box_metadata(video_path_or_bytes: str | Any) -> dict[str, int] | N
                 version = body[0]
                 if version == 0 and len(body) >= 20:
                     timescale, duration = struct.unpack(">II", body[12:20])
-                elif version == 1 and len(body) >= 28:
-                    timescale, duration = struct.unpack(">IQ", body[20:28])
+                elif version == 1 and len(body) >= 32:
+                    timescale, duration = struct.unpack(">IQ", body[20:32])
                 else:
                     continue
                 if timescale > 0 and duration > 0 and duration < (1 << 62):
@@ -9642,6 +9642,8 @@ def build_sanitize_command(
         "0:v:0",
         "-map",
         "0:a?",
+        "-sn",
+        "-dn",
     ]
     if unique_dna:
         gamma = round(random.uniform(0.99, 1.01), 3)
@@ -9677,7 +9679,7 @@ def build_sanitize_command(
     else:
         cmd.extend(["-c:v", "copy"])
 
-    if strip_sei:
+    if strip_sei and not unique_dna and not force_transcode:
         cmd.extend(["-bsf:v", "filter_units=remove_types=6"])
 
     if reencode_audio or unique_dna:
@@ -9754,15 +9756,28 @@ def sanitize_video_for_upload(
 
     os.close(fd)
     tmp_path = Path(tmp_name)
-    needs_transcode = src.suffix.lower() in {".mkv", ".webm", ".avi", ".flv"}
+    probed_meta = probe_video_metadata(src)
+    raw_v_codec = str(probed_meta.get("video_codec") or "").strip().lower()
+    raw_a_codec = str(probed_meta.get("audio_codec") or "").strip().lower()
+    is_h264_in = raw_v_codec in {"h264", "avc", "avc1"}
+    is_hevc_in = raw_v_codec in {"hevc", "h265", "hvc1", "hev1"}
+    needs_transcode = (
+        src.suffix.lower() in {".mkv", ".webm", ".avi", ".flv"}
+        or (bool(raw_v_codec) and not is_h264_in and not is_hevc_in)
+    )
+    eff_reencode_audio = bool(
+        reencode_audio
+        or (bool(raw_a_codec) and raw_a_codec not in {"aac", "mp4a", "none", "silent"})
+    )
+    eff_strip_sei = bool(not needs_transcode and not unique_dna and (is_h264_in or not raw_v_codec))
     cmd = build_sanitize_command(
         ffmpeg_bin,
         src,
         tmp_path,
-        reencode_audio=reencode_audio,
+        reencode_audio=eff_reencode_audio,
         unique_dna=unique_dna,
         force_transcode=needs_transcode,
-        strip_sei=True,
+        strip_sei=eff_strip_sei,
         android_version=android_version,
     )
     try:
@@ -10392,13 +10407,15 @@ class TikTokVideoUploadOrchestrator:
             merged.setdefault("X-TT-Vod-File-Type", file_type)
         if space_name:
             merged.setdefault("X-TT-Vod-Space-Name", space_name)
+        merged.setdefault("x-tt-dataflow-id", "671089927")
+        merged.setdefault("x-tt-request-tag", "s=-1;p=0")
+        merged.setdefault("rpc-persist-pyxis-policy-v-tnc", "1")
         if is_tos_upload:
             if file_type == "video":
                 merged.setdefault("X-TT-Vod-Business-TAG", "publish_video")
             merged.setdefault("Accept-Encoding", "identity")
             merged.setdefault("x-tt-pba-enable", "1")
             merged.setdefault("x-tt-pba-encode", "4020")
-            merged.setdefault("rpc-persist-pyxis-policy-v-tnc", "1")
             merged.setdefault("x-tt-trace-id", f"00-{uuid.uuid4().hex}-{uuid.uuid4().hex[:16]}-01")
         return merged
 
@@ -10955,11 +10972,34 @@ class TikTokVideoUploadOrchestrator:
             from dataclasses import replace as _dc_replace
 
             eff_task = task if task.android_version else _dc_replace(task, android_version=self._resolve_android_version())
+            allow_sanitize = bool(eff_task.sanitize_container or eff_task.unique_dna)
+            if not allow_sanitize and eff_task.video_path:
+                raw_probe = probe_video_metadata(eff_task.video_path)
+                raw_v_codec = str(raw_probe.get("video_codec") or "").strip().lower()
+                if raw_v_codec and raw_v_codec not in {
+                    "h264",
+                    "avc",
+                    "avc1",
+                    "hevc",
+                    "h265",
+                    "hvc1",
+                    "hev1",
+                }:
+                    return VideoUploadResult(
+                        success=False,
+                        creation_id=creation_id,
+                        stages_completed=stages_completed,
+                        error_message=(
+                            f"Unsupported raw video codec '{raw_v_codec}' when container sanitization is disabled; "
+                            "enable sanitize_container or transcode to H.264/HEVC."
+                        ),
+                        duration_sec=_elapsed_sec(),
+                    )
             media_executor = ThreadPoolExecutor(max_workers=1)
             media_future = media_executor.submit(
                 self._load_task_video_bytes_and_meta,
                 eff_task,
-                allow_sanitize=bool(eff_task.sanitize_container or eff_task.unique_dna),
+                allow_sanitize=allow_sanitize,
             )
 
             # --- LIVE STAGE 1: Fetch STS2 Upload AuthKey (`/aweme/v1/upload/authkey/` or `/api/v1/video/upload/auth/`) ---
@@ -11971,10 +12011,7 @@ class TikTokVideoUploadOrchestrator:
                     raw_publish_response=commit_json,
                 )
 
-            if batch_finish_committed:
-                if not cover_uri:
-                    cover_uri = "null"
-            elif not cover_uri and task.upload_poster:
+            if not cover_uri and task.upload_poster:
                 from pathlib import Path as _Path
 
                 active_file = (
@@ -12004,6 +12041,9 @@ class TikTokVideoUploadOrchestrator:
                         import logging as _logging
 
                         _logging.getLogger(__name__).warning("Best-effort poster upload skipped: %s", poster_exc)
+
+            if batch_finish_committed and not cover_uri:
+                cover_uri = "null"
 
             # --- LIVE STAGE 5: Feed Publication (`/aweme/v1/create/aweme/` or `/tiktok/web/project/post/v1/`) ---
             use_web_post = task.use_studio_web_publish or used_studio_auth

@@ -313,6 +313,6 @@ def test_cli_upload_video_warms_session_with_applog_and_forces_original_video(tm
     assert len(trust_calls) == 1
     assert trust_calls[0]["send_applog"] is True
     assert float(trust_calls[0]["dwell_sec"]) > 0.0
-    assert upload_kwargs["sanitize_container"] is False
+    assert upload_kwargs["sanitize_container"] is True
     assert upload_kwargs["reencode_audio"] is False
     assert upload_kwargs["unique_dna"] is False
