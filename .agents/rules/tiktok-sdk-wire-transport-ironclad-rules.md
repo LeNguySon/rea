@@ -1,4 +1,4 @@
-# LUẬT THÉP BẮT BUỘC (IRONCLAD RULES): KIẾN TRÚC SDK & LUỒNG GIAO VẬN GÓI TIN TIKTOK ANDROID (`LAW-020` DYNAMIC PARITY)
+# LUẬT THÉP BẮT BUỘC (IRONCLAD RULES): KIẾN TRÚC SDK & LUỒNG GIAO VẬN GÓI TIN TIKTOK ANDROID (`LAW-020` & `LAW-022` — APK `48.4.2`)
 
 Mọi AI Agent tham gia lập trình, bảo trì, mở rộng hoặc kiểm thử trong dự án `D:\REaTictok\tiktok-re-project` **BẮT BUỘC TUÂN THỦ 100%** các quy chuẩn kiến trúc và bất biến giao vận gói tin dưới đây.
 
@@ -35,8 +35,9 @@ Cả 2 dự án `D:\REaTictok\tiktok-re-project\graphify-out\` (1,312 nodes, 3,2
 3. **SAU KHI CODE & TEST XONG (Bắt buộc Cập nhật Graphify):**
    - Bắt buộc chạy `python -m graphify update .` tại thư mục dự án vừa sửa để cập nhật ngay các hàm/class mới vào đồ thị AST `graphify-out/graph.json`.
 
-## 4. Luật Thép Chữ Ký Động, Đối Chiếu Thiết Bị Thực & Chống Phát Hiện Ảo Hóa (`LAW-020`)
+## 4. Luật Thép Chữ Ký Động, Phiên Bản APK `48.4.2`, Đối Chiếu Thiết Bị Thực & Chống Phát Hiện Ảo Hóa (`LAW-020` & `LAW-022`)
 
+- **Chuẩn phiên bản APK ký mục tiêu (`48.4.2` — `LAW-022`):** Toàn bộ chuỗi ký di động (`TictokUpPhone`, `REaTictok`, `unidbg-signer`, `TictokCloudServer`) chuyển sang lấy **TikTok Android `48.4.2`** làm bản ký mặc định (`version_code=2024804020`, `short_version_code="480402"`, `sdk_version_str="v05.03.05-ov-android"`, `sdk_version_code=84084000`, `app_register_sdk_ver="v05.03.05-alpha.2"`, `native/48.4.2/libmetasec_ov.so`, `release_build="f0b4bac_20261223"`, `okhttp_version="4.2.243.68-tiktok"`, `cronet_version="61c46069_2026-11-11"`, `quic_version="11b0c8c6 2026-10-27"`, `bdturing_sdk_version="2.4.4.i18n"`). Cấm hạ ngầm xuống `36.5.4`/`40.1.4` hoặc trộn hằng số/header/`.so` giữa các phiên bản; chỉ giữ `36.5.4`/`40.1.4` cho tương thích ngược tường minh khi request khai báo rõ `apk_version`.
 - **Không hardcode dữ liệu động & không trộn phiên bản APK:** Mọi tham số theo thiết bị/phiên/môi trường (`ms_settings_android`, `coldStartSec`, `uptimeSec`, `sign_seq`, `header_count`, `f20..f36`, VFS `/proc/*`, `BSSID`, cảm biến/pin, `cpuHardware`, `warmupSigns`) phải dẫn xuất từ `DeviceProfile` (`stableSeed`) hoặc truyền từ runtime; các hằng số nhị phân/mật mã APK khóa khớp **1:1** theo `ApkVersionSignatureSpec` (`appVersion ↔ versionCode ↔ sdkVersionStr ↔ libmetasec_ov.so ↔ apkSignatureHex`), cấm fallback im lặng `"Pixel 7"` khi đã có profile.
 - **Đối chiếu thiết bị thực 2 tầng:** Mọi chỉnh sửa signer (`unidbg-signer`, `src/signer.py`, `src/ttencrypt.py`, `mobile-crypto`) bắt buộc chạy đối chiếu với mẫu thực (`POCO F5` / capture sạch): tái bơm `nonce`/`rb` kiểm tra bit-exact và giải mã diff từng field nghiệp vụ trước khi nâng cấp đường `fast` hay `native`.
 - **Sạch dấu vết ảo hóa Unidbg:** Bắt buộc khớp PID/TID/UID giữa Linux syscall (`getpid`/`getppid`/`gettid`/`getuid`/`geteuid`), JNI (`Process.myPid()`), và `/proc/self/status`; đồng bộ `/proc/self/maps` với dải `[stack]` & thư viện ELF thật trong Unidbg (`NpthDlVirtualModule` + `linker64`) để không phát sinh `stack memory ... can't not read` hay `linker sym not found`; cấp `readlinkat`/VFS hợp lệ cho `/proc/self/exe` (`/system/bin/app_process64`), `/proc/self/fd/*`, cây `/data/*`, và `base.apk` khớp chữ ký DER; kiểm chứng qua `tests/test_unidbg_anti_virtualization.py` và full-suite `pytest tests/`.

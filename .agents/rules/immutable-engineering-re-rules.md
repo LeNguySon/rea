@@ -53,11 +53,12 @@ Khi lập trình giả lập hoặc gửi gói tin (HTTP/HTTPS, WebSocket, TCP/U
 
 ---
 
-## 5. Luật Thép Chữ Ký Động, Đối Chiếu Thiết Bị Thực & Sạch Dấu Vết Ảo Hóa (`LAW-020`)
+## 5. Luật Thép Chữ Ký Động, Phiên Bản APK `48.4.2`, Đối Chiếu Thiết Bị Thực & Sạch Dấu Vết Ảo Hóa (`LAW-020` & `LAW-022`)
 
-1. **Phân Tách Bất Biến APK & Cấm Hardcode Tham Số Động (`ApkVersionSignatureSpec`)**:
+1. **Phân Tách Bất Biến APK & Cấm Hardcode Tham Số Động (`ApkVersionSignatureSpec` — Chuẩn Mục Tiêu `48.4.2`):**
    - **Cấm** hardcode cố định dữ liệu phụ thuộc thiết bị, phiên, thời gian hoặc môi trường (`"Pixel 7"` fallback, `DEFAULT_MS_SETTINGS_ANDROID`, `coldStartSec`, `uptimeSec`, `header_count`, `sign_seq`, `f20..f36`, `WifiInfo.getBSSID="02:00:00:00:00:00"`, nhiệt độ/điện áp pin tĩnh, CPU ticks bất biến, `cpuHardware="SM8650"` cho mọi SoC, `AndroidResolver(23)` cố định, hay `warmupSigns()` cứng host/UA).
-   - Các hằng số mật mã/chứng chỉ thuộc về nhị phân APK (`DEFAULT_SIGN_KEY`, `GORGON_TABLE_V52`, `license_id`, `METASEC_LICENSE`, `CERT_MUSICAL_LY_907B_HEX`) bắt buộc khóa khớp **1:1** theo từng bản APK trong `ApkVersionSignatureSpec` (`appVersion ↔ versionCode ↔ sdkVersionStr ↔ libmetasec_ov.so ↔ apkSignatureHex`), tuyệt đối không trộn lẫn thông số `36.5.4` vào request `40.1.4`/`47.1.1`.
+   - **Chuẩn phiên bản APK ký mặc định (`LAW-022`):** Toàn bộ chuỗi ký di động (`TictokUpPhone`, `REaTictok`, `unidbg-signer`, `TictokCloudServer`) chuyển sang chuẩn mục tiêu **TikTok Android `48.4.2`** (`version_code=2024804020`, `short_version_code="480402"`, `sdk_version_str="v05.03.05-ov-android"`, `sdk_version_code=84084000`, `app_register_sdk_ver="v05.03.05-alpha.2"`, `native/48.4.2/libmetasec_ov.so`, `release_build="f0b4bac_20261223"`, `okhttp_version="4.2.243.68-tiktok"`, `cronet_version="61c46069_2026-11-11"`, `quic_version="11b0c8c6 2026-10-27"`, `bdturing_sdk_version="2.4.4.i18n"`).
+   - Các hằng số mật mã/chứng chỉ thuộc về nhị phân APK (`DEFAULT_SIGN_KEY`, `GORGON_TABLE_V52`, `license_id`, `METASEC_LICENSE`, `CERT_MUSICAL_LY_907B_HEX`) bắt buộc khóa khớp **1:1** theo từng bản APK trong `ApkVersionSignatureSpec` (`appVersion ↔ versionCode ↔ sdkVersionStr ↔ libmetasec_ov.so ↔ apkSignatureHex`), tuyệt đối không trộn lẫn thông số `36.5.4`/`40.1.4` vào request `48.4.2` hoặc fallback ngầm xuống bản cũ. Chỉ giữ `36.5.4`/`40.1.4` cho tương thích ngược tường minh khi request khai báo rõ `apk_version`.
    - Cơ chế chưa hoàn tất dịch ngược trên đường `fast`/WASM (`mode_tag=0x50000`, `0005` `pre[12:16]`, `tc\x05\x10\x00\x00`) không được giả mạo sai lệch mà phải định tuyến qua Unidbg `native` cho tới khi RE/parity đạt chuẩn.
 2. **Đối Chiếu Thiết Bị Thực 2 Tầng (`Real-Device Differential Gate`)**:
    - Mọi chỉnh sửa signer (`unidbg-signer`, `src/signer.py`, `src/ttencrypt.py`, `crates/mobile-crypto`) bắt buộc đối chiếu với thiết bị Android thực (`POCO F5`) hoặc capture sạch: **(a)** tái bơm `nonce`/`rb` để verify bit-exact ở các lớp hỗ trợ, và **(b)** giải mã protobuf/payload để diff từng field nghiệp vụ thay vì so chuỗi Base64 ngẫu nhiên.

@@ -660,11 +660,17 @@ public class WorkerIsolationProbe {
                     with self.assertRaises(ValueError):
                         sdk._relay_sdi_http_request({"method": "POST", "url": "https://mssdk-va.tiktokv.com/aweme/v1/feed/"})
                     with self.assertRaises(ValueError):
-                        sdk._relay_sdi_http_request({"method": "POST", "url": "https://mssdk-va.tiktokv.com/ms/dyn/task"})
+                        sdk._relay_sdi_http_request({"method": "POST", "url": "https://mssdk-va.tiktokv.com/passport/user/login/"})
                     with mock.patch.object(sdk.client, "transport", mock.MagicMock(send=lambda m, u, h, body=None, timeout=15.0: ApiResponse(status_code=200, url=u, headers={}, body=b"ok"))):
                         cfg_resp = sdk._relay_sdi_http_request({"method": "POST", "url": "https://mssdk-va.tiktokv.com/common_config/v1/info?aid=1233", "body_b64": "AQID"})
                         self.assertEqual(cfg_resp.status_code, 200)
                         self.assertIn("/common_config/v1/info", cfg_resp.url)
+                        dyn_task_resp = sdk._relay_sdi_http_request({"method": "POST", "url": "https://mssdk-va.tiktokv.com/ms/dyn/task?aid=1233", "body_b64": "AQID"})
+                        self.assertEqual(dyn_task_resp.status_code, 200)
+                        self.assertIn("/ms/dyn/task", dyn_task_resp.url)
+                        dyn_rep_resp = sdk._relay_sdi_http_request({"method": "POST", "url": "https://mssdk-va.tiktokv.com/ms/dyn/report?aid=1233", "body_b64": "AQID"})
+                        self.assertEqual(dyn_rep_resp.status_code, 200)
+                        self.assertIn("/ms/dyn/report", dyn_rep_resp.url)
 
                     seen_continue_bodies: list[bytes] = []
 
@@ -674,11 +680,11 @@ public class WorkerIsolationProbe {
                                 "ok": True,
                                 "handshake_id": "hs-cap",
                                 "done": False,
-                                "step": "/ms/get_seed",
+                                "step": "/ms/dyn/task",
                                 "request": {
                                     "method": "POST",
-                                    "url": "https://mssdk-va.tiktokv.com/ms/get_seed?aid=1233",
-                                    "path": "/ms/get_seed",
+                                    "url": "https://mssdk-va.tiktokv.com/ms/dyn/task?aid=1233",
+                                    "path": "/ms/dyn/task",
                                     "request_tag": "t=0;n=1",
                                     "body_b64": "AQID",
                                 },
@@ -687,19 +693,29 @@ public class WorkerIsolationProbe {
                         seen_continue_bodies.append(base64.b64decode(payload["body_b64"]))
                         return {"ok": True, "handshake_id": "hs-cap", "done": True, "step": "done", "request": None, "sec_device_token": "1_CAP_OK"}
 
-                    big_resp = ApiResponse(status_code=200, url="https://example.invalid", headers={}, body=b"Z" * 80_000)
-
                     class _CapTransport:
+                        def __init__(self, body_len: int) -> None:
+                            self._resp = ApiResponse(status_code=200, url="https://example.invalid", headers={}, body=b"Z" * body_len)
+
                         def send(self, *args: object, **kwargs: object) -> ApiResponse:
-                            return big_resp
+                            return self._resp
 
                     with (
                         mock.patch("src.signer.UNIDBG_KEEPALIVE_POOL.request_json", side_effect=fake_oversized),
-                        mock.patch.object(sdk.client, "transport", _CapTransport()),
+                        mock.patch.object(sdk.client, "transport", _CapTransport(120_000)),
                     ):
                         self.assertEqual(sdk.fetch_sec_device_token(force=True), "1_CAP_OK")
                     self.assertEqual(len(seen_continue_bodies), 1)
-                    self.assertEqual(len(seen_continue_bodies[0]), 65_536)
+                    self.assertEqual(len(seen_continue_bodies[0]), 120_000)
+
+                    seen_continue_bodies.clear()
+                    with (
+                        mock.patch("src.signer.UNIDBG_KEEPALIVE_POOL.request_json", side_effect=fake_oversized),
+                        mock.patch.object(sdk.client, "transport", _CapTransport(300_000)),
+                    ):
+                        self.assertEqual(sdk.fetch_sec_device_token(force=True), "1_CAP_OK")
+                    self.assertEqual(len(seen_continue_bodies), 1)
+                    self.assertEqual(len(seen_continue_bodies[0]), 262_144)
 
                     continue_calls: list[dict] = []
 
@@ -792,6 +808,10 @@ public class WorkerIsolationProbe {
                 "    try (SdiHandshakeManager mgr = new SdiHandshakeManager(() -> p)) {\n"
                 "      Map<String, Object> r = mgr.start(p, p.deviceId, p.installId, true);\n"
                 '      System.out.println("STEP1=" + m.writeValueAsString(r));\n'
+                "      DeviceProfileConfig p36 = p.copy();\n"
+                '      p36.appVersion = "36.5.4";\n'
+                "      Map<String, Object> r36 = mgr.start(p36, p36.deviceId, p36.installId, true);\n"
+                '      System.out.println("STEP1_V36=" + m.writeValueAsString(r36));\n'
                 "    }\n"
                 '    System.out.println("CLEAN_AFTER_CLOSE=true");\n'
                 "  }\n"
@@ -825,7 +845,7 @@ public class WorkerIsolationProbe {
                 ],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=60,
                 cwd=td,
                 env=env,
             )
@@ -835,12 +855,23 @@ public class WorkerIsolationProbe {
             data = json.loads(step_lines[0][6:])
             self.assertTrue(data["ok"])
             self.assertFalse(data["done"])
-            self.assertEqual(data["step"], "/ms/get_seed")
+            self.assertEqual(data["step"], "/ms/dyn/task")
             req = data["request"]
             self.assertTrue(req["url"].startswith("https://"))
-            self.assertIn("/ms/get_seed", req["url"])
+            self.assertIn("/ms/dyn/task", req["url"])
             self.assertTrue(req["request_tag"])
             self.assertGreater(len(base64.b64decode(req["body_b64"])), 0)
+            step36_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("STEP1_V36=")]
+            self.assertTrue(step36_lines, msg=f"Missing STEP1_V36 line in stdout:\n{proc.stdout}")
+            data36 = json.loads(step36_lines[0][10:])
+            self.assertTrue(data36["ok"])
+            self.assertFalse(data36["done"])
+            self.assertEqual(data36["step"], "/ms/dyn/task")
+            req36 = data36["request"]
+            self.assertTrue(req36["url"].startswith("https://"))
+            self.assertIn("/ms/dyn/task", req36["url"])
+            self.assertTrue(req36["request_tag"])
+            self.assertGreater(len(base64.b64decode(req36["body_b64"])), 0)
             self.assertIn("CLEAN_AFTER_CLOSE=true", proc.stdout)
             self.assertEqual(list(Path(td).glob("hs_err*")), [])
             leftovers = [

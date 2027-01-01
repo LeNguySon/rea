@@ -365,6 +365,23 @@ class UnidbgAntiVirtualizationTests(unittest.TestCase):
         self.assertEqual(reg_payload["header"]["app_version"], "40.1.4")
         self.assertEqual(reg_payload["header"]["version_code"], 2024001040)
 
+    def test_daemon_supervisor_passes_unicorn2_sdi_backend(self) -> None:
+        from unittest.mock import patch
+        from src.transport_pipeline import UnidbgDaemonSupervisor
+
+        sup = UnidbgDaemonSupervisor(sign_server_url="http://127.0.0.1:5099/sign", jar_path=_APP_JAR)
+        with (
+            patch.object(sup, "check_health", side_effect=[None, {"ok": True, "ready": True}]),
+            patch.object(sup, "_find_java_binary", return_value="java"),
+            patch("src.transport_pipeline.subprocess.Popen") as mock_popen,
+            patch("src.transport_pipeline.time.sleep", return_value=None),
+        ):
+            status = sup.ensure_running(startup_timeout_sec=5.0)
+        self.assertEqual(status, {"ok": True, "ready": True})
+        mock_popen.assert_called_once()
+        cmd = mock_popen.call_args[0][0]
+        self.assertIn("-Dmetasec.sdi.backend=unicorn2", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

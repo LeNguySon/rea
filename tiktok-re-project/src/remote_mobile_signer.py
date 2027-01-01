@@ -133,18 +133,65 @@ class RemoteMobileSignerClient:
         env_mode, api_key, lease_file, lease_tok = self._resolve_env_and_auth(endpoints, require_auth)
         allow_wire = self._allow_wire_seed() and env_mode != "production"
         apk_ver = os.environ.get("TIKTOK_APK_VERSION", "").strip() or DEFAULT_APP_VERSION
-        key = (tuple(endpoints), api_key, lease_file, lease_tok, env_mode, allow_wire, apk_ver)
+        ohttp_vk = os.environ.get("TIKTOK_CLOUD_OHTTP_VERIFYING_KEY_HEX", "").strip()
+        ohttp_req = os.environ.get("TIKTOK_CLOUD_OHTTP_REQUIRED", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        ohttp_en = ohttp_req or os.environ.get("TIKTOK_CLOUD_OHTTP_ENABLED", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        device_key_file = os.environ.get("TIKTOK_CLOUD_DEVICE_KEY_FILE", "").strip()
+        key = (
+            tuple(endpoints),
+            api_key,
+            lease_file,
+            lease_tok,
+            env_mode,
+            allow_wire,
+            apk_ver,
+            ohttp_en,
+            ohttp_req,
+            ohttp_vk,
+            device_key_file,
+        )
         with self._lock:
             cached = self._adapters.get(key)
             if cached is not None:
                 return cached
         try:
-            cfg = SigningConfig(
-                transport="cloud", base_url=endpoints[0], fallback_urls=tuple(endpoints[1:]),
-                apk_version=apk_ver, routing_policy=_parse_routing_policy(), environment=env_mode,
-                api_key=api_key, lease_file=lease_file, lease_token=lease_tok, strict=True,
-                allow_wire_seed=allow_wire, allow_insecure_test_http=(env_mode == "test"),
-            )
+            cfg_kwargs: dict[str, Any] = {
+                "transport": "cloud",
+                "base_url": endpoints[0],
+                "fallback_urls": tuple(endpoints[1:]),
+                "apk_version": apk_ver,
+                "routing_policy": _parse_routing_policy(),
+                "environment": env_mode,
+                "api_key": api_key,
+                "lease_file": lease_file,
+                "lease_token": lease_tok,
+                "strict": True,
+                "allow_wire_seed": allow_wire,
+                "allow_insecure_test_http": (env_mode == "test"),
+            }
+            supported_fields = getattr(SigningConfig, "__dataclass_fields__", {})
+            if ohttp_req and "ohttp_required" not in supported_fields:
+                raise ConfigError(
+                    "Installed tiktok-signing-sdk does not support mandatory OHTTP "
+                    "(upgrade tiktok-signing-sdk before enabling TIKTOK_CLOUD_OHTTP_REQUIRED=1)."
+                )
+            for opt_key, opt_val in (
+                ("ohttp_enabled", ohttp_en),
+                ("ohttp_required", ohttp_req),
+                ("ohttp_bundle_verifying_key_hex", ohttp_vk),
+                ("device_key_file", device_key_file),
+            ):
+                if opt_key in supported_fields:
+                    cfg_kwargs[opt_key] = opt_val
+            cfg = SigningConfig(**cfg_kwargs)
         except ConfigError as exc:
             raise self._translate_error(exc) from exc
         adapter = CloudTransportAdapter(cfg)

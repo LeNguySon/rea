@@ -631,7 +631,7 @@ class TestCookieAndUploadV36Parity(unittest.TestCase):
         self.assertTrue(prof_res["success"])
         commit_body = urllib.parse.parse_qs(sent_commit[0]["body"].decode("utf-8"))
         self.assertEqual(commit_body.get("uid"), ["7716514521204081697"])
-        self.assertEqual(commit_body.get("page_from"), ["1"])
+        self.assertEqual(commit_body.get("page_from"), ["0"])
         self.assertEqual(commit_body.get("signature"), ["hello"])
         self.assertEqual(commit_body.get("signature_extra"), ["[]"])
 

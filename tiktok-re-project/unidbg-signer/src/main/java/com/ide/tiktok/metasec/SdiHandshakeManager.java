@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.unidbg.AndroidEmulator;
 import com.github.unidbg.Module;
+import com.github.unidbg.debugger.Debugger;
 import com.github.unidbg.file.FileResult;
 import com.github.unidbg.file.linux.AndroidFileIO;
 import com.github.unidbg.linux.android.AndroidARM64Emulator;
@@ -36,6 +37,7 @@ import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitOption;
@@ -68,8 +70,9 @@ public final class SdiHandshakeManager implements AutoCloseable {
     private static final long SESSION_TTL_MS = Long.getLong("metasec.sdi.ttlMs", 45_000L);
     private static final long STEP_WAIT_MS = Long.getLong("metasec.sdi.stepWaitMs", 20_000L);
     private static final long FINAL_DRAIN_WAIT_MS = Long.getLong("metasec.sdi.finalDrainMs", 1_500L);
-    private static final int MAX_RELAY_STEPS = 6;
-    private static final int MAX_RESPONSE_BYTES = 65_536;
+    private static final int MAX_RELAY_STEPS = 10;
+    static final int MAX_RESPONSE_BYTES = 262_144;
+    static final int MAX_RESPONSE_B64_LEN = 384 * 1024;
 
     public static final class BusyException extends RuntimeException {
         public BusyException(String message) {
@@ -136,7 +139,7 @@ public final class SdiHandshakeManager implements AutoCloseable {
             throw new IllegalArgumentException("status_code must be within 100..599");
         }
         if (responseBody != null && responseBody.length > MAX_RESPONSE_BYTES) {
-            throw new IllegalArgumentException("response body exceeds 64 KiB limit");
+            throw new IllegalArgumentException("response body exceeds 256 KiB limit");
         }
         HandshakeSession session = sessions.get(handshakeId);
         if (session == null || session.isExpired()) {
@@ -177,9 +180,15 @@ public final class SdiHandshakeManager implements AutoCloseable {
             }
             return session.buildStepResponse(evt.stepName, evt.relayRequest);
         } catch (TimeoutException te) {
+            if (!readyToFinish) {
+                session.workerError = "step_timeout";
+            }
             removeAndCancel(session.id, session);
             return session.buildDoneResponse();
         } catch (Exception e) {
+            if (session.workerError.isEmpty()) {
+                session.workerError = sanitizeWorkerDiagLine(e.getClass().getSimpleName() + ": " + e.getMessage());
+            }
             removeAndCancel(session.id, session);
             return session.buildDoneResponse();
         }
@@ -228,9 +237,58 @@ public final class SdiHandshakeManager implements AutoCloseable {
         if ("dynarmic".equals(cfg) || "unicorn2".equals(cfg)) {
             return cfg;
         }
-        // Windows dynarmic backend aborts in dynarmic.cpp:481 on SdiHandshakeManager thread stack;
-        // default to unicorn2 across platforms so /ms/get_seed and /sdi/get_token run reliably.
         return "unicorn2";
+    }
+
+    static List<String> buildWorkerCommandArgs(
+            String javaExe,
+            int javaFeatureVersion,
+            Path workDir,
+            String workerBackend,
+            String cp) {
+        String workTmp = workDir.toString();
+        List<String> cmdArgs = new java.util.ArrayList<>();
+        cmdArgs.add(javaExe);
+        if (javaFeatureVersion >= 21) {
+            cmdArgs.add("--enable-native-access=ALL-UNNAMED");
+        }
+        cmdArgs.add("-Xmx256m");
+        cmdArgs.add("-XX:-CreateCoredumpOnCrash");
+        cmdArgs.add("-XX:ErrorFile=" + workDir.resolve("hs_err_sdi.log"));
+        cmdArgs.add("-Dmetasec.sdi.backend=" + workerBackend);
+        cmdArgs.add("-Djava.io.tmpdir=" + workTmp);
+        cmdArgs.add("-Djna.tmpdir=" + workTmp);
+        cmdArgs.add("-cp");
+        cmdArgs.add(cp);
+        cmdArgs.add(SdiHandshakeManager.class.getName());
+        cmdArgs.add("--worker");
+        return cmdArgs;
+    }
+
+    private static final java.util.regex.Pattern SENSITIVE_DIAG_KV_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)(\"?(?:cookie|sessionid|x-tt-token|authorization|raw_sdi|secret|password|sec_device_token|sdi_token|mstoken)\"?\\s*[:=]\\s*)(?:bearer\\s+)?(\"[^\"]*\"|[^\\s,;]+)");
+
+    static boolean isWorkerDiagLine(String line) {
+        if (line == null || line.isEmpty()) {
+            return false;
+        }
+        return line.contains("MemoryWrite")
+                || line.contains("FATAL")
+                || line.contains("Exception")
+                || line.contains("EXCEPTION")
+                || line.contains("Error")
+                || line.contains("debugger break");
+    }
+
+    static String sanitizeWorkerDiagLine(String line) {
+        if (line == null) {
+            return "";
+        }
+        String redacted = SENSITIVE_DIAG_KV_PATTERN.matcher(line).replaceAll("$1[REDACTED]");
+        if (redacted.length() > 320) {
+            return redacted.substring(0, 320) + "...";
+        }
+        return redacted;
     }
 
     static int resolveWorkerSdk(DeviceProfileConfig profile) {
@@ -325,6 +383,7 @@ public final class SdiHandshakeManager implements AutoCloseable {
         final AtomicBoolean riReportSent = new AtomicBoolean(false);
         volatile String rawSdiPref = "";
         volatile String resolvedSecToken = "";
+        volatile String workerError = "";
         volatile CompletableFuture<StepEvent> nextRequestSlot = new CompletableFuture<>();
         private Path workDir;
         private Process process;
@@ -365,21 +424,12 @@ public final class SdiHandshakeManager implements AutoCloseable {
                 String workerBackend = resolveWorkerBackend(
                         System.getProperty("os.name", ""),
                         System.getProperty("metasec.sdi.backend", ""));
-                List<String> cmdArgs = new java.util.ArrayList<>();
-                cmdArgs.add(javaExe);
-                if (Runtime.version().feature() >= 21) {
-                    cmdArgs.add("--enable-native-access=ALL-UNNAMED");
-                }
-                cmdArgs.add("-Xmx256m");
-                cmdArgs.add("-XX:-CreateCoredumpOnCrash");
-                cmdArgs.add("-XX:ErrorFile=" + workDir.resolve("hs_err_sdi.log"));
-                cmdArgs.add("-Dmetasec.sdi.backend=" + workerBackend);
-                cmdArgs.add("-Djava.io.tmpdir=" + workTmp);
-                cmdArgs.add("-Djna.tmpdir=" + workTmp);
-                cmdArgs.add("-cp");
-                cmdArgs.add(cp);
-                cmdArgs.add(SdiHandshakeManager.class.getName());
-                cmdArgs.add("--worker");
+                List<String> cmdArgs = buildWorkerCommandArgs(
+                        javaExe,
+                        Runtime.version().feature(),
+                        workDir,
+                        workerBackend,
+                        cp);
                 ProcessBuilder pb = new ProcessBuilder(cmdArgs);
                 pb.redirectErrorStream(true);
                 Map<String, String> env = pb.environment();
@@ -431,9 +481,8 @@ public final class SdiHandshakeManager implements AutoCloseable {
                 String line;
                 while (!cancelled.get() && (line = br.readLine()) != null) {
                     if (!line.startsWith(WORKER_EVENT_PREFIX)) {
-                        if (line.contains("MemoryWrite") || line.contains("FATAL")
-                                || line.contains("EXCEPTION") || line.contains("Error")) {
-                            System.err.println("[sdi-worker] " + line);
+                        if (isWorkerDiagLine(line)) {
+                            System.err.println("[sdi-worker] " + sanitizeWorkerDiagLine(line));
                         }
                         continue;
                     }
@@ -441,6 +490,10 @@ public final class SdiHandshakeManager implements AutoCloseable {
                     String rawSdi = evt.path("raw_sdi").asText("");
                     if (isValidSecToken(rawSdi)) {
                         rawSdiPref = rawSdi.trim();
+                    }
+                    String directTok = evt.path("sec_device_token").asText("");
+                    if (isValidSecToken(directTok) && !isHexCipher64(directTok)) {
+                        resolvedSecToken = directTok.trim();
                     }
                     if (evt.has("steps_completed")) {
                         stepsCompleted.set(evt.get("steps_completed").asInt(stepsCompleted.get()));
@@ -461,7 +514,8 @@ public final class SdiHandshakeManager implements AutoCloseable {
                         if ("error".equals(kind)) {
                             String errMsg = evt.path("error").asText("");
                             if (!errMsg.isEmpty()) {
-                                System.err.println("[sdi-handshake] worker terminated: " + errMsg);
+                                workerError = sanitizeWorkerDiagLine(errMsg);
+                                System.err.println("[sdi-handshake] worker terminated: " + workerError);
                             }
                         }
                         nextRequestSlot.complete(new StepEvent(true, "done", null));
@@ -589,6 +643,10 @@ public final class SdiHandshakeManager implements AutoCloseable {
             out.put("sec_device_token", findSecDeviceToken());
             out.put("ri_report_sent", riReportSent.get());
             out.put("steps_completed", stepsCompleted.get());
+            String err = workerError;
+            if (err != null && !err.isEmpty()) {
+                out.put("error", err);
+            }
             return out;
         }
     }
@@ -606,6 +664,7 @@ public final class SdiHandshakeManager implements AutoCloseable {
         private final AtomicBoolean riReportSent = new AtomicBoolean(false);
         private volatile boolean includeRiReport;
         private volatile BufferedReader stdinReader;
+        private volatile String resolvedSecToken = "";
 
         void run() {
             Path workDir = null;
@@ -652,6 +711,11 @@ public final class SdiHandshakeManager implements AutoCloseable {
                                 ResilientARM64SyscallHandler h = new ResilientARM64SyscallHandler(svcMemory, profile);
                                 h.setEnableThreadDispatcher(true);
                                 return h;
+                            }
+
+                            @Override
+                            protected Debugger createConsoleDebugger() {
+                                return createFailFastDebugger();
                             }
                         };
                     }
@@ -759,6 +823,15 @@ public final class SdiHandshakeManager implements AutoCloseable {
                     callNative(emu, vm, k, MetaSecEngine.OP_HANDLER_N2, 0, h, "cold_start", appCtx);
                 }
                 emu.getThreadDispatcher().runThreads(35_000L, TimeUnit.MILLISECONDS);
+                if (h != 0L) {
+                    try {
+                        DvmObject<?> tokObj = callNative(emu, vm, k, MetaSecEngine.OP_GET_SEC_DEVICE_TOKEN, 0, h, null, null);
+                        if (tokObj instanceof StringObject so && isValidSecToken(so.getValue())) {
+                            resolvedSecToken = so.getValue().trim();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
                 emitDone();
             } catch (HandshakeAbortedException ignored) {
                 emitDone();
@@ -801,6 +874,8 @@ public final class SdiHandshakeManager implements AutoCloseable {
             boolean shouldRelay = "/ms/get_seed".equals(path)
                     || "/sdi/get_token".equals(path)
                     || "/common_config/v1/info".equals(path)
+                    || "/ms/dyn/task".equals(path)
+                    || "/ms/dyn/report".equals(path)
                     || (includeRiReport && "/ri/report".equals(path));
             if (!shouldRelay) {
                 if (!includeRiReport && "/ri/report".equals(path) && !findRawSdiPref().isEmpty()) {
@@ -813,7 +888,7 @@ public final class SdiHandshakeManager implements AutoCloseable {
             if (stepNo > MAX_RELAY_STEPS) {
                 return new JniMockContext.HttpRelayResponse(200, new byte[0]);
             }
-            if ("/ri/report".equals(path)) {
+            if ("/ri/report".equals(path) || "/ms/dyn/report".equals(path)) {
                 riReportSent.set(true);
             }
             Map<String, Object> evt = new LinkedHashMap<>();
@@ -858,6 +933,7 @@ public final class SdiHandshakeManager implements AutoCloseable {
             Map<String, Object> evt = new LinkedHashMap<>();
             evt.put("type", "done");
             evt.put("raw_sdi", findRawSdiPref());
+            evt.put("sec_device_token", resolvedSecToken);
             evt.put("ri_report_sent", riReportSent.get());
             evt.put("steps_completed", stepsCompleted.get());
             emitEvent(evt);
@@ -868,6 +944,7 @@ public final class SdiHandshakeManager implements AutoCloseable {
             evt.put("type", "error");
             evt.put("error", message == null ? "unknown" : message);
             evt.put("raw_sdi", findRawSdiPref());
+            evt.put("sec_device_token", resolvedSecToken);
             evt.put("ri_report_sent", riReportSent.get());
             evt.put("steps_completed", stepsCompleted.get());
             emitEvent(evt);
@@ -930,6 +1007,41 @@ public final class SdiHandshakeManager implements AutoCloseable {
             } catch (Exception e) {
                 throw new IllegalStateException("failed to serialize SDI config JSON", e);
             }
+        }
+
+        private static Debugger createFailFastDebugger() {
+            return (Debugger) Proxy.newProxyInstance(
+                    Debugger.class.getClassLoader(),
+                    new Class<?>[] { Debugger.class },
+                    (proxy, method, args) -> {
+                        String name = method.getName();
+                        if ("debug".equals(name)) {
+                            String detail = (args != null && args.length > 0 && args[0] != null)
+                                    ? String.valueOf(args[0])
+                                    : "native fault";
+                            throw new IllegalStateException("SDI native debugger break suppressed: " + detail);
+                        }
+                        if ("toString".equals(name)) {
+                            return "FailFastSdiDebugger";
+                        }
+                        if ("hashCode".equals(name)) {
+                            return System.identityHashCode(proxy);
+                        }
+                        if ("equals".equals(name)) {
+                            return proxy == (args != null && args.length > 0 ? args[0] : null);
+                        }
+                        Class<?> ret = method.getReturnType();
+                        if (ret == boolean.class) {
+                            return false;
+                        }
+                        if (ret == int.class) {
+                            return 0;
+                        }
+                        if (ret == long.class) {
+                            return 0L;
+                        }
+                        return null;
+                    });
         }
 
         private static File extractNative(String resourcePath, Path dest) throws Exception {

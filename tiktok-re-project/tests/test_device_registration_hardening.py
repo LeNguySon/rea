@@ -1088,6 +1088,65 @@ class TestDeviceRegistrationHardening(unittest.TestCase):
             )
             self.assertEqual(rec.region, "MX")
 
+    def test_generate_realistic_device_populates_default_app_version(self) -> None:
+        from src.apk_spec import get_apk_version_spec
+
+        prof = generate_realistic_device(region="MX", seed="mx_app_ver_01", now_ms=1_797_500_000_000)
+        self.assertEqual(prof.app_version, get_apk_version_spec(None).app_version)
+
+    def test_bootstrap_initial_trust_warns_and_marks_degraded_on_sdi_and_cmpl_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "shard_warn.sqlite"
+            store = DeviceStore(db_path)
+            prof = generate_realistic_device(region="MX", seed="mx_warn_01", now_ms=1_797_500_000_000)
+            sdk = TikTokSDK(profile=prof, store=store, use_unidbg=True, fallback_python=True)
+            sdk.client.device_id = "7723570448965174901"
+            sdk.client.iid = "7723570782836115902"
+            sdk.registration = DeviceRegistrationResult(
+                device_id="7723570448965174901",
+                install_id="7723570782836115902",
+                cdid=prof.cdid,
+                openudid=prof.openudid,
+                store_idc="alisg",
+                store_country="mx",
+                new_user=True,
+            )
+            store.save(prof, sdk.registration)
+            ok_resp = ApiResponse(200, "https://api16-normal-c-alisg.tiktokv.com/ok", {}, b"{}", {"status_code": 0})
+            cmpl_404 = ApiResponse(404, "https://api16-core-c-alisg.tiktokv.com/tiktok/v1/ultimate/cmpl/settings/", {}, b"404", None)
+            with (
+                patch.object(sdk, "discover_tnc_domains", return_value={"status_code": 200}),
+                patch.object(sdk, "fetch_sec_device_token", side_effect=RuntimeError("http://u1:sProxyPass@198.51.100.9:8080 boom")),
+                patch.object(sdk, "call_catalog", return_value=ok_resp),
+                patch.object(sdk, "log_settings", return_value=ok_resp),
+                patch.object(sdk, "compliance_settings", return_value=cmpl_404),
+                patch.object(sdk, "send_device_sdk_stats", return_value=ok_resp),
+                patch.object(sdk, "send_browsing_precondition", return_value=ok_resp),
+                self.assertLogs("src.sdk", level="WARNING") as cm,
+            ):
+                summary = sdk.bootstrap_initial_trust()
+            self.assertFalse(summary["steps"]["sdi_get_token"])
+            self.assertEqual(summary["steps"]["cmpl_settings"], 404)
+            self.assertIn("sdi_get_token", summary.get("degraded_steps", []))
+            self.assertIn("cmpl_settings", summary.get("degraded_steps", []))
+            joined = "\n".join(cm.output)
+            self.assertNotIn("sProxyPass", joined)
+            self.assertIn("cmpl_settings", joined)
+
+            with (
+                patch.object(sdk, "discover_tnc_domains", return_value={"status_code": 200}),
+                patch.object(sdk, "fetch_sec_device_token", return_value=""),
+                patch.object(sdk, "call_catalog", return_value=ok_resp),
+                patch.object(sdk, "log_settings", return_value=ok_resp),
+                patch.object(sdk, "compliance_settings", return_value=ok_resp),
+                patch.object(sdk, "send_device_sdk_stats", return_value=ok_resp),
+                patch.object(sdk, "send_browsing_precondition", return_value=ok_resp),
+                self.assertLogs("src.sdk", level="WARNING") as cm_empty,
+            ):
+                summary_empty = sdk.bootstrap_initial_trust()
+            self.assertIn("sdi_get_token", summary_empty.get("degraded_steps", []))
+            self.assertTrue(any("sdi_get_token" in line or "sec_device_token" in line for line in cm_empty.output))
+
 
 if __name__ == "__main__":
     unittest.main()

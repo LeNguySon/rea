@@ -102,7 +102,7 @@ class PhoneBusinessParityTests(unittest.TestCase):
         self.assertTrue(res["success"])
         self.assertEqual(len(captured), 1)
         payload = captured[0]["payload"]
-        self.assertEqual(payload.get("page_from"), "1")
+        self.assertEqual(payload.get("page_from"), "0")
         self.assertEqual(payload.get("signature"), "hello")
         self.assertEqual(payload.get("signature_extra"), "[]")
 

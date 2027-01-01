@@ -647,6 +647,172 @@ class TestApiAnomalyGuards(unittest.TestCase):
             self.assertEqual(out_ext, ".webp")
             self.assertTrue(out_bytes.startswith(b"RIFF"))
 
+    def test_update_user_profile_pins_eu_clover_no1a_for_emea_migrated_useastred_accounts(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from urllib.parse import urlparse
+        from unittest.mock import patch
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        with tempfile.TemporaryDirectory() as td:
+            sdk = TikTokSDK.from_store(region="mx", db_path=str(Path(td) / "devices.sqlite"), auto_register=False)
+            sdk._store_idc = "US-EastRed"
+            sdk._store_country = "de"
+            sdk.client.import_cookies({
+                "sessionid": "real_mob_sess_de",
+                "store-idc": "US-EastRed",
+                "store-country-code": "de",
+                "tt-target-idc": "us-eastred",
+            })
+            jpg = Path(td) / "avatar.jpg"
+            jpg.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
+
+            hosts: list[tuple[str, str]] = []
+
+            def _fake_exec(req: dict) -> ApiResponse:
+                parsed = urlparse(req["url"])
+                hosts.append((parsed.netloc, parsed.path))
+                if "/aweme/v1/upload/image/" in parsed.path:
+                    return ApiResponse(
+                        status_code=200,
+                        url=req["url"],
+                        headers={},
+                        body=b"{}",
+                        json_data={"status_code": 0, "data": {"uri": "tos-no1a-avt-0068c001-no/abc123", "url_list": ["https://cdn.test/a.jpg"]}},
+                    )
+                return ApiResponse(
+                    status_code=200,
+                    url=req["url"],
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "status_msg": "", "user": {"nickname": "DeUser"}},
+                )
+
+            with patch.object(sdk.client, "execute", side_effect=_fake_exec):
+                res = sdk.update_user_profile(
+                    avatar_path=str(jpg),
+                    user_id="7722631239563904022",
+                    dry_run=False,
+                    commit_delay_sec=0.0,
+                )
+
+        self.assertTrue(res["success"], res)
+        self.assertEqual(
+            hosts,
+            [
+                ("api16-normal-no1a.tiktokv.eu", "/aweme/v1/upload/image/"),
+                ("api16-normal-no1a.tiktokv.eu", "/aweme/v1/commit/user/"),
+            ],
+        )
+
+    def test_update_user_profile_reuploads_avatar_on_fallback_cluster_after_502_or_status_5(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from urllib.parse import parse_qs, urlparse
+        from unittest.mock import patch
+        from src.protocols import ApiResponse
+        from src.sdk import TikTokSDK
+
+        with tempfile.TemporaryDirectory() as td:
+            jpg = Path(td) / "avatar.jpg"
+            jpg.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
+
+            sdk = TikTokSDK.from_store(region="us", db_path=str(Path(td) / "d1.sqlite"), auto_register=False)
+            sdk._store_idc = "useast1a"
+            sdk._store_country = "us"
+            sdk.client.import_cookies({"sessionid": "real_mob_sess_us", "store-idc": "useast1a", "store-country-code": "us"})
+            calls_502: list[tuple[str, str, str]] = []
+
+            def _exec_502(req: dict) -> ApiResponse:
+                parsed = urlparse(req["url"])
+                if "/aweme/v1/upload/image/" in parsed.path:
+                    uri = f"tos-{parsed.netloc.split('.')[0]}/img1"
+                    calls_502.append((parsed.netloc, "upload", uri))
+                    return ApiResponse(
+                        status_code=200,
+                        url=req["url"],
+                        headers={},
+                        body=b"{}",
+                        json_data={"status_code": 0, "data": {"uri": uri, "url_list": ["https://cdn.test/1.jpg"]}},
+                    )
+                av_uri = parse_qs(req["body"].decode("utf-8")).get("avatar_uri", [""])[0]
+                calls_502.append((parsed.netloc, "commit", av_uri))
+                if "useast1a" in parsed.netloc:
+                    return ApiResponse(status_code=502, url=req["url"], headers={}, body=b"", json_data=None)
+                return ApiResponse(
+                    status_code=200,
+                    url=req["url"],
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "status_msg": "", "user": {}},
+                )
+
+            with patch.object(sdk.client, "execute", side_effect=_exec_502):
+                res_502 = sdk.update_user_profile(
+                    avatar_path=str(jpg),
+                    user_id="7722631239563904022",
+                    dry_run=False,
+                    commit_delay_sec=0.0,
+                )
+
+            self.assertTrue(res_502["success"], res_502)
+            self.assertEqual(len(calls_502), 4, calls_502)
+            self.assertEqual(calls_502[2][1], "upload")
+            self.assertEqual(calls_502[3][1], "commit")
+            self.assertEqual(calls_502[2][0], calls_502[3][0])
+            self.assertEqual(calls_502[3][2], calls_502[2][2])
+            self.assertNotEqual(calls_502[0][0], calls_502[2][0])
+
+            sdk2 = TikTokSDK.from_store(region="us", db_path=str(Path(td) / "d2.sqlite"), auto_register=False)
+            sdk2._store_idc = "useast1a"
+            sdk2._store_country = "us"
+            sdk2.client.import_cookies({"sessionid": "real_mob_sess_us2", "store-idc": "useast1a", "store-country-code": "us"})
+            calls_err5: list[tuple[str, str, str]] = []
+
+            def _exec_err5(req: dict) -> ApiResponse:
+                parsed = urlparse(req["url"])
+                if "/aweme/v1/upload/image/" in parsed.path:
+                    uri = f"tos-{parsed.netloc.split('.')[0]}/img2"
+                    calls_err5.append((parsed.netloc, "upload", uri))
+                    return ApiResponse(
+                        status_code=200,
+                        url=req["url"],
+                        headers={},
+                        body=b"{}",
+                        json_data={"status_code": 0, "data": {"uri": uri, "url_list": ["https://cdn.test/2.jpg"]}},
+                    )
+                av_uri = parse_qs(req["body"].decode("utf-8")).get("avatar_uri", [""])[0]
+                calls_err5.append((parsed.netloc, "commit", av_uri))
+                if "useast1a" in parsed.netloc:
+                    return ApiResponse(
+                        status_code=200,
+                        url=req["url"],
+                        headers={},
+                        body=b"{}",
+                        json_data={"status_code": 5, "status_msg": "Parámetros no válidos"},
+                    )
+                return ApiResponse(
+                    status_code=200,
+                    url=req["url"],
+                    headers={},
+                    body=b"{}",
+                    json_data={"status_code": 0, "status_msg": "", "user": {}},
+                )
+
+            with patch.object(sdk2.client, "execute", side_effect=_exec_err5):
+                res_err5 = sdk2.update_user_profile(
+                    avatar_path=str(jpg),
+                    user_id="7722631239563904022",
+                    dry_run=False,
+                    commit_delay_sec=0.0,
+                )
+
+            self.assertTrue(res_err5["success"], res_err5)
+            self.assertEqual(len(calls_err5), 4, calls_err5)
+            self.assertEqual(calls_err5[2][0], calls_err5[3][0])
+            self.assertEqual(calls_err5[3][2], calls_err5[2][2])
+
 
 if __name__ == "__main__":
     unittest.main()
