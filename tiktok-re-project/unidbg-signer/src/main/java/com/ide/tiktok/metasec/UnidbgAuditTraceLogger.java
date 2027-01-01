@@ -33,6 +33,8 @@ public final class UnidbgAuditTraceLogger implements AutoCloseable {
             "(?i)(magisk|frida|zygisk|lsposed|xposed|unidbg|unicorn|dynarmic)");
     private static final Pattern PEM_RE = Pattern.compile(
             "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]{0,16384}?-----END [A-Z0-9 ]*PRIVATE KEY-----");
+    private static final Pattern PEM_PARTIAL_RE = Pattern.compile(
+            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\\r\\n]+[A-Za-z0-9+/=]{8,})*");
     private static final Pattern JWT_RE = Pattern.compile(
             "eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}");
     private static final Pattern BEARER_RE = Pattern.compile(
@@ -75,14 +77,9 @@ public final class UnidbgAuditTraceLogger implements AutoCloseable {
             Supplier<String> sessionIdSupplier,
             Supplier<String> profileIdSupplier) throws IOException {
         Path abs = outputJsonl.toAbsolutePath().normalize();
-        Path parent = abs.getParent();
-        Path realPath = abs;
-        if (parent != null) {
-            Files.createDirectories(parent);
-            realPath = parent.toRealPath().resolve(abs.getFileName());
-        }
-        this.canonicalPath = realPath;
         synchronized (REGISTRY_LOCK) {
+            Path realPath = resolveCanonicalLogPath(abs);
+            this.canonicalPath = realPath;
             SharedWriter existing = SHARED_WRITERS.get(realPath);
             if (existing != null) {
                 existing.refCount++;
@@ -100,6 +97,28 @@ public final class UnidbgAuditTraceLogger implements AutoCloseable {
         }
         this.sessionIdSupplier = sessionIdSupplier;
         this.profileIdSupplier = profileIdSupplier;
+    }
+
+    private static Path resolveCanonicalLogPath(Path abs) throws IOException {
+        Path cur = abs;
+        for (int depth = 0; depth < 8; depth++) {
+            Path parent = cur.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            if (Files.exists(cur)) {
+                return cur.toRealPath();
+            }
+            if (Files.isSymbolicLink(cur)) {
+                Path target = Files.readSymbolicLink(cur);
+                cur = (target.isAbsolute() || parent == null)
+                        ? target.normalize()
+                        : parent.resolve(target).normalize();
+                continue;
+            }
+            return parent != null ? parent.toRealPath().resolve(cur.getFileName()) : cur;
+        }
+        throw new IOException("Too many levels of symbolic links for log path: " + abs);
     }
 
     public static UnidbgAuditTraceLogger fromSystemProperty(
@@ -126,6 +145,7 @@ public final class UnidbgAuditTraceLogger implements AutoCloseable {
         }
         String clipped = raw.length() > limit ? raw.substring(0, limit) : raw;
         String s = PEM_RE.matcher(clipped).replaceAll("[REDACTED_PEM]");
+        s = PEM_PARTIAL_RE.matcher(s).replaceAll("[REDACTED_PEM]");
         s = JWT_RE.matcher(s).replaceAll("[REDACTED_JWT]");
         s = AUTH_HEADER_RE.matcher(s).replaceAll("$1[REDACTED]");
         s = BEARER_RE.matcher(s).replaceAll("$1 [REDACTED]");
@@ -186,7 +206,8 @@ public final class UnidbgAuditTraceLogger implements AutoCloseable {
             int cap = isProc ? MAX_PROC_PREVIEW_CHARS : MAX_PREVIEW_CHARS;
             String redacted = redactPreview(contentPreview, cap);
             if (isProc && contentPreview.length() > cap) {
-                Matcher m = FORBIDDEN_PROC_RE.matcher(contentPreview.substring(cap));
+                int scanStart = Math.max(0, cap - 32);
+                Matcher m = FORBIDDEN_PROC_RE.matcher(contentPreview.substring(scanStart));
                 Set<String> hits = new LinkedHashSet<>();
                 while (m.find() && hits.size() < 6) {
                     hits.add(m.group(0));

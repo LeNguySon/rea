@@ -490,7 +490,7 @@ public final class DeviceProfileConfig {
                 String k = e.getKey() == null ? "" : e.getKey().trim();
                 String v = e.getValue() == null || e.getValue().isNull() ? "" : e.getValue().asText("");
                 if (!k.isEmpty() && !k.contains("=") && k.matches("^[A-Za-z_][A-Za-z0-9_]{0,63}$")) {
-                    parsed.put(k, validateNoCtlMax(v, 512, "processEnviron"));
+                    parsed.put(k, validateNoCtlMax(v, 4096, "processEnviron"));
                 }
             }
             if (!parsed.isEmpty()) {

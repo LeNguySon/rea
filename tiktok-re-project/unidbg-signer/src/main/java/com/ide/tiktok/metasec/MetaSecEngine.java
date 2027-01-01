@@ -1623,19 +1623,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         this.lockUnicorn();
         try {
             synchronized (this) {
-                try {
-                    Module libc = this.emulator.getMemory().findModule("libc.so");
-                    var freeSym = libc != null ? libc.findSymbolByName("free", false) : null;
-                    if (freeSym != null) {
-                        for (int ri = 0; ri < this.bionicJitterRing.length; ri++) {
-                            if (this.bionicJitterRing[ri] != 0L) {
-                                freeSym.call(this.emulator, this.bionicJitterRing[ri]);
-                                this.bionicJitterRing[ri] = 0L;
-                            }
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
+                Arrays.fill(this.bionicJitterRing, 0L);
                 try {
                     this.patchManager.revertAll();
                 } catch (Exception ignored) {

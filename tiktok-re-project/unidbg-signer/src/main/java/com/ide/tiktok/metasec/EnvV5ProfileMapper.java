@@ -224,7 +224,7 @@ final class EnvV5ProfileMapper {
                 var e = fields.next();
                 String k = e.getKey() == null ? "" : e.getKey().trim();
                 String v = e.getValue() == null || e.getValue().isNull() ? "" : e.getValue().asText("").trim();
-                if (!k.isEmpty() && k.matches("^[A-Za-z_][A-Za-z0-9_]{0,63}$") && isCleanTokenOrEmpty(v, 512)) {
+                if (!k.isEmpty() && k.matches("^[A-Za-z_][A-Za-z0-9_]{0,63}$") && isCleanTokenOrEmpty(v, 4096)) {
                     parsed.put(k, v);
                 }
             }
@@ -260,7 +260,7 @@ final class EnvV5ProfileMapper {
         }
         for (int i = 0; i < s.length(); i++) {
             char ch = s.charAt(i);
-            if (ch < 0x20 || ch > 0x7E) {
+            if (ch < 0x20 || ch == 0x7F) {
                 return false;
             }
         }

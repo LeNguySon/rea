@@ -90,23 +90,30 @@ public final class AslrRuntimeSupport {
                 Field envField = AndroidElfLoader.class.getDeclaredField("environ");
                 envField.setAccessible(true);
                 envField.set(this, this.customEnvironPtr);
-            } catch (Throwable ignored) {
+            } catch (Throwable err) {
+                System.err.println("[metasec-aslr] warn: failed setting AndroidElfLoader.environ: "
+                        + err.getClass().getSimpleName() + ": " + err.getMessage());
             }
             // Update KernelArgumentBlock->envp pointed to by TPIDR_EL0[3] (offset +24 on ARM64)
             // so Bionic libc DT_INIT_ARRAY picks up our dynamic process environ automatically.
-            try {
-                Backend bk = this.backend;
-                long tls = bk.reg_read(Arm64Const.UC_ARM64_REG_TPIDR_EL0).longValue();
-                if (tls != 0L) {
-                    long kArgs = ByteBuffer.wrap(bk.mem_read(tls + 24L, 8))
-                            .order(ByteOrder.LITTLE_ENDIAN).getLong(0);
-                    if (kArgs != 0L) {
-                        byte[] envpAddr = ByteBuffer.allocate(8)
-                                .order(ByteOrder.LITTLE_ENDIAN).putLong(envRegion.peer).array();
-                        bk.mem_write(kArgs + 16L, envpAddr);
+            // (DynarmicBackend does not expose UC_ARM64_REG_TPIDR_EL0 via reg_read.)
+            Backend bk = this.backend;
+            if (bk != null && !bk.getClass().getSimpleName().contains("Dynarmic")) {
+                try {
+                    long tls = bk.reg_read(Arm64Const.UC_ARM64_REG_TPIDR_EL0).longValue();
+                    if (tls != 0L) {
+                        long kArgs = ByteBuffer.wrap(bk.mem_read(tls + 24L, 8))
+                                .order(ByteOrder.LITTLE_ENDIAN).getLong(0);
+                        if (kArgs != 0L) {
+                            byte[] envpAddr = ByteBuffer.allocate(8)
+                                    .order(ByteOrder.LITTLE_ENDIAN).putLong(envRegion.peer).array();
+                            bk.mem_write(kArgs + 16L, envpAddr);
+                        }
                     }
+                } catch (Throwable err) {
+                    System.err.println("[metasec-aslr] warn: failed updating KernelArgumentBlock->envp: "
+                            + err.getClass().getSimpleName() + ": " + err.getMessage());
                 }
-            } catch (Throwable ignored) {
             }
         }
 
