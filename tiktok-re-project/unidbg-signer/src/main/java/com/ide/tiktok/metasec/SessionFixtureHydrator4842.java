@@ -172,6 +172,18 @@ public final class SessionFixtureHydrator4842 {
     }
 
     static long extractF15LaunchCount(String argusB64) {
+        return extractF15VarintSubtag(argusB64, 6);
+    }
+
+    static long extractSignSeq(String argusB64) {
+        return extractF15VarintSubtag(argusB64, 1);
+    }
+
+    static long extractColdStartSec(String argusB64) {
+        return extractF15VarintSubtag(argusB64, 7);
+    }
+
+    private static long extractF15VarintSubtag(String argusB64, int subTag) {
         DecodedEnvelope env = decodeEnvelope(argusB64);
         if (env == null) {
             return -1L;
@@ -180,8 +192,8 @@ public final class SessionFixtureHydrator4842 {
         if (f15Raw == null || f15Raw.wireType != 2) {
             return -1L;
         }
-        PbField f15Launch = parseProtobuf(f15Raw.bytesVal).get(6);
-        return (f15Launch != null && f15Launch.wireType == 0) ? (f15Launch.varintVal >>> 1) : -1L;
+        PbField sub = parseProtobuf(f15Raw.bytesVal).get(subTag);
+        return (sub != null && sub.wireType == 0) ? (sub.varintVal >>> 1) : -1L;
     }
 
     static String extractF10Hex(String argusB64) {

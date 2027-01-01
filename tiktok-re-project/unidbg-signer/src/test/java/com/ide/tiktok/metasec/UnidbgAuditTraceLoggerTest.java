@@ -70,6 +70,19 @@ public final class UnidbgAuditTraceLoggerTest {
         String redacted = UnidbgAuditTraceLogger.redactPreview(partialPem);
         assertTrue(redacted.contains("[REDACTED_PEM]"), "Truncated PEM missing [REDACTED_PEM]");
         assertTrue(!redacted.contains("MIIEowIBAAKCAQEA"), "Truncated PEM leaked key prefix body");
+        String shortTailPem = "prefix -----BEGIN PRIVATE KEY-----\nMIIEvQIB\nAb1 suffix";
+        String redactedShort = UnidbgAuditTraceLogger.redactPreview(shortTailPem);
+        assertTrue(redactedShort.contains("[REDACTED_PEM]") && !redactedShort.contains("Ab1"),
+                "Truncated PEM with <8-char base64 tail must not leak 'Ab1': " + redactedShort);
+        String indentedPem = "-----BEGIN PRIVATE KEY-----\n  MIIEvQIB\n  Ab1 suffix";
+        String redactedIndent = UnidbgAuditTraceLogger.redactPreview(indentedPem);
+        assertTrue(redactedIndent.contains("[REDACTED_PEM]") && !redactedIndent.contains("MIIEvQIB")
+                && !redactedIndent.contains("Ab1"),
+                "Indented truncated PEM must not leak key lines: " + redactedIndent);
+        String spaceTailPem = "-----BEGIN RSA PRIVATE KEY-----\nAB   ";
+        String redactedSpace = UnidbgAuditTraceLogger.redactPreview(spaceTailPem);
+        assertTrue(redactedSpace.contains("[REDACTED_PEM]") && !redactedSpace.contains("AB"),
+                "Truncated PEM with trailing whitespace must not leak 'AB': " + redactedSpace);
 
         Path target = tmpDir.resolve("real_trace.jsonl");
         Path danglingTarget = tmpDir.resolve("dangling_real_trace.jsonl");

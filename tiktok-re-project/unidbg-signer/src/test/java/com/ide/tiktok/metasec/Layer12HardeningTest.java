@@ -75,6 +75,8 @@ public final class Layer12HardeningTest {
             verifyVfsAndHooksSingleEmulator(baseProf, soPath, samplePatchPath, workTmp.resolve("trace1.jsonl"));
             verifyEncryptorEngineWithAudit(workTmp.resolve("trace_enc.jsonl"));
             verifyWorkerPoolParallelIsolation(baseProf);
+            verifySharedPoolMonotonicAndCriticalTrace(baseProf, workTmp.resolve("trace_crit6.jsonl"));
+            verifySignServer4842HydrationToggle();
             System.out.println("LAYER12_HARDENING_TEST=PASS");
         } finally {
             restoreProp("metasec.audit.jsonl", prevAudit);
@@ -343,5 +345,84 @@ public final class Layer12HardeningTest {
         builder.addBackendFactory(new Unicorn2Factory(true));
         builder.setProcessName(profile.packageName);
         return builder.build();
+    }
+
+    private static void verifySharedPoolMonotonicAndCriticalTrace(
+            DeviceProfileConfig baseProf, Path tracePath) throws Exception {
+        System.setProperty("metasec.audit.jsonl", tracePath.toString());
+        Map<String, long[]> shared = MetaSecEngine.createBoundedSessionProgressMap();
+        try (MetaSecEngine e1 = new MetaSecEngine(() -> baseProf.copy(), "dynarmic", "48.4.2", shared);
+             MetaSecEngine e2 = new MetaSecEngine(() -> baseProf.copy(), "dynarmic", "48.4.2", shared)) {
+            e1.runExplicitIntegritySurfaceAudit();
+            DeviceProfileConfig reqProf = baseProf.copy();
+            reqProf.deviceId = "7509040820319667719";
+            reqProf.installId = "7723982751631935238";
+            reqProf.secDeviceToken = "AmgJ_pool_mono_test_token";
+            reqProf.offlineSessionFixture4842 = true;
+            reqProf.collectMode = 603;
+            reqProf.signSeq = 0L;
+
+            List<Long> seqs = new ArrayList<>();
+            List<Long> colds = new ArrayList<>();
+            MetaSecEngine[] workers = new MetaSecEngine[] { e1, e2, e1, e2 };
+            for (int i = 0; i < workers.length; i++) {
+                DeviceProfileConfig callProf = reqProf.copy();
+                callProf.signSeq = 0L;
+                callProf.coldStartSec = 0L;
+                var h = workers[i].signWithProfile(
+                        callProf,
+                        "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id="
+                                + callProf.deviceId + "&iid=" + callProf.installId + "&_m=" + i,
+                        new String[0]);
+                String xa = h.getOrDefault("X-Argus", h.getOrDefault("x-argus", ""));
+                assertTrue(SessionFixtureHydrator4842.hasTag(xa, 18)
+                                && SessionFixtureHydrator4842.hasTag(xa, 24)
+                                && SessionFixtureHydrator4842.hasTag(xa, 26)
+                                && SessionFixtureHydrator4842.hasTag(xa, 32),
+                        "Cross-worker hydrated session tags [18,24,26,32] must be present on step " + i);
+                long seq = SessionFixtureHydrator4842.extractSignSeq(xa);
+                long cold = SessionFixtureHydrator4842.extractColdStartSec(xa);
+                seqs.add(seq);
+                colds.add(cold);
+            }
+            for (int i = 1; i < seqs.size(); i++) {
+                assertTrue(seqs.get(i) > seqs.get(i - 1),
+                        "Multi-worker pool sign_seq must be strictly monotonic, got " + seqs);
+                assertEq(colds.get(0), colds.get(i),
+                        "Multi-worker pool coldStartSec must remain constant, got " + colds);
+            }
+            DeviceProfileConfig seq29Prof = reqProf.copy();
+            seq29Prof.signSeq = 29L;
+            var h29 = e1.signWithProfile(
+                    seq29Prof,
+                    "https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233&device_id="
+                            + seq29Prof.deviceId + "&iid=" + seq29Prof.installId + "&_m=29",
+                    new String[0]);
+            String xa29 = h29.getOrDefault("X-Argus", h29.getOrDefault("x-argus", ""));
+            assertTrue(SessionFixtureHydrator4842.hasHydratedCoreTags(xa29),
+                    "seq=29 must include all core tags including f27");
+        }
+        String trace = Files.readString(tracePath);
+        for (String expected : new String[] {
+                "/proc/self/maps", "/proc/self/status", "ro.boot.verifiedbootstate",
+                "ro.build.tags", "/proc/net/route", "hasTransport", "persist.sys.timezone",
+                "gsm.operator.numeric", "gsm.sim.operator.iso-country" }) {
+            assertTrue(trace.contains(expected), "Audit trace missing critical evidence: " + expected);
+        }
+    }
+
+    private static void verifySignServer4842HydrationToggle() throws Exception {
+        JsonNode defaultReq = MAPPER.readTree(
+                "{\"url\":\"https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233\",\"apk_version\":\"48.4.2\"}");
+        DeviceProfileConfig pOn = SignServer.parseSignRequestProfileForTest(defaultReq);
+        assertTrue(pOn.offlineSessionFixture4842,
+                "SignServer 48.4.2 must enable offlineSessionFixture4842 by default when not disabled");
+
+        JsonNode optOutReq = MAPPER.readTree(
+                "{\"url\":\"https://api16-normal-c-alisg.tiktokv.com/aweme/v1/feed/?aid=1233\",\"apk_version\":\"48.4.2\","
+                        + "\"device_profile\":{\"offline_session_fixture_4842\":false}}");
+        DeviceProfileConfig pOff = SignServer.parseSignRequestProfileForTest(optOutReq);
+        assertTrue(!pOff.offlineSessionFixture4842,
+                "SignServer 48.4.2 must honor explicit offline_session_fixture_4842=false");
     }
 }

@@ -64,6 +64,13 @@ public final class SignServer {
         }
     }
 
+    static boolean is4842SessionHydrationEnabled() {
+        String raw = System.getProperty(
+                "metasec.4842.sessionHydration",
+                System.getenv().getOrDefault("METASEC_4842_SESSION_HYDRATION", "true"));
+        return !"false".equalsIgnoreCase(raw == null ? "true" : raw.trim());
+    }
+
     private static DeviceProfileConfig profileForVersion(DeviceProfileConfig base, String appVersion) {
         DeviceProfileConfig copy = (base != null ? base : DeviceProfileConfig.loadDefault()).copy();
         ApkVersionSignatureSpec.Spec spec = ApkVersionSignatureSpec.forVersion(appVersion);
@@ -185,6 +192,8 @@ public final class SignServer {
         final Map<String, UnidbgWorkerPool<MetaSecWorker>> metaSecPools = new LinkedHashMap<>();
         for (String ver : verifiedVersions) {
             final String poolVer = ver;
+            final Map<String, long[]> sharedSessionProgress = SERVER_SHARED_PROGRESS.computeIfAbsent(
+                    poolVer, k -> MetaSecEngine.createBoundedSessionProgressMap());
             final int verMinIdle = ApkVersionSignatureSpec.DEFAULT_APK_VERSION.equals(poolVer)
                     ? Math.max(1, minIdle)
                     : 0;
@@ -200,13 +209,13 @@ public final class SignServer {
                             eng = new SubprocessMetaSecWorker(() -> verBase, requestedMetasecBackend, poolVer);
                         } else if (tryMetasecDynarmicFirst) {
                             try {
-                                eng = new MetaSecEngine(() -> verBase, "dynarmic", poolVer);
+                                eng = new MetaSecEngine(() -> verBase, "dynarmic", poolVer, sharedSessionProgress);
                             } catch (Throwable dynErr) {
                                 System.out.println("[metasec] dynarmic init/warmup failed (" + dynErr + "); falling back to unicorn2");
-                                eng = new MetaSecEngine(() -> verBase, "unicorn2", poolVer);
+                                eng = new MetaSecEngine(() -> verBase, "unicorn2", poolVer, sharedSessionProgress);
                             }
                         } else {
-                            eng = new MetaSecEngine(() -> verBase, requestedMetasecBackend, poolVer);
+                            eng = new MetaSecEngine(() -> verBase, requestedMetasecBackend, poolVer, sharedSessionProgress);
                         }
                         updateCachedHealth(eng);
                         return eng;
@@ -530,6 +539,10 @@ public final class SignServer {
         return false;
     }
 
+    static DeviceProfileConfig parseSignRequestProfileForTest(JsonNode req) throws Exception {
+        return parseSignRequest(req, CONTRACT_VERSION).reqProfile;
+    }
+
     private static ParsedSignRequest parseSignRequest(JsonNode req, String headerContractVer) throws Exception {
         validateContractVersion(headerContractVer, textOrNull(req, "contract_version"));
         String resolvedApkVer = resolveAndValidateApkVersion(req);
@@ -587,11 +600,19 @@ public final class SignServer {
         }
 
         DeviceProfileConfig reqProfile = profileForVersion(defaultProfile, resolvedApkVer);
-        if (req.has("device_profile") && req.get("device_profile").isObject()) {
-            reqProfile.applyOverrides(req.get("device_profile"));
+        JsonNode dpNode = req.get("device_profile");
+        boolean explicitHydrationFlag = dpNode != null && dpNode.isObject()
+                && (dpNode.has("offlineSessionFixture4842") || dpNode.has("offline_session_fixture_4842"));
+        if (dpNode != null && dpNode.isObject()) {
+            reqProfile.applyOverrides(dpNode);
         }
         if (resolvedApkVer != null && !resolvedApkVer.isEmpty()) {
             reqProfile.appVersion = resolvedApkVer;
+        }
+        if ("48.4.2".equals(reqProfile.appVersion)
+                && !explicitHydrationFlag
+                && is4842SessionHydrationEnabled()) {
+            reqProfile.offlineSessionFixture4842 = true;
         }
         String topSecTok = textOrNull(req, "sec_device_token");
         if (topSecTok == null || topSecTok.isEmpty()) {
@@ -776,10 +797,41 @@ public final class SignServer {
         }
     }
 
+    private static final Map<String, Map<String, long[]>> SERVER_SHARED_PROGRESS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static void coordinateSubprocessProgress(
+            MetaSecWorker engine,
+            ParsedSignRequest parsed,
+            String sessionKey
+    ) {
+        if (!(engine instanceof SubprocessMetaSecWorker) || parsed == null || parsed.reqProfile == null) {
+            return;
+        }
+        DeviceProfileConfig p = parsed.reqProfile;
+        if (p.signSeq > 0L) {
+            return;
+        }
+        String ver = (p.appVersion != null && !p.appVersion.isBlank())
+                ? p.appVersion.trim()
+                : ApkVersionSignatureSpec.DEFAULT_APK_VERSION;
+        Map<String, long[]> ledger = SERVER_SHARED_PROGRESS.computeIfAbsent(
+                ver, k -> MetaSecEngine.createBoundedSessionProgressMap());
+        long refMs = p.requestTimestampMs > 0L ? p.requestTimestampMs : System.currentTimeMillis();
+        long fallbackCold = p.coldStartSec > 0L ? p.coldStartSec : p.effectiveInitTsSec(refMs);
+        long[] claimed = MetaSecEngine.claimBoundedProgress(ledger, sessionKey, 0L, fallbackCold);
+        p.signSeq = claimed[0];
+        if (p.coldStartSec <= 0L && claimed[1] > 0L) {
+            p.coldStartSec = claimed[1];
+        }
+    }
+
     private static LinkedHashMap<String, Object> signParsedWithEngine(
             MetaSecWorker engine,
             ParsedSignRequest parsed
     ) {
+        String sessionKey = MetaSecEngine.computeSessionIdentityKey(parsed.reqProfile, parsed.did, parsed.iid);
+        coordinateSubprocessProgress(engine, parsed, sessionKey);
         engine.applyStatelessRequestProfile(parsed.reqProfile, parsed.did, parsed.iid);
         Map<String, String> signed = engine.sign(parsed.url, parsed.flatHeaders);
         LinkedHashMap<String, String> result = new LinkedHashMap<>();
@@ -1205,6 +1257,7 @@ public final class SignServer {
         try {
             String sessionKey = MetaSecEngine.computeSessionIdentityKey(parsed.reqProfile, parsed.did, parsed.iid);
             engine = metaSecPool.borrowObject(sessionKey);
+            coordinateSubprocessProgress(engine, parsed, sessionKey);
             engine.applyStatelessRequestProfile(parsed.reqProfile, parsed.did, parsed.iid);
             Map<String, String> signed = engine.sign(parsed.url, effectiveHeaders);
             markEngineHealthy(engine);
@@ -1296,7 +1349,7 @@ public final class SignServer {
             String handshakeId = textOrDefault(req, "handshake_id", "");
             int statusCode = req.has("status_code") ? req.get("status_code").asInt(200) : 200;
             String bodyB64 = textOrDefault(req, "body_b64", "");
-            if (bodyB64.length() > 96 * 1024) {
+            if (bodyB64.length() > SdiHandshakeManager.MAX_RESPONSE_B64_LEN) {
                 writeErrorJson(ex, 400, "INVALID_SDI_BODY", "body_b64 exceeds limit");
                 return;
             }

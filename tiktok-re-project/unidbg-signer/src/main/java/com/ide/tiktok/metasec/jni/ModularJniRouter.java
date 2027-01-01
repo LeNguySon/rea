@@ -102,6 +102,22 @@ public final class ModularJniRouter extends AbstractJni {
         this.auditLogger = logger;
     }
 
+    public boolean auditTransportCapability(BaseVM vm, int transportType) {
+        final String sig = "android/net/NetworkCapabilities->hasTransport(I)Z";
+        NamedHandler<InstanceMethodHandler<Boolean>> nh = this.boolMethods.get(sig);
+        if (nh == null) {
+            return false;
+        }
+        DvmObject<?> ncObj = vm.resolveClass("android/net/NetworkCapabilities")
+                .newObject(Integer.valueOf(transportType));
+        JniDispatchResult<Boolean> res = nh.handler().handle(vm, ncObj, sig, null);
+        boolean val = res.isHandled() && Boolean.TRUE.equals(res.getValue());
+        if (res.isHandled()) {
+            emitJniIfEnabled("callBooleanMethod", sig, transportType, val, null);
+        }
+        return val;
+    }
+
     private static Object safeJniValue(DvmObject<?> obj) {
         if (obj == null) {
             return null;

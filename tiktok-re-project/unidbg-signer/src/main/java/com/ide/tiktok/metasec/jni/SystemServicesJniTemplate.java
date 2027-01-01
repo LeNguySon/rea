@@ -601,7 +601,8 @@ public final class SystemServicesJniTemplate implements JniMockTemplate {
         r.onObjectMethod(NAME, "android/net/ConnectivityManager->getNetworkCapabilities(Landroid/net/Network;)Landroid/net/NetworkCapabilities;",
                 (vm, o, s, a) -> JniDispatchResult.handled(vm.resolveClass("android/net/NetworkCapabilities").newObject(ctx.profile())));
         r.onBooleanMethod(NAME, "android/net/NetworkCapabilities->hasTransport(I)Z", (vm, o, s, a) -> {
-            int tr = a != null ? a.getIntArg(0) : -1;
+            int tr = a != null ? a.getIntArg(0)
+                    : (o != null && o.getValue() instanceof Integer iv ? iv : -1);
             boolean cell = ctx.profile().isCellularActive();
             return JniDispatchResult.handled((cell && tr == 0) || (!cell && tr == 1));
         });

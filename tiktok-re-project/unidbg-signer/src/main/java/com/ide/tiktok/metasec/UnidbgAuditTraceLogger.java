@@ -34,7 +34,7 @@ public final class UnidbgAuditTraceLogger implements AutoCloseable {
     private static final Pattern PEM_RE = Pattern.compile(
             "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]{0,16384}?-----END [A-Z0-9 ]*PRIVATE KEY-----");
     private static final Pattern PEM_PARTIAL_RE = Pattern.compile(
-            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\\r\\n]+[A-Za-z0-9+/=]{8,})*");
+            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\\r\\n]+[ \\t]*[A-Za-z0-9+/=]+[ \\t]*)*(?:[\\r\\n]+[ \\t]*)?");
     private static final Pattern JWT_RE = Pattern.compile(
             "eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}");
     private static final Pattern BEARER_RE = Pattern.compile(

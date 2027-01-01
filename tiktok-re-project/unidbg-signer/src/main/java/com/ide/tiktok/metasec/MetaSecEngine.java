@@ -114,7 +114,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     private byte[] emutlsCtrlSnapshot;
     private final Map<String, String> prefStore = new LinkedHashMap<>();
     private final Map<String, String> goldenPrefStore = new LinkedHashMap<>();
-    private final Map<String, long[]> sessionProgressByIdentity = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, long[]> sessionProgressByIdentity;
     private final Supplier<DeviceProfileConfig> defaultProfileSupplier;
     private final SandboxVfsResolver vfsResolver;
     private final ResilientARM64SyscallHandler syscallHandler;
@@ -167,6 +167,44 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             String requestedBackend,
             String targetApkVersion
     ) throws Exception {
+        this(defaultProfileSupplier, requestedBackend, targetApkVersion, null);
+    }
+
+    public static Map<String, long[]> createBoundedSessionProgressMap() {
+        return java.util.Collections.synchronizedMap(
+                new java.util.LinkedHashMap<String, long[]>(256, 0.75f, true) {
+                    @Override
+                    protected boolean removeEldestEntry(Map.Entry<String, long[]> eldest) {
+                        return size() > 4096;
+                    }
+                });
+    }
+
+    public static long[] claimBoundedProgress(
+            Map<String, long[]> map,
+            String targetKey,
+            long nativeCur,
+            long fallbackColdSec) {
+        synchronized (map) {
+            long[] prev = map.get(targetKey);
+            long prevSeq = prev != null ? prev[0] : 0L;
+            long nextSeq = Math.max(nativeCur + 1L, prevSeq + 1L);
+            long cs = (prev != null && prev[1] > 0L) ? prev[1] : fallbackColdSec;
+            long[] next = new long[] { nextSeq, cs };
+            map.put(targetKey, next);
+            return next;
+        }
+    }
+
+    public MetaSecEngine(
+            Supplier<DeviceProfileConfig> defaultProfileSupplier,
+            String requestedBackend,
+            String targetApkVersion,
+            Map<String, long[]> sharedSessionProgress
+    ) throws Exception {
+        this.sessionProgressByIdentity = sharedSessionProgress != null
+                ? sharedSessionProgress
+                : createBoundedSessionProgressMap();
         this.defaultProfileSupplier = defaultProfileSupplier != null ? defaultProfileSupplier : DeviceProfileConfig::loadDefault;
         String effBackend = requestedBackend == null ? "dynarmic" : requestedBackend.trim().toLowerCase(java.util.Locale.ROOT);
         boolean useDynarmic = "dynarmic".equals(effBackend) || "auto".equals(effBackend);
@@ -517,6 +555,10 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     }
 
     private void syncNativeSequenceAndInstallTime(DeviceProfileConfig p) {
+        this.syncNativeSequenceAndInstallTime(p, 0L);
+    }
+
+    private void syncNativeSequenceAndInstallTime(DeviceProfileConfig p, long seqOverride) {
         if (p == null || this.module == null || !this.soSpec.hasVerifiedTlsOffsets()) {
             return;
         }
@@ -525,7 +567,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             return;
         }
         try {
-            long effSeq = Math.max(1L, p.signSeq);
+            long effSeq = Math.max(1L, seqOverride > 0L ? seqOverride : p.signSeq);
             byte[] seqBytes = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(effSeq - 1L).array();
             this.emulator.getBackend().mem_write(this.module.base + this.soSpec.bssSignSeqOff(), seqBytes);
 
@@ -641,14 +683,31 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
             return;
         }
         long seq = this.readNativeSignSeq();
-        long[] prev = this.sessionProgressByIdentity.get(key);
-        long coldSec = (prev != null && prev[1] > 0L)
-                ? prev[1]
-                : (this.activeProfile != null
-                        ? this.activeProfile.effectiveInitTsSec(System.currentTimeMillis())
-                        : (System.currentTimeMillis() / 1000L));
-        long maxSeq = prev != null ? Math.max(prev[0], seq) : seq;
-        this.sessionProgressByIdentity.put(key, new long[] { maxSeq, coldSec });
+        long fallbackCold = this.activeProfile != null
+                ? this.activeProfile.effectiveInitTsSec(System.currentTimeMillis())
+                : (System.currentTimeMillis() / 1000L);
+        synchronized (this.sessionProgressByIdentity) {
+            long[] prev = this.sessionProgressByIdentity.get(key);
+            long coldSec = (prev != null && prev[1] > 0L) ? prev[1] : fallbackCold;
+            long maxSeq = prev != null ? Math.max(prev[0], seq) : seq;
+            this.sessionProgressByIdentity.put(key, new long[] { maxSeq, coldSec });
+        }
+    }
+
+    public void runExplicitIntegritySurfaceAudit() {
+        if (this.auditLogger == null) {
+            return;
+        }
+        this.vfsResolver.getProperty("ro.boot.verifiedbootstate");
+        this.vfsResolver.getProperty("ro.build.tags");
+        this.vfsResolver.getProperty("persist.sys.timezone");
+        this.vfsResolver.getProperty("gsm.operator.numeric");
+        this.vfsResolver.getProperty("gsm.sim.operator.iso-country");
+        this.vfsResolver.resolve(this.emulator, "/proc/self/maps", 0);
+        this.vfsResolver.resolve(this.emulator, "/proc/self/status", 0);
+        this.vfsResolver.resolve(this.emulator, "/proc/net/route", 0);
+        this.jniRouter.auditTransportCapability(
+                (com.github.unidbg.linux.android.dvm.BaseVM) this.vm, 4);
     }
 
     public Map<String, Object> restoreCoWSnapshot() {
@@ -703,18 +762,34 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                                     + incomingSpec.appVersion());
                 }
                 String targetKey = computeSessionIdentityKey(merged);
+                long claimedSeq = 0L;
+                if (merged.signSeq <= 0L) {
+                    long nativeCur = targetKey.equals(this.boundSessionIdentityKey) ? this.readNativeSignSeq() : 0L;
+                    long refMs = merged.requestTimestampMs > 0L
+                            ? merged.requestTimestampMs
+                            : System.currentTimeMillis();
+                    long fallbackCold = merged.coldStartSec > 0L
+                            ? merged.coldStartSec
+                            : merged.effectiveInitTsSec(refMs);
+                    long[] claimed = claimBoundedProgress(
+                            this.sessionProgressByIdentity, targetKey, nativeCur, fallbackCold);
+                    claimedSeq = claimed[0];
+                    if (merged.coldStartSec <= 0L && claimed[1] > 0L) {
+                        merged.coldStartSec = claimed[1];
+                    }
+                }
                 this.activeProfile = merged;
                 this.vfsResolver.setProfile(merged);
                 if (this.syscallHandler != null) {
                     this.syscallHandler.setProfile(merged);
                 }
                 if (this.getSessionHandle() == 0L || !targetKey.equals(this.boundSessionIdentityKey)) {
-                    this.switchProfileCoWSession(merged, targetKey);
+                    this.switchProfileCoWSession(merged, targetKey, claimedSeq);
                 } else {
                     this.sessionCacheHits.incrementAndGet();
                     this.ensureIds(merged.deviceId, merged.installId);
-                    if (merged.signSeq > 0L || merged.firstInstallTimeMs > 0L || merged.coldStartSec > 0L || merged.uptimeSec > 0L) {
-                        this.syncNativeSequenceAndInstallTime(merged);
+                    if (claimedSeq > 0L || merged.signSeq > 0L || merged.firstInstallTimeMs > 0L || merged.coldStartSec > 0L || merged.uptimeSec > 0L) {
+                        this.syncNativeSequenceAndInstallTime(merged, claimedSeq);
                     }
                 }
             }
@@ -1109,14 +1184,24 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     }
 
     private void switchProfileCoWSession(DeviceProfileConfig target, String targetKey) {
+        this.switchProfileCoWSession(target, targetKey, 0L);
+    }
+
+    private void switchProfileCoWSession(DeviceProfileConfig target, String targetKey, long claimedSeqOverride) {
         this.recordCurrentSessionProgress();
         this.memoryGuard.cleanupAfterRequest();
         if (this.syscallHandler != null) {
             this.syscallHandler.resetSessionState();
         }
-        long[] savedPrev = this.sessionProgressByIdentity.get(targetKey);
+        long[] savedPrev;
+        synchronized (this.sessionProgressByIdentity) {
+            savedPrev = this.sessionProgressByIdentity.get(targetKey);
+        }
+        long effSeqOverride = claimedSeqOverride > 0L ? claimedSeqOverride : target.signSeq;
         if (savedPrev != null) {
-            target.signSeq = Math.max(target.signSeq, savedPrev[0] + 1L);
+            if (claimedSeqOverride <= 0L) {
+                effSeqOverride = Math.max(effSeqOverride, savedPrev[0] + 1L);
+            }
             if (target.coldStartSec <= 0L && savedPrev[1] > 0L) {
                 target.coldStartSec = savedPrev[1];
             }
@@ -1134,6 +1219,9 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
         deleteQuietly(this.workDir.resolve("android_files").resolve("session"));
         this.restorePrefStoreFromGolden(target);
         this.bootstrapSdk(target.appId, target.deviceId, target.installId);
+        if (effSeqOverride > 0L) {
+            this.syncNativeSequenceAndInstallTime(this.activeProfile, effSeqOverride);
+        }
     }
 
     private void ensureDirectExecutionBound() {
