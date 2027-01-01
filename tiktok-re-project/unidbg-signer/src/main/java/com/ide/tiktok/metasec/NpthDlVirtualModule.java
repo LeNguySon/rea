@@ -10,6 +10,8 @@ import com.github.unidbg.linux.android.dvm.BaseVM;
 import com.github.unidbg.linux.android.dvm.DalvikVM64;
 import com.github.unidbg.linux.android.dvm.DvmClass;
 import com.github.unidbg.linux.android.dvm.DvmMethod;
+import com.github.unidbg.linux.android.dvm.DvmObject;
+import com.github.unidbg.linux.android.dvm.StringObject;
 import com.github.unidbg.linux.android.dvm.VM;
 import com.github.unidbg.memory.Memory;
 import com.github.unidbg.memory.SvcMemory;
@@ -25,6 +27,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -64,6 +67,10 @@ public final class NpthDlVirtualModule extends VirtualModule<VM> implements Hook
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final int ART_METHOD_STRIDE = 0x20;
     private static final int ART_ARENA_SIZE = 0x4000;
+    private static final long JNI_OFF_GET_STRING_CHARS = 0x528L;
+    private static final long JNI_OFF_RELEASE_STRING_CHARS = 0x530L;
+    private static final long JNI_OFF_GET_STRING_UTF_CHARS = 0x548L;
+    private static final long JNI_OFF_RELEASE_STRING_UTF_CHARS = 0x550L;
 
     private Map<Long, Module> handleToModule;
     private Map<Long, String> handleToVirtualLib;
@@ -102,6 +109,19 @@ public final class NpthDlVirtualModule extends VirtualModule<VM> implements Hook
 
     public long getLinkerSize() {
         return this.linkerSize;
+    }
+
+    public void registerVirtualSymbol(String symbolName, long address) {
+        ensureMapsInitialized();
+        if (symbolName != null && !symbolName.isBlank() && address != 0L) {
+            this.virtualSymbols.put(symbolName.trim(), address);
+        }
+    }
+
+    public void unregisterVirtualSymbol(String symbolName) {
+        if (this.virtualSymbols != null && symbolName != null) {
+            this.virtualSymbols.remove(symbolName.trim());
+        }
     }
 
     @Override
@@ -149,7 +169,7 @@ public final class NpthDlVirtualModule extends VirtualModule<VM> implements Hook
             return this.randSvcAddr;
         }
         String lib = libraryName.toLowerCase();
-        if (lib.contains("linker") || lib.contains("libdl")) {
+        if (lib.contains("linker") || lib.contains("libdl") || lib.contains("libart")) {
             Long addr = this.virtualSymbols.get(symbolName);
             if (addr != null) {
                 return addr;
@@ -178,6 +198,7 @@ public final class NpthDlVirtualModule extends VirtualModule<VM> implements Hook
         ArtMethodBridge bridge = new ArtMethodBridge(emu, dvm64, profileSupplier, jniCtx);
         SvcMemory svcMem = emu.getSvcMemory();
         installExceptionAwareFindClass(dvm64, jniFuncs, svcMem);
+        installHighVaStringJniBridge(dvm64, jniFuncs, svcMem);
         jniFuncs.setPointer(0x108L, svcMem.registerSvc(new Arm64Svc() {
             @Override
             public long handle(Emulator<?> e) {
@@ -198,6 +219,99 @@ public final class NpthDlVirtualModule extends VirtualModule<VM> implements Hook
                 return ptr;
             }
         }));
+    }
+
+    private static void installHighVaStringJniBridge(DalvikVM64 dvm64, UnidbgPointer jniFuncs, SvcMemory svcMem) {
+        final Map<Long, com.github.unidbg.memory.MemoryBlock> allocatedStringBlocks =
+                new ConcurrentHashMap<>();
+        jniFuncs.setPointer(JNI_OFF_GET_STRING_UTF_CHARS, svcMem.registerSvc(new Arm64Svc() {
+            @Override
+            public long handle(Emulator<?> e) {
+                RegisterContext ctx = e.getContext();
+                UnidbgPointer strPtr = ctx.getPointerArg(1);
+                UnidbgPointer isCopy = ctx.getPointerArg(2);
+                if (strPtr == null) {
+                    return 0L;
+                }
+                DvmObject<?> obj = dvm64.getObject(strPtr.toIntPeer());
+                if (!(obj instanceof StringObject so) || so.getValue() == null) {
+                    return 0L;
+                }
+                byte[] utf8 = so.getValue().getBytes(StandardCharsets.UTF_8);
+                byte[] nul = Arrays.copyOf(utf8, utf8.length + 1);
+                UnidbgPointer mem = allocIndependentStringBlock(e, nul.length, allocatedStringBlocks);
+                if (mem == null) {
+                    return 0L;
+                }
+                if (isCopy != null) {
+                    isCopy.setByte(0L, (byte) 1);
+                }
+                mem.write(0L, nul, 0, nul.length);
+                return mem.peer;
+            }
+        }));
+        jniFuncs.setPointer(JNI_OFF_GET_STRING_CHARS, svcMem.registerSvc(new Arm64Svc() {
+            @Override
+            public long handle(Emulator<?> e) {
+                RegisterContext ctx = e.getContext();
+                UnidbgPointer strPtr = ctx.getPointerArg(1);
+                UnidbgPointer isCopy = ctx.getPointerArg(2);
+                if (strPtr == null) {
+                    return 0L;
+                }
+                DvmObject<?> obj = dvm64.getObject(strPtr.toIntPeer());
+                if (!(obj instanceof StringObject so) || so.getValue() == null) {
+                    return 0L;
+                }
+                char[] chars = so.getValue().toCharArray();
+                ByteBuffer bb = ByteBuffer.allocate(chars.length * 2 + 2).order(ByteOrder.LITTLE_ENDIAN);
+                for (char ch : chars) {
+                    bb.putChar(ch);
+                }
+                bb.putShort((short) 0);
+                byte[] u16 = bb.array();
+                UnidbgPointer mem = allocIndependentStringBlock(e, u16.length, allocatedStringBlocks);
+                if (mem == null) {
+                    return 0L;
+                }
+                if (isCopy != null) {
+                    isCopy.setByte(0L, (byte) 1);
+                }
+                mem.write(0L, u16, 0, u16.length);
+                return mem.peer;
+            }
+        }));
+        Arm64Svc releaseSvc = new Arm64Svc() {
+            @Override
+            public long handle(Emulator<?> e) {
+                UnidbgPointer ptr = e.getContext().getPointerArg(2);
+                if (ptr != null) {
+                    com.github.unidbg.memory.MemoryBlock block = allocatedStringBlocks.remove(ptr.peer);
+                    if (block != null) {
+                        block.free();
+                    }
+                }
+                return 0L;
+            }
+        };
+        jniFuncs.setPointer(JNI_OFF_RELEASE_STRING_UTF_CHARS, svcMem.registerSvc(releaseSvc));
+        jniFuncs.setPointer(JNI_OFF_RELEASE_STRING_CHARS, svcMem.registerSvc(releaseSvc));
+    }
+
+    private static UnidbgPointer allocIndependentStringBlock(
+            Emulator<?> e,
+            int len,
+            Map<Long, com.github.unidbg.memory.MemoryBlock> allocatedStringBlocks) {
+        if (len <= 0) {
+            return null;
+        }
+        com.github.unidbg.memory.MemoryBlock block = e.getMemory().malloc(len, true);
+        if (block == null || block.getPointer() == null) {
+            return null;
+        }
+        UnidbgPointer ptr = block.getPointer();
+        allocatedStringBlocks.put(ptr.peer, block);
+        return ptr;
     }
 
     private static void installExceptionAwareFindClass(DalvikVM64 dvm64, Pointer jniFuncs, SvcMemory svcMem) {

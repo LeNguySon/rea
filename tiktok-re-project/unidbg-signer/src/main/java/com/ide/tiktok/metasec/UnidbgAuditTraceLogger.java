@@ -172,10 +172,15 @@ public final class UnidbgAuditTraceLogger implements AutoCloseable {
     }
 
     public void emitIo(String path, int oflags, boolean exists, String contentPreview) {
+        emitIo(path, oflags, exists, exists ? 0 : 2, contentPreview);
+    }
+
+    public void emitIo(String path, int oflags, boolean exists, int errno, String contentPreview) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("path", redactPreview(path));
         data.put("oflags", oflags);
         data.put("exists", exists);
+        data.put("errno", errno);
         if (contentPreview != null && !contentPreview.isEmpty()) {
             boolean isProc = path != null && path.startsWith("/proc/");
             int cap = isProc ? MAX_PROC_PREVIEW_CHARS : MAX_PREVIEW_CHARS;
@@ -193,6 +198,26 @@ public final class UnidbgAuditTraceLogger implements AutoCloseable {
             data.put("content_preview", redacted);
         }
         emitInternal("io_resolver", "open", data, true);
+    }
+
+    public void emitPatch(
+            String patchId,
+            String mode,
+            String targetSo,
+            String symbolOrOffset,
+            long returnValue,
+            String event,
+            Map<String, Object> extra) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("patch_id", safeStr(patchId));
+        data.put("mode", safeStr(mode));
+        data.put("target_so", safeStr(targetSo));
+        data.put("symbol_or_offset", safeStr(symbolOrOffset));
+        data.put("return_value", returnValue);
+        if (extra != null && !extra.isEmpty()) {
+            data.putAll(extra);
+        }
+        emit("patch_manager", safeStr(event), data);
     }
 
     public void emitProperty(String key, String value) {

@@ -1,0 +1,31 @@
+{
+  "schema": "unidbg.patch_config.v1",
+  "apk_version": "48.4.2",
+  "target_so": "libmetasec_ov.so",
+  "so_sha256": "16184808049232a238c01d51016da508076727c35bf3c78e0c7dd1d5e2895da8",
+  "rules": [
+    {
+      "patch_id": "tee_attestation_boundary_sample",
+      "enabled": false,
+      "category": "tee_keymint_boundary",
+      "mode": "INLINE_ARM64",
+      "symbol": null,
+      "relative_offset": "0x0",
+      "expected_bytes_hex": "0000000000000000",
+      "return_value": 0,
+      "reason": "Template sample (disabled) for native TEE/KeyMint boundary requiring verified offset and original bytes"
+    },
+    {
+      "patch_id": "libart_get_created_javavms_hook",
+      "enabled": false,
+      "category": "libart_boundary",
+      "mode": "VIRTUAL_SYMBOL",
+      "hook_engine": "arm64_svc",
+      "symbol": "JNI_GetCreatedJavaVMs",
+      "relative_offset": null,
+      "expected_bytes_hex": "",
+      "return_value": 0,
+      "reason": "Optional libart.so boundary symbol outside NpthDlVirtualModule (disabled by default)"
+    }
+  ]
+}

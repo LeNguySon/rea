@@ -32,7 +32,15 @@ import unicorn.Arm64Const;
 public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
     private static final Pattern PROC_FD_PATTERN = Pattern.compile("^/proc/(?:self|\\d+)/fd/(\\d+)$");
     private static final int UTSNAME_FIELD_LEN = 65;
+    private static final int NR_IOCTL = 29;
     private static final int NR_STATFS = 43;
+    private static final int EBADF = 9;
+    private static final int ENOTTY = 25;
+    private static final int ENOSYS = 38;
+    private static final long IOCTL_TCGETS = 0x5401L;
+    private static final long IOCTL_TIOCGWINSZ = 0x5413L;
+    private static final long IOCTL_FIONREAD = 0x541BL;
+    private static final long IOCTL_FIONBIO = 0x5421L;
     private static final int NR_FSTATFS = 44;
     private static final int NR_READ = 63;
     private static final int NR_READLINKAT = 78;
@@ -69,6 +77,8 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
     private final AtomicLong ptraceInterceptCount = new AtomicLong(0);
     private final AtomicLong signalTrapCount = new AtomicLong(0);
     private final AtomicLong unameInterceptCount = new AtomicLong(0);
+    private final Map<Integer, AtomicLong> unhandledSyscallCounts = new ConcurrentHashMap<>();
+    private final ThreadLocal<Integer> lastUnknownSyscallNr = new ThreadLocal<>();
     private final AtomicLong minMonotonicNs = new AtomicLong(0L);
     private final AtomicLong wallClockSeq = new AtomicLong(0L);
     private final AtomicLong cputimeSeqNs = new AtomicLong(0L);
@@ -123,12 +133,61 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
             if (handleDirectSyscall(backend, emulator, nr)) {
                 return;
             }
+            this.lastUnknownSyscallNr.remove();
+            try {
+                super.hook(backend, intno, swi, user);
+                Integer already = this.lastUnknownSyscallNr.get();
+                long ret = backend.reg_read(Arm64Const.UC_ARM64_REG_X0).longValue();
+                if (ret == -ENOSYS && !Integer.valueOf(nr).equals(already)) {
+                    recordUnhandledSyscall(nr, "ENOSYS");
+                }
+            } catch (UnsupportedOperationException uoe) {
+                recordUnhandledSyscall(nr, uoe.getMessage());
+                emulator.getMemory().setErrno(ENOSYS);
+                backend.reg_write(Arm64Const.UC_ARM64_REG_X0, -ENOSYS);
+            } finally {
+                this.lastUnknownSyscallNr.remove();
+            }
+            return;
         }
         super.hook(backend, intno, swi, user);
     }
 
+    @Override
+    protected boolean handleUnknownSyscall(Emulator<?> emulator, int nr) {
+        this.lastUnknownSyscallNr.set(nr);
+        recordUnhandledSyscall(nr, "ENOSYS");
+        emulator.getMemory().setErrno(ENOSYS);
+        emulator.getBackend().reg_write(Arm64Const.UC_ARM64_REG_X0, -ENOSYS);
+        return true;
+    }
+
+    private void recordUnhandledSyscall(int nr, String detail) {
+        this.unhandledSyscallCounts.computeIfAbsent(nr, k -> new AtomicLong(0)).incrementAndGet();
+        UnidbgAuditTraceLogger log = this.auditLogger;
+        if (log != null) {
+            Map<String, Object> fields = new java.util.LinkedHashMap<>();
+            fields.put("nr", nr);
+            fields.put("ret", -ENOSYS);
+            fields.put("errno", "ENOSYS");
+            if (detail != null && !detail.isEmpty()) {
+                fields.put("detail", detail);
+            }
+            log.emitSyscall("unhandled_syscall", fields);
+        }
+    }
+
+    public Map<Integer, Long> getUnhandledSyscallCounts() {
+        Map<Integer, Long> out = new java.util.LinkedHashMap<>();
+        for (Map.Entry<Integer, AtomicLong> e : this.unhandledSyscallCounts.entrySet()) {
+            out.put(e.getKey(), e.getValue().get());
+        }
+        return out;
+    }
+
     private boolean handleDirectSyscall(Backend backend, Emulator<?> emulator, int nr) {
         return switch (nr) {
+            case NR_IOCTL -> handleIoctl(backend, emulator);
             case NR_STATFS, NR_FSTATFS -> handleStatFsSyscall(backend, emulator, nr);
             case NR_PRCTL -> handleCustomPrctl(backend, emulator);
             case NR_READ, NR_RECVFROM -> handleNetlinkRead(backend, emulator, nr);
@@ -147,6 +206,41 @@ public final class ResilientARM64SyscallHandler extends ARM64SyscallHandler {
     private static boolean writeIntRet(Backend backend, int val) {
         backend.reg_write(Arm64Const.UC_ARM64_REG_X0, val);
         return true;
+    }
+
+    private boolean handleIoctl(Backend backend, Emulator<?> emulator) {
+        RegisterContext ctx = emulator.getContext();
+        int fd = ctx.getIntArg(0);
+        long req = ctx.getLongArg(1) & 0xFFFFFFFFL;
+        NewFileIO file = this.fdMap.get(fd);
+        if (file == null) {
+            emulator.getMemory().setErrno(EBADF);
+            return writeIntRet(backend, -EBADF);
+        }
+        if (req == IOCTL_FIONBIO) {
+            return writeIntRet(backend, 0);
+        }
+        if (req == IOCTL_TCGETS || req == IOCTL_TIOCGWINSZ) {
+            emulator.getMemory().setErrno(ENOTTY);
+            return writeIntRet(backend, -ENOTTY);
+        }
+        try {
+            int ret = file.ioctl(emulator, req, ctx.getLongArg(2));
+            if (ret == -1) {
+                emulator.getMemory().setErrno(ENOTTY);
+                return writeIntRet(backend, -ENOTTY);
+            }
+            return writeIntRet(backend, ret);
+        } catch (UnsupportedOperationException uoe) {
+            emulator.getMemory().setErrno(ENOTTY);
+            if (req != IOCTL_FIONREAD) {
+                UnidbgAuditTraceLogger log = this.auditLogger;
+                if (log != null) {
+                    log.emitSyscall("ioctl", Map.of("fd", fd, "req", "0x" + Long.toHexString(req), "ret", -ENOTTY));
+                }
+            }
+            return writeIntRet(backend, -ENOTTY);
+        }
     }
 
     private DeviceProfileConfig currentProfile() {

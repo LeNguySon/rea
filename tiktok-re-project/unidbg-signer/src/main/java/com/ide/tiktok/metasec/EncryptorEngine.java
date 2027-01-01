@@ -19,6 +19,8 @@ import com.github.unidbg.unix.UnixSyscallHandler;
 import com.ide.tiktok.metasec.jni.BuildAndRuntimeJniTemplate;
 import com.ide.tiktok.metasec.jni.JniMockContext;
 import com.ide.tiktok.metasec.jni.ModularJniRouter;
+import com.ide.tiktok.metasec.patch.NativePatchManager;
+import com.ide.tiktok.metasec.patch.PatchConfig;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -47,6 +49,8 @@ public final class EncryptorEngine implements AutoCloseable {
     private final NativeMemoryGuard memoryGuard;
     private final AtomicLong invocationCount = new AtomicLong(0);
     private final String appVersion;
+    private final UnidbgAuditTraceLogger auditLogger;
+    private final NativePatchManager patchManager = new NativePatchManager();
     private volatile boolean ready;
 
     public EncryptorEngine() throws Exception {
@@ -64,38 +68,64 @@ public final class EncryptorEngine implements AutoCloseable {
         boolean useDynarmic = "dynarmic".equals(effBackend) || "auto".equals(effBackend);
         this.workDir = Files.createTempDirectory("tiktok-encryptor-");
         File soFile = this.materializeResource(spec.soResourcePath("libEncryptor.so"), "libEncryptor.so");
-        AndroidEmulatorBuilder builder = new AndroidEmulatorBuilder(true) {
-            @Override
-            public AndroidEmulator build() {
-                return new AndroidARM64Emulator(this.processName, this.rootDir, this.backendFactories) {
-                    @Override
-                    protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svcMemory) {
-                        return new ResilientARM64SyscallHandler(svcMemory, DeviceProfileConfig.loadDefault());
-                    }
-                };
-            }
-        };
-        if (useDynarmic) {
-            builder.addBackendFactory(new DynarmicFactory(true));
-        } else {
-            builder.addBackendFactory(new Unicorn2Factory(true));
-        }
         DeviceProfileConfig defaultProf = DeviceProfileConfig.loadDefault();
-        builder.setProcessName(defaultProf.packageName);
-        this.emulator = builder.build();
-        this.emulator.getMemory().setLibraryResolver(new AndroidResolver(23));
-        SandboxVfsResolver vfs = new SandboxVfsResolver(defaultProf);
-        this.emulator.getSyscallHandler().addIOResolver(vfs);
-        vfs.installSystemPropertyHook(this.emulator);
-        this.vm = this.emulator.createDalvikVM();
-        JniMockContext jniCtx = new JniMockContext(() -> defaultProf, this.workDir, null, new LinkedHashMap<>(), new AtomicLong(0L));
-        this.vm.setJni(new ModularJniRouter(jniCtx).install(new BuildAndRuntimeJniTemplate()));
-        this.vm.setVerbose(Boolean.getBoolean("metasec.verbose"));
-        this.memoryGuard = new NativeMemoryGuard(this.emulator, this.vm);
-        this.encryptorClass = this.vm.resolveClass("com/bytedance/frameworks/encryptor/EncryptorUtil");
-        DalvikModule dm = this.vm.loadLibrary(soFile, true);
-        this.module = dm.getModule();
-        dm.callJNI_OnLoad(this.emulator);
+        this.auditLogger = UnidbgAuditTraceLogger.fromSystemProperty(
+                () -> "encryptor", () -> defaultProf.model);
+        boolean initOk = false;
+        try {
+            AndroidEmulatorBuilder builder = new AndroidEmulatorBuilder(true) {
+                @Override
+                public AndroidEmulator build() {
+                    return new AndroidARM64Emulator(this.processName, this.rootDir, this.backendFactories) {
+                        @Override
+                        protected com.github.unidbg.memory.Memory createMemory(
+                                UnixSyscallHandler<AndroidFileIO> syscallHandler,
+                                String[] envs) {
+                            return new AslrRuntimeSupport.AslrAndroidElfLoader(
+                                    this, syscallHandler, defaultProf.effectiveProcessEnvArray());
+                        }
+
+                        @Override
+                        protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svcMemory) {
+                            ResilientARM64SyscallHandler h = new ResilientARM64SyscallHandler(svcMemory, defaultProf);
+                            h.setAuditLogger(auditLogger);
+                            return h;
+                        }
+                    };
+                }
+            };
+            if (useDynarmic) {
+                builder.addBackendFactory(new DynarmicFactory(true));
+            } else {
+                builder.addBackendFactory(new Unicorn2Factory(true));
+            }
+            builder.setProcessName(defaultProf.packageName);
+            this.emulator = builder.build();
+            this.emulator.getMemory().setLibraryResolver(new AndroidResolver(23));
+            SandboxVfsResolver vfs = new SandboxVfsResolver(defaultProf);
+            vfs.setAuditLogger(this.auditLogger);
+            this.emulator.getSyscallHandler().addIOResolver(vfs);
+            vfs.installSystemPropertyHook(this.emulator);
+            this.vm = this.emulator.createDalvikVM();
+            JniMockContext jniCtx = new JniMockContext(() -> defaultProf, this.workDir, null, new LinkedHashMap<>(), new AtomicLong(0L));
+            ModularJniRouter encRouter = new ModularJniRouter(jniCtx).install(new BuildAndRuntimeJniTemplate());
+            encRouter.setAuditLogger(this.auditLogger);
+            this.vm.setJni(encRouter);
+            this.vm.setVerbose(Boolean.getBoolean("metasec.verbose"));
+            this.memoryGuard = new NativeMemoryGuard(this.emulator, this.vm);
+            this.encryptorClass = this.vm.resolveClass("com/bytedance/frameworks/encryptor/EncryptorUtil");
+            DalvikModule dm = this.vm.loadLibrary(soFile, true);
+            this.module = dm.getModule();
+            this.patchManager.apply(
+                    this.emulator, this.module, soFile.toPath(), spec, "libEncryptor.so",
+                    PatchConfig.fromSystemProperty(), null, this.auditLogger);
+            dm.callJNI_OnLoad(this.emulator);
+            initOk = true;
+        } finally {
+            if (!initOk) {
+                this.close();
+            }
+        }
         this.memoryGuard.cleanupAfterRequest();
         this.ready = true;
         if (useDynarmic) {
@@ -201,12 +231,23 @@ public final class EncryptorEngine implements AutoCloseable {
     @Override
     public void close() {
         try {
-            this.memoryGuard.close();
+            this.patchManager.revertAll();
         } catch (Exception ignored) {
         }
         try {
-            this.emulator.close();
+            if (this.memoryGuard != null) {
+                this.memoryGuard.close();
+            }
         } catch (Exception ignored) {
+        }
+        try {
+            if (this.emulator != null) {
+                this.emulator.close();
+            }
+        } catch (Exception ignored) {
+        }
+        if (this.auditLogger != null) {
+            this.auditLogger.close();
         }
         try {
             Files.walk(this.workDir, new FileVisitOption[0])

@@ -128,6 +128,8 @@ public final class DeviceProfileConfig {
     public java.util.List<Map<String, Object>> thermalZones = new java.util.ArrayList<>();
     public java.util.List<String> inputDevices = new java.util.ArrayList<>();
     public java.util.List<Map<String, Object>> cpuPolicies = new java.util.ArrayList<>();
+    public java.util.List<String> dnsServers = new java.util.ArrayList<>();
+    public Map<String, String> processEnviron = new LinkedHashMap<>();
     public boolean offlineSessionFixture4842 = false;
 
     public DeviceProfileConfig copy() {
@@ -458,7 +460,100 @@ public final class DeviceProfileConfig {
             }
         }
         harmonizeVendorDefaultsIfChanged(obj, prevBrand, prevModel);
+        applyDnsAndEnvironOverrides(obj);
         EnvV5ProfileMapper.applyTelemetry(this, obj);
+    }
+
+    private void applyDnsAndEnvironOverrides(JsonNode obj) {
+        JsonNode dnsNode = obj.has("dnsServers") ? obj.get("dnsServers") : obj.get("dns_servers");
+        if (dnsNode != null && dnsNode.isArray()) {
+            java.util.List<String> parsed = new java.util.ArrayList<>();
+            for (JsonNode entry : dnsNode) {
+                if (parsed.size() >= 8) {
+                    break;
+                }
+                String clean = entry != null && !entry.isNull() ? entry.asText("").trim() : "";
+                if (!clean.isEmpty()) {
+                    parsed.add(validateNoCtlMax(clean, 64, "dnsServers"));
+                }
+            }
+            if (!parsed.isEmpty()) {
+                this.dnsServers = parsed;
+            }
+        }
+        JsonNode envNode = obj.has("processEnviron") ? obj.get("processEnviron") : obj.get("environ");
+        if (envNode != null && envNode.isObject()) {
+            Map<String, String> parsed = new LinkedHashMap<>();
+            var fields = envNode.fields();
+            while (fields.hasNext() && parsed.size() < 48) {
+                var e = fields.next();
+                String k = e.getKey() == null ? "" : e.getKey().trim();
+                String v = e.getValue() == null || e.getValue().isNull() ? "" : e.getValue().asText("");
+                if (!k.isEmpty() && !k.contains("=") && k.matches("^[A-Za-z_][A-Za-z0-9_]{0,63}$")) {
+                    parsed.put(k, validateNoCtlMax(v, 512, "processEnviron"));
+                }
+            }
+            if (!parsed.isEmpty()) {
+                this.processEnviron = parsed;
+            }
+        }
+    }
+
+    public java.util.List<String> effectiveDnsServers() {
+        if (this.dnsServers != null && !this.dnsServers.isEmpty()) {
+            java.util.List<String> out = new java.util.ArrayList<>();
+            for (String s : this.dnsServers) {
+                if (s != null && !s.isBlank()) {
+                    out.add(s.trim());
+                }
+            }
+            if (!out.isEmpty()) {
+                return out;
+            }
+        }
+        return java.util.List.of("8.8.8.8", "1.1.1.1");
+    }
+
+    public String effectiveDnsServer(int index) {
+        java.util.List<String> list = effectiveDnsServers();
+        return (index >= 0 && index < list.size()) ? list.get(index) : "";
+    }
+
+    public Map<String, String> effectiveProcessEnviron() {
+        String bootCp = "/apex/com.android.art/javalib/core-oj.jar:"
+                + "/apex/com.android.art/javalib/core-libart.jar:"
+                + "/system/framework/framework.jar";
+        Map<String, String> env = new LinkedHashMap<>();
+        env.put("ANDROID_ROOT", "/system");
+        env.put("ANDROID_DATA", "/data");
+        env.put("ANDROID_STORAGE", "/storage");
+        env.put("EXTERNAL_STORAGE", "/sdcard");
+        env.put("ANDROID_ART_ROOT", "/apex/com.android.art");
+        env.put("ANDROID_I18N_ROOT", "/apex/com.android.i18n");
+        env.put("ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata");
+        env.put("BOOTCLASSPATH", bootCp);
+        env.put("DEX2OATBOOTCLASSPATH", bootCp);
+        env.put("LD_LIBRARY_PATH", androidNativeLibDir() + ":/system/lib64:/vendor/lib64");
+        env.put("TMPDIR", androidCacheDir());
+        env.put("HOME", androidDataDir());
+        if (this.processEnviron != null) {
+            for (Map.Entry<String, String> e : this.processEnviron.entrySet()) {
+                if (e.getKey() != null && !e.getKey().isBlank() && e.getValue() != null) {
+                    env.put(e.getKey().trim(), e.getValue());
+                }
+            }
+        }
+        return env;
+    }
+
+    public String[] effectiveProcessEnvArray() {
+        Map<String, String> env = effectiveProcessEnviron();
+        String[] out = new String[env.size()];
+        int i = 0;
+        for (Map.Entry<String, String> e : env.entrySet()) {
+            out[i++] = e.getKey() + "=" + e.getValue();
+        }
+        return out;
     }
 
     private void harmonizeVendorDefaultsIfChanged(JsonNode obj, String prevBrand, String prevModel) {
@@ -1130,6 +1225,8 @@ public final class DeviceProfileConfig {
         if (this.thermalZones != null && !this.thermalZones.isEmpty()) m.put("thermal_zones", new java.util.ArrayList<>(this.thermalZones));
         if (this.inputDevices != null && !this.inputDevices.isEmpty()) m.put("input_devices", new java.util.ArrayList<>(this.inputDevices));
         if (this.cpuPolicies != null && !this.cpuPolicies.isEmpty()) m.put("cpu_policies", new java.util.ArrayList<>(this.cpuPolicies));
+        if (this.dnsServers != null && !this.dnsServers.isEmpty()) m.put("dnsServers", new java.util.ArrayList<>(this.dnsServers));
+        if (this.processEnviron != null && !this.processEnviron.isEmpty()) m.put("processEnviron", new LinkedHashMap<>(this.processEnviron));
         return m;
     }
 }

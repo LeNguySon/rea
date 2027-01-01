@@ -196,7 +196,75 @@ final class EnvV5ProfileMapper {
             if (wifi != null && wifi.isObject() && wifi.has("rssi")) {
                 cfg.wifiRssi = wifi.path("rssi").asInt(-55);
             }
+            applyDnsList(cfg, net.get("dns_servers"));
         }
+        if (cfg.dnsServers == null || cfg.dnsServers.isEmpty()) {
+            JsonNode props = obj.get("properties");
+            if (props != null && props.isObject()) {
+                List<String> propDns = new ArrayList<>();
+                for (String k : List.of("net.dns1", "net.dns2")) {
+                    String v = txt(props, k);
+                    if (isCleanToken(v, 64)) {
+                        propDns.add(v);
+                    }
+                }
+                if (!propDns.isEmpty()) {
+                    cfg.dnsServers = propDns;
+                }
+            }
+        }
+        JsonNode envNode = obj.get("environ");
+        if (envNode == null || !envNode.isObject()) {
+            envNode = obj.get("process_environ");
+        }
+        if (envNode != null && envNode.isObject()) {
+            Map<String, String> parsed = new LinkedHashMap<>();
+            var fields = envNode.fields();
+            while (fields.hasNext() && parsed.size() < 48) {
+                var e = fields.next();
+                String k = e.getKey() == null ? "" : e.getKey().trim();
+                String v = e.getValue() == null || e.getValue().isNull() ? "" : e.getValue().asText("").trim();
+                if (!k.isEmpty() && k.matches("^[A-Za-z_][A-Za-z0-9_]{0,63}$") && isCleanTokenOrEmpty(v, 512)) {
+                    parsed.put(k, v);
+                }
+            }
+            if (!parsed.isEmpty()) {
+                cfg.processEnviron = parsed;
+            }
+        }
+    }
+
+    private static void applyDnsList(DeviceProfileConfig cfg, JsonNode dnsNode) {
+        if (dnsNode == null || !dnsNode.isArray()) {
+            return;
+        }
+        List<String> parsed = new ArrayList<>();
+        for (JsonNode d : dnsNode) {
+            String v = d == null || d.isNull() ? "" : d.asText("").trim();
+            if (isCleanToken(v, 64) && parsed.size() < 8) {
+                parsed.add(v);
+            }
+        }
+        if (!parsed.isEmpty()) {
+            cfg.dnsServers = parsed;
+        }
+    }
+
+    private static boolean isCleanToken(String s, int maxLen) {
+        return s != null && !s.isEmpty() && isCleanTokenOrEmpty(s, maxLen);
+    }
+
+    private static boolean isCleanTokenOrEmpty(String s, int maxLen) {
+        if (s == null || s.length() > maxLen) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch < 0x20 || ch > 0x7E) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void applyLists(DeviceProfileConfig cfg, JsonNode obj) {

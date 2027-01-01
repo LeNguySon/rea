@@ -31,6 +31,8 @@ import com.ide.tiktok.metasec.jni.JniMockContext;
 import com.ide.tiktok.metasec.jni.MetaSecBridgeJniTemplate;
 import com.ide.tiktok.metasec.jni.ModularJniRouter;
 import com.ide.tiktok.metasec.jni.SystemServicesJniTemplate;
+import com.ide.tiktok.metasec.patch.NativePatchManager;
+import com.ide.tiktok.metasec.patch.PatchConfig;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.File;
 import java.io.InputStream;
@@ -120,6 +122,7 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
     private final NpthDlVirtualModule npthDlModule;
     private final ModularJniRouter jniRouter;
     private final UnidbgAuditTraceLogger auditLogger;
+    private final NativePatchManager patchManager = new NativePatchManager();
     private final ApkVersionSignatureSpec.Spec soSpec;
     private final ApkVersionSignatureSpec.ElfRwWindow rwWindow;
     private final AtomicLong invocationCount = new AtomicLong(0);
@@ -200,7 +203,8 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     protected com.github.unidbg.memory.Memory createMemory(
                             UnixSyscallHandler<AndroidFileIO> syscallHandler,
                             String[] envs) {
-                        return new AslrRuntimeSupport.AslrAndroidElfLoader(this, syscallHandler);
+                        return new AslrRuntimeSupport.AslrAndroidElfLoader(
+                                this, syscallHandler, activeProfile.effectiveProcessEnvArray());
                     }
 
                     @Override
@@ -323,6 +327,17 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                     this.soSpec.rwVaddrFallback(),
                     this.module.size);
             this.vfsResolver.setLoadedModuleRange(this.module.base, this.module.size);
+            try {
+                this.patchManager.apply(
+                        this.emulator, this.module, metasec.toPath(), this.soSpec, "libmetasec_ov.so",
+                        PatchConfig.fromSystemProperty(), this.npthDlModule, this.auditLogger);
+            } catch (Throwable patchErr) {
+                try {
+                    this.close();
+                } catch (Exception ignored) {
+                }
+                throw patchErr instanceof Exception ex ? ex : new RuntimeException(patchErr);
+            }
             if ("48.4.2".equals(this.soSpec.appVersion()) && this.module != null) {
                 long signModePatchAddr = this.module.base + 0x5f920L;
                 byte[] origInsn = this.emulator.getBackend().mem_read(signModePatchAddr, 4);
@@ -1622,11 +1637,19 @@ public final class MetaSecEngine implements MetaSecWorker, Worker {
                 } catch (Throwable ignored) {
                 }
                 try {
-                    this.memoryGuard.close();
+                    this.patchManager.revertAll();
                 } catch (Exception ignored) {
                 }
                 try {
-                    this.emulator.close();
+                    if (this.memoryGuard != null) {
+                        this.memoryGuard.close();
+                    }
+                } catch (Exception ignored) {
+                }
+                try {
+                    if (this.emulator != null) {
+                        this.emulator.close();
+                    }
                 } catch (Exception ignored) {
                 }
                 if (this.auditLogger != null) {

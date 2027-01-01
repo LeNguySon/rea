@@ -31,14 +31,92 @@ public final class AslrRuntimeSupport {
     private AslrRuntimeSupport() {}
 
     public static final class AslrAndroidElfLoader extends AndroidElfLoader {
+        private long stackRelocDelta;
+        private UnidbgPointer customEnvironPtr;
+
         public AslrAndroidElfLoader(
                 Emulator<AndroidFileIO> emulator,
                 UnixSyscallHandler<AndroidFileIO> syscallHandler) {
+            this(emulator, syscallHandler, null);
+        }
+
+        public AslrAndroidElfLoader(
+                Emulator<AndroidFileIO> emulator,
+                UnixSyscallHandler<AndroidFileIO> syscallHandler,
+                String[] processEnvs) {
             super(emulator, syscallHandler);
             long highMmap = pickUniqueAlignedBase(MMAP_ASLR_FLOOR, LAST_MMAP_BASE);
             this.setMMapBaseAddress(highMmap);
             long highStackTop = pickUniqueAlignedBase(STACK_ASLR_FLOOR, LAST_STACK_BASE);
             relocateInitialStackToHighVa(emulator, highStackTop);
+            if (processEnvs != null && processEnvs.length > 0) {
+                installProcessEnviron(emulator, processEnvs);
+            }
+        }
+
+        private void installProcessEnviron(Emulator<AndroidFileIO> emu, String[] processEnvs) {
+            java.util.List<byte[]> entries = new java.util.ArrayList<>(processEnvs.length);
+            int strBytes = 0;
+            for (String raw : processEnvs) {
+                if (raw == null || raw.isEmpty() || raw.indexOf('=') <= 0) {
+                    continue;
+                }
+                byte[] utf8 = raw.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                entries.add(utf8);
+                strBytes += utf8.length + 1;
+            }
+            if (entries.isEmpty()) {
+                return;
+            }
+            int ptrTableBytes = (entries.size() + 1) * 8;
+            int total = Math.max(0x1000, ((ptrTableBytes + strBytes + 0xFFF) & ~0xFFF));
+            UnidbgPointer envRegion = this.mmap(total, UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
+            if (envRegion == null) {
+                return;
+            }
+            long strCursor = envRegion.peer + ptrTableBytes;
+            int off = 0;
+            for (int i = 0; i < entries.size(); i++) {
+                byte[] b = entries.get(i);
+                long slotAddr = strCursor + off;
+                envRegion.setLong((long) i * 8L, slotAddr);
+                envRegion.write(ptrTableBytes + off, b, 0, b.length);
+                envRegion.setByte(ptrTableBytes + off + b.length, (byte) 0);
+                off += b.length + 1;
+            }
+            envRegion.setLong((long) entries.size() * 8L, 0L);
+            this.customEnvironPtr = UnidbgPointer.pointer(emu, envRegion.peer);
+            try {
+                Field envField = AndroidElfLoader.class.getDeclaredField("environ");
+                envField.setAccessible(true);
+                envField.set(this, this.customEnvironPtr);
+            } catch (Throwable ignored) {
+            }
+            // Update KernelArgumentBlock->envp pointed to by TPIDR_EL0[3] (offset +24 on ARM64)
+            // so Bionic libc DT_INIT_ARRAY picks up our dynamic process environ automatically.
+            try {
+                Backend bk = this.backend;
+                long tls = bk.reg_read(Arm64Const.UC_ARM64_REG_TPIDR_EL0).longValue();
+                if (tls != 0L) {
+                    long kArgs = ByteBuffer.wrap(bk.mem_read(tls + 24L, 8))
+                            .order(ByteOrder.LITTLE_ENDIAN).getLong(0);
+                    if (kArgs != 0L) {
+                        byte[] envpAddr = ByteBuffer.allocate(8)
+                                .order(ByteOrder.LITTLE_ENDIAN).putLong(envRegion.peer).array();
+                        bk.mem_write(kArgs + 16L, envpAddr);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public com.github.unidbg.Symbol dlsym(long handle, String symbol) {
+            if ("environ".equals(symbol) && this.customEnvironPtr != null) {
+                return new com.github.unidbg.virtualmodule.VirtualSymbol(
+                        "environ", null, this.customEnvironPtr.peer);
+            }
+            return super.dlsym(handle, symbol);
         }
 
         private void relocateInitialStackToHighVa(Emulator<AndroidFileIO> emu, long highStackTop) {
@@ -76,11 +154,21 @@ public final class AslrRuntimeSupport {
             this.sp = 0L;
             this.setStackPoint(highStackTop);
             this.setStackPoint(highStackTop - used);
+            this.stackRelocDelta = delta;
 
             try {
                 bk.mem_unmap(lowBase, size);
             } catch (Throwable ignored) {
             }
+        }
+
+        @Override
+        public UnidbgPointer allocateThreadStack(int index) {
+            UnidbgPointer low = super.allocateThreadStack(index);
+            if (low == null || this.stackRelocDelta == 0L) {
+                return low;
+            }
+            return UnidbgPointer.pointer(this.emulator, low.peer + this.stackRelocDelta);
         }
 
         private void relocateTlsAndEnviron(

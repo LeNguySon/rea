@@ -178,16 +178,14 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
         if (pathname == null) {
             return null;
         }
-        String cleanProc = pathname.trim().replaceAll("/+$", "");
-        if (cleanProc.isEmpty()) {
-            cleanProc = "/";
-        }
-        if (isBlockedAntiVmPath(cleanProc)) {
+        String cleanProc = canonicalizePosixPath(pathname);
+        int blockedErrno = classifyBlockedPathErrno(cleanProc);
+        if (blockedErrno != 0) {
             UnidbgAuditTraceLogger log = this.auditLogger;
             if (log != null) {
-                log.emitIo(cleanProc, oflags, false, null);
+                log.emitIo(cleanProc, oflags, false, blockedErrno, null);
             }
-            return FileResult.failed(2);
+            return FileResult.failed(blockedErrno);
         }
         FileResult<AndroidFileIO> dirHit = resolveVirtualDirectory(cleanProc, oflags);
         if (dirHit != null) {
@@ -275,7 +273,7 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
             if (log != null) {
                 String preview = shouldPreviewAuditPath(norm)
                         ? new String(content, StandardCharsets.UTF_8) : null;
-                log.emitIo(norm, oflags, true, preview);
+                log.emitIo(norm, oflags, true, 0, preview);
             }
             return FileResult.success(new ByteArrayFileIO(oflags, norm, content));
         }
@@ -367,16 +365,56 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
         return null;
     }
 
-    private static boolean isBlockedAntiVmPath(String path) {
-        String low = path.toLowerCase(Locale.ROOT);
-        return low.startsWith("/sbin/")
+    public static String canonicalizePosixPath(String pathname) {
+        if (pathname == null) {
+            return "";
+        }
+        String raw = pathname.trim();
+        if (raw.isEmpty()) {
+            return "";
+        }
+        boolean absolute = raw.startsWith("/");
+        java.util.Deque<String> stack = new java.util.ArrayDeque<>();
+        for (String seg : raw.split("/")) {
+            if (seg.isEmpty() || ".".equals(seg)) {
+                continue;
+            }
+            if ("..".equals(seg)) {
+                if (!stack.isEmpty()) {
+                    stack.removeLast();
+                }
+                continue;
+            }
+            stack.addLast(seg);
+        }
+        if (stack.isEmpty()) {
+            return absolute ? "/" : "";
+        }
+        return (absolute ? "/" : "") + String.join("/", stack);
+    }
+
+    public static int classifyBlockedPathErrno(String path) {
+        String canon = canonicalizePosixPath(path);
+        if (canon.isEmpty()) {
+            return 0;
+        }
+        String low = canon.toLowerCase(Locale.ROOT);
+        // SELinux/DAC denies directory traversal before file existence on unrooted Android.
+        if (low.equals("/data/adb") || low.startsWith("/data/adb/")
+                || low.equals("/root") || low.startsWith("/root/")
+                || low.equals("/data/local/tmp") || low.startsWith("/data/local/tmp/")
+                || low.equals("/cache") || low.startsWith("/cache/")
+                || low.equals("/data/misc/user/0/cacerts-added")
+                || low.startsWith("/data/misc/user/0/cacerts-added/")) {
+            return 13; // EACCES
+        }
+        if (low.startsWith("/sbin/")
                 || low.equals("/sbin")
                 || low.startsWith("/su/")
                 || low.equals("/su")
                 || low.endsWith("/su")
+                || low.endsWith("/daemonsu")
                 || low.endsWith("/busybox")
-                || low.startsWith("/data/adb")
-                || low.startsWith("/data/misc/user/0/cacerts-added")
                 || low.contains("magisk")
                 || low.contains("kernelsu")
                 || low.contains("/dev/ksu")
@@ -399,7 +437,10 @@ public final class SandboxVfsResolver implements IOResolver<AndroidFileIO>, Syst
                 || low.contains("virtualapp")
                 || low.contains("com.lbe.parallel")
                 || low.contains("autojs")
-                || low.startsWith("/sys/class/net/tun0");
+                || low.startsWith("/sys/class/net/tun0")) {
+            return 2; // ENOENT
+        }
+        return 0;
     }
 
     private static byte[] buildProcNetTcp() {
