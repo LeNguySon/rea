@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
 import hashlib
 import os
 import ssl
 import sys
 import threading
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
@@ -19,21 +19,37 @@ from tiktok_signing_sdk.session_tracker import SessionTelemetryTracker
 from tiktok_signing_sdk.transport.cloud import CloudTransportAdapter
 
 from .apk_spec import DEFAULT_APP_VERSION
-
 from .remote_mobile_signer_env import (
     allow_plain_http as _allow_plain_http,
+)
+from .remote_mobile_signer_env import (
     allow_wire_seed as _allow_wire_seed_fn,
+)
+from .remote_mobile_signer_env import (
     guard_device_handle as _guard_device_handle_fn,
+)
+from .remote_mobile_signer_env import (
     is_cloud_mobile_signing_enabled,
-    is_loopback_host as _is_loopback_host,
     is_remote_sign_only,
-    parse_routing_policy as _parse_routing_policy,
-    prepare_guard_dict as _prepare_guard_dict_fn,
     redact_lease_tokens,
     resolve_cloud_mobile_endpoints,
     resolve_cloud_sign_mode,
-    sanitize_sec_device_token as _sanitize_sec_device_token,
     sanitize_sign_headers,
+)
+from .remote_mobile_signer_env import (
+    is_loopback_host as _is_loopback_host,
+)
+from .remote_mobile_signer_env import (
+    parse_routing_policy as _parse_routing_policy,
+)
+from .remote_mobile_signer_env import (
+    prepare_guard_dict as _prepare_guard_dict_fn,
+)
+from .remote_mobile_signer_env import (
+    resolve_cloud_ohttp_and_device_env as _resolve_ohttp_and_device_env,
+)
+from .remote_mobile_signer_env import (
+    sanitize_sec_device_token as _sanitize_sec_device_token,
 )
 
 __all__ = [
@@ -59,8 +75,9 @@ class _CachedLease:
 class RemoteMobileSignerClient:
     """Fail-closed Cloud signing client delegating transport to `tiktok_signing_sdk`."""
 
-    def __init__(self, max_pool_size: int = 32) -> None:
+    def __init__(self, max_pool_size: int = 32, *, device_signer: Any = None) -> None:
         self._max_pool_size = max_pool_size
+        self._device_signer = device_signer
         self._lock = threading.Lock()
         self._lease_cache = _CachedLease()
         self._public_key_cache: dict[str, str] = {}
@@ -68,6 +85,18 @@ class RemoteMobileSignerClient:
         self._session_tracker = SessionTelemetryTracker()
         self._ssl_ctx = ssl.create_default_context()
         self._ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        if hasattr(ssl.TLSVersion, "TLSv1_3"):
+            self._ssl_ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+        self._ssl_ctx.options |= getattr(ssl, "OP_NO_COMPRESSION", 0)
+        self._ssl_ctx.check_hostname = True
+        self._ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+
+    def __repr__(self) -> str:
+        return (
+            f"RemoteMobileSignerClient(max_pool_size={self._max_pool_size}, "
+            f"cached_adapters={len(self._adapters)}, "
+            f"has_device_signer={self._device_signer is not None})"
+        )
 
     @staticmethod
     def _effective_apk_version(device_profile: dict[str, Any] | None = None) -> str:
@@ -124,39 +153,46 @@ class RemoteMobileSignerClient:
         env_mode = "test" if (any_http and not frozen) else "production"
         return env_mode, api_key, lease_file, lease_tok
 
-    def _get_adapter(
-        self, *, endpoints_override: list[str] | None = None, require_auth: bool = True
-    ) -> CloudTransportAdapter:
-        endpoints = endpoints_override if endpoints_override is not None else resolve_cloud_mobile_endpoints()
+    def _get_adapter(self, *, require_auth: bool = True) -> CloudTransportAdapter:
+        endpoints = resolve_cloud_mobile_endpoints()
         if not endpoints:
             raise RuntimeError("TIKTOK_CLOUD_SIGN_URL is not configured")
-        env_mode, api_key, lease_file, lease_tok = self._resolve_env_and_auth(endpoints, require_auth)
+        frozen = bool(getattr(sys, "frozen", False))
+        any_http = any(urlparse(u).scheme.lower() == "http" for u in endpoints)
+        default_env, api_key, lease_file, lease_tok = self._resolve_env_and_auth(endpoints, require_auth)
+        try:
+            mutual_opts = _resolve_ohttp_and_device_env(
+                default_env, frozen=frozen, any_http=any_http
+            )
+        except ConfigError as exc:
+            raise self._translate_error(exc) from exc
+        env_mode = str(mutual_opts["environment"])
         allow_wire = self._allow_wire_seed() and env_mode != "production"
+        allow_http = any_http and (env_mode != "production") and not frozen
         apk_ver = os.environ.get("TIKTOK_APK_VERSION", "").strip() or DEFAULT_APP_VERSION
-        ohttp_vk = os.environ.get("TIKTOK_CLOUD_OHTTP_VERIFYING_KEY_HEX", "").strip()
-        ohttp_req = os.environ.get("TIKTOK_CLOUD_OHTTP_REQUIRED", "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        )
-        ohttp_en = ohttp_req or os.environ.get("TIKTOK_CLOUD_OHTTP_ENABLED", "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        )
-        device_key_file = os.environ.get("TIKTOK_CLOUD_DEVICE_KEY_FILE", "").strip()
         key = (
             tuple(endpoints),
-            api_key,
+            hashlib.sha256(api_key.encode("utf-8")).hexdigest() if api_key else "",
             lease_file,
-            lease_tok,
+            hashlib.sha256(lease_tok.encode("utf-8")).hexdigest() if lease_tok else "",
             env_mode,
             allow_wire,
+            allow_http,
             apk_ver,
-            ohttp_en,
-            ohttp_req,
-            ohttp_vk,
-            device_key_file,
+            mutual_opts["ohttp_enabled"],
+            mutual_opts["ohttp_required"],
+            mutual_opts["ohttp_bundle_verifying_key_hex"],
+            mutual_opts["ohttp_expected_service_id"],
+            mutual_opts["ohttp_min_generation"],
+            mutual_opts["ca_bundle_path"],
+            mutual_opts["device_key_file"],
+            hashlib.sha256(str(mutual_opts["device_key_hex"]).encode("utf-8")).hexdigest()
+            if mutual_opts["device_key_hex"]
+            else "",
+            mutual_opts["device_cng_provider"],
+            mutual_opts["device_cng_key_name"],
+            mutual_opts["device_pubkey_hex"],
+            id(self._device_signer) if self._device_signer is not None else 0,
         )
         with self._lock:
             cached = self._adapters.get(key)
@@ -175,22 +211,31 @@ class RemoteMobileSignerClient:
                 "lease_token": lease_tok,
                 "strict": True,
                 "allow_wire_seed": allow_wire,
-                "allow_insecure_test_http": (env_mode == "test"),
+                "allow_insecure_test_http": allow_http,
             }
             supported_fields = getattr(SigningConfig, "__dataclass_fields__", {})
-            if ohttp_req and "ohttp_required" not in supported_fields:
+            if mutual_opts["ohttp_required"] and "ohttp_required" not in supported_fields:
                 raise ConfigError(
                     "Installed tiktok-signing-sdk does not support mandatory OHTTP "
                     "(upgrade tiktok-signing-sdk before enabling TIKTOK_CLOUD_OHTTP_REQUIRED=1)."
                 )
-            for opt_key, opt_val in (
-                ("ohttp_enabled", ohttp_en),
-                ("ohttp_required", ohttp_req),
-                ("ohttp_bundle_verifying_key_hex", ohttp_vk),
-                ("device_key_file", device_key_file),
+            for opt_key in (
+                "ohttp_enabled",
+                "ohttp_required",
+                "ohttp_bundle_verifying_key_hex",
+                "ohttp_expected_service_id",
+                "ohttp_min_generation",
+                "ca_bundle_path",
+                "device_key_file",
+                "device_key_hex",
+                "device_cng_provider",
+                "device_cng_key_name",
+                "device_pubkey_hex",
             ):
-                if opt_key in supported_fields:
-                    cfg_kwargs[opt_key] = opt_val
+                if opt_key in supported_fields and mutual_opts.get(opt_key) not in ("", None):
+                    cfg_kwargs[opt_key] = mutual_opts[opt_key]
+            if self._device_signer is not None and "device_signer" in supported_fields:
+                cfg_kwargs["device_signer"] = self._device_signer
             cfg = SigningConfig(**cfg_kwargs)
         except ConfigError as exc:
             raise self._translate_error(exc) from exc
@@ -238,9 +283,25 @@ class RemoteMobileSignerClient:
             payload["headers"] = clean_hdrs
         return self._session_tracker.apply(payload)
 
-    def sign_http(self, *, timeout: float = 15.0, **kwargs: Any) -> dict[str, str]:
+    def sign_http(
+        self,
+        *,
+        timeout: float = 15.0,
+        idempotency_key: str | None = None,
+        max_retries: int = 0,
+        **kwargs: Any,
+    ) -> dict[str, str]:
         try:
-            return self._get_adapter().sign(self._build_sign_dict(**kwargs), timeout_sec=timeout).headers
+            return (
+                self._get_adapter()
+                .sign(
+                    self._build_sign_dict(**kwargs),
+                    timeout_sec=timeout,
+                    idempotency_key=idempotency_key,
+                    max_retries=max_retries,
+                )
+                .headers
+            )
         except SigningError as exc:
             raise self._translate_error(exc) from exc
 
@@ -415,10 +476,9 @@ class RemoteMobileSignerClient:
             "handshake_token": str(handshake_token or "").strip(), "status_code": int(status_code),
             "body_b64": str(body_b64 or ""), "endpoint_url": endpoint_url.strip(),
         }
-        override = [endpoint_url.strip()] if endpoint_url.strip() else None
         try:
             return self._sdi_dict(
-                self._get_adapter(endpoints_override=override).sdi_handshake_continue(payload, timeout_sec=timeout)
+                self._get_adapter().sdi_handshake_continue(payload, timeout_sec=timeout)
             )
         except SigningError as exc:
             raise self._translate_error(exc) from exc
